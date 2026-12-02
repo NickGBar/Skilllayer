@@ -43,9 +43,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install pinned SkillLayer Gate
+        if: github.event_name == 'pull_request'
+        run: |
+          python -m venv "$RUNNER_TEMP/skilllayer-gate"
+          "$RUNNER_TEMP/skilllayer-gate/bin/python" -m pip install \
+            "git+https://github.com/NickGBar/Skilllayer.git@81e424c840db34cbf59db7a3782a842ec28cca68"
       - name: Install
         run: |
           python -m pip install --upgrade pip setuptools wheel
@@ -57,6 +66,18 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
       - name: Full suite
+        if: github.event_name != 'pull_request'
         env:
           SECURE_CONTEXT_GITLEAKS: ${{ runner.temp }}/gitleaks
         run: python -u -m pytest tests/ -q -p no:cacheprovider
+      - name: SkillLayer Gate
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          SECURE_CONTEXT_GITLEAKS: ${{ runner.temp }}/gitleaks
+        run: |
+          "$RUNNER_TEMP/skilllayer-gate/bin/skilllayer" gate \
+            --base "$BASE_SHA" --author "$PR_AUTHOR" --mode block \
+            --max-seconds 300 --flaky-reruns 0 --no-receipt \
+            --test-command 'python -u -m pytest tests/ -q -p no:cacheprovider'
