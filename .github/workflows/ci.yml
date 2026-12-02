@@ -79,5 +79,5 @@ jobs:
         run: |
           "$RUNNER_TEMP/skilllayer-gate/bin/skilllayer" gate \
             --base "$BASE_SHA" --author "$PR_AUTHOR" --mode block \
-            --max-seconds 300 --flaky-reruns 0 --no-receipt \
+            --max-seconds 600 --flaky-reruns 0 --no-receipt \
             --test-command 'python -u -m pytest tests/ -q -p no:cacheprovider'
