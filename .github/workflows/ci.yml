@@ -81,3 +81,21 @@ jobs:
             --base "$BASE_SHA" --author "$PR_AUTHOR" --mode block \
             --max-seconds 300 --flaky-reruns 0 --no-receipt \
             --test-command 'python -u -m pytest tests/ -q -p no:cacheprovider'
+      - name: Probe Gate with a failing required command
+        if: always() && github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          "$RUNNER_TEMP/skilllayer-gate/bin/skilllayer" gate \
+            --base "$BASE_SHA" --mode block --no-receipt --flaky-reruns 0 \
+            --test-command 'python -m pytest tests/test_context_clean.py -q -p no:cacheprovider' \
+            --check 'probe=/usr/bin/false'
+      - name: Probe Gate with an unavailable required command
+        if: always() && github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          "$RUNNER_TEMP/skilllayer-gate/bin/skilllayer" gate \
+            --base "$BASE_SHA" --mode block --no-receipt --flaky-reruns 0 \
+            --test-command 'python -m pytest tests/test_context_clean.py -q -p no:cacheprovider' \
+            --check 'probe=/definitely-missing-skilllayer-command'
