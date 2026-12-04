@@ -1,0 +1,27 @@
+name: Agent CI repair probe
+on:
+  pull_request:
+    branches: [test/agent-ci-base]
+permissions:
+  contents: read
+jobs:
+  agent-gate-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned SkillLayer
+        run: pip install 'git+https://github.com/NickGBar/Skilllayer.git@58d5d1c8f383d9b33e0b1f0d2cb0dc6b8504c993'
+      - name: SkillLayer Gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          skilllayer gate --base "$BASE_SHA" --mode block --flaky-reruns 0 --max-seconds 45 --no-receipt --json \
+            --test-command 'python -m unittest discover -s examples/agent-ci-fixture -v'
