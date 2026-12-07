@@ -33,15 +33,14 @@ python scripts/ti_corpus_eval.py --run-tests
 python scripts/ti_corpus_eval.py --case net-delete-rounding --case docs-api-note
 ```
 
-`--run-tests` also runs local pytest against each head tree. It disables
+`--run-tests` compares local pytest runs at base and head. It disables
 third-party plugin autoload and makes no dependency installs or network
-requests. Pytest must already be installed. The run records the exit code
-and JUnit outcome counts independently of the static verdict. Pytest's
-JUnit output counts non-strict unexpected passes as passed, so the report
-also includes the terminal evidence when pytest reports an XPASS. These
-runs exercise pytest directly. CI workflows and coverage commands in
-fixtures are inputs to the static checks. Optional runs and case selections
-use separate report filenames. Use `--output PATH` to choose a destination.
+requests. Pytest must already be installed. The `test_outcomes` check
+records both exit codes and JUnit outcome counts, including non-strict
+unexpected passes, and contributes to the verdict. CI workflows and
+coverage commands in fixtures are inputs to the static checks. Optional
+runs and case selections use separate report filenames. Use `--output PATH`
+to choose a destination.
 
 ## Add a case
 

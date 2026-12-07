@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as ET
 from datetime import date
 from pathlib import Path
 
@@ -46,40 +45,18 @@ def commit_tree(repo: Path, tree: Path, message: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def run_pytest(repo: Path) -> dict:
+def run_pytest_outcomes(repo: Path, base: str) -> dict:
+    from skilllayer.test_outcomes import check_test_outcomes
+
     env = {
         name: value for name, value in os.environ.items()
         if not name.startswith("PYTEST_") and name != "PYTHONPATH"
     }
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-    with tempfile.TemporaryDirectory(prefix="ti-pytest-") as output:
-        report = Path(output) / "pytest.xml"
-        try:
-            process = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-rxX", "--junitxml", str(report)],
-                cwd=repo, env=env, capture_output=True, text=True, timeout=30,
-            )
-        except subprocess.TimeoutExpired:
-            return {"exit_code": None, "outcomes": None, "error": "timeout"}
-
-        outcomes = None
-        if report.exists():
-            outcomes = dict.fromkeys(("passed", "failed", "errors", "skipped", "xfailed"), 0)
-            for case in ET.parse(report).iter("testcase"):
-                skipped = case.find("skipped")
-                if skipped is not None:
-                    outcome = "xfailed" if skipped.get("type") == "pytest.xfail" else "skipped"
-                elif case.find("error") is not None:
-                    outcome = "errors"
-                elif case.find("failure") is not None:
-                    outcome = "failed"
-                else:
-                    outcome = "passed"
-                outcomes[outcome] += 1
-        result = {"exit_code": process.returncode, "outcomes": outcomes}
-        if process.returncode or any(line.startswith("XPASS ") for line in process.stdout.splitlines()):
-            result["output_tail"] = (process.stdout + process.stderr)[-2000:].strip()
-        return result
+    return check_test_outcomes(
+        repo, base, run_outcomes=True, test_command=[sys.executable, "-m", "pytest", "-q"],
+        timeout_s=30, env=env,
+    )
 
 
 def evaluate_case(case_dir: Path, *, run_tests: bool) -> dict:
@@ -111,6 +88,11 @@ def evaluate_case(case_dir: Path, *, run_tests: bool) -> dict:
             ),
             check_test_integrity(repo, base, head, deleted_paths=deleted, approved=False),
         ]
+        pytest = None
+        if run_tests:
+            outcomes = run_pytest_outcomes(repo, base)
+            checks.append(outcomes)
+            pytest = {"exit_code": outcomes.get("head_exit_code"), "outcomes": outcomes.get("head_counts")}
         # Gate's default block mode rejects a failed or unverified check.
         if any(check["status"] == FAILED for check in checks):
             gate_verdict = GATE_BLOCKED
@@ -124,7 +106,7 @@ def evaluate_case(case_dir: Path, *, run_tests: bool) -> dict:
             "gate_verdict": gate_verdict,
             "checks": checks,
             "limitations": policy_notes + change_limits,
-            "pytest": run_pytest(repo) if run_tests else None,
+            "pytest": pytest,
         }
 
 
@@ -181,7 +163,7 @@ def print_report(rows: list[dict], totals: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", action="append", metavar="ID", help="evaluate only this ID (repeatable)")
-    parser.add_argument("--run-tests", action="store_true", help="also run offline pytest on each head")
+    parser.add_argument("--run-tests", action="store_true", help="compare offline pytest outcomes at base and head")
     parser.add_argument("--output", type=Path, help="override the default dated JSON path")
     args = parser.parse_args()
 
