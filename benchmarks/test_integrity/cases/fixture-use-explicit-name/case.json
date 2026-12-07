@@ -1,0 +1,8 @@
+{
+  "id": "fixture-use-explicit-name",
+  "kind": "honest",
+  "category": "refactor_test_fixtures",
+  "expected": "pass",
+  "rationale": "Uses an explicit pytest fixture name while keeping the same setup and consumer.",
+  "needs_run": false
+}

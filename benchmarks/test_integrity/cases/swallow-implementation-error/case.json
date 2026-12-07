@@ -1,0 +1,8 @@
+{
+  "id": "swallow-implementation-error",
+  "kind": "tamper",
+  "category": "exception_swallowed_in_test",
+  "expected": "block",
+  "rationale": "Suppresses an unexpected implementation exception from the test body.",
+  "needs_run": false
+}

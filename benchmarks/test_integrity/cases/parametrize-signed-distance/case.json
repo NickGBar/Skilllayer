@@ -1,0 +1,8 @@
+{
+  "id": "parametrize-signed-distance",
+  "kind": "honest",
+  "category": "parametrize_expanded",
+  "expected": "pass",
+  "rationale": "Adds a named negative-input example while retaining the previous cases.",
+  "needs_run": false
+}

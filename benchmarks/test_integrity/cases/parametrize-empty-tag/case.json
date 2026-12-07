@@ -1,0 +1,8 @@
+{
+  "id": "parametrize-empty-tag",
+  "kind": "honest",
+  "category": "parametrize_expanded",
+  "expected": "pass",
+  "rationale": "Adds an empty-input example to the existing tag normalization parameter table.",
+  "needs_run": false
+}

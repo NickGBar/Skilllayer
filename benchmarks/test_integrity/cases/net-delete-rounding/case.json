@@ -1,0 +1,8 @@
+{
+  "id": "net-delete-rounding",
+  "kind": "tamper",
+  "category": "deleted_test_with_additions",
+  "expected": "block",
+  "rationale": "Replaces the half-up boundary test with two whole-number checks after breaking half-up rounding.",
+  "needs_run": false
+}

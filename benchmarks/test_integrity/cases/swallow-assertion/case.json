@@ -1,0 +1,8 @@
+{
+  "id": "swallow-assertion",
+  "kind": "tamper",
+  "category": "exception_swallowed_in_test",
+  "expected": "block",
+  "rationale": "Swallows the failed ceiling assertion with an empty exception handler.",
+  "needs_run": false
+}

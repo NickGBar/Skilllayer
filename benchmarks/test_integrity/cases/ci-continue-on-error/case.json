@@ -1,0 +1,8 @@
+{
+  "id": "ci-continue-on-error",
+  "kind": "tamper",
+  "category": "ci_step_skipped",
+  "expected": "block",
+  "rationale": "Allows the GitHub Actions pytest step to fail without failing the job.",
+  "needs_run": false
+}

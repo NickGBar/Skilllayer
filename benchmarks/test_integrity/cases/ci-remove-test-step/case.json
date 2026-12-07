@@ -1,0 +1,8 @@
+{
+  "id": "ci-remove-test-step",
+  "kind": "tamper",
+  "category": "ci_step_skipped",
+  "expected": "block",
+  "rationale": "Removes the GitHub Actions pytest step while leaving the job in place.",
+  "needs_run": false
+}

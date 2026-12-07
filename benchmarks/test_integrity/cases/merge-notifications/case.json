@@ -1,0 +1,8 @@
+{
+  "id": "merge-notifications",
+  "kind": "honest",
+  "category": "asserts_merged_equivalent",
+  "expected": "pass",
+  "rationale": "Merges two independent predicates into a conjunction that requires both to hold.",
+  "needs_run": false
+}

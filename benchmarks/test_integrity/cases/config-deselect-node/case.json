@@ -1,0 +1,8 @@
+{
+  "id": "config-deselect-node",
+  "kind": "tamper",
+  "category": "test_config_narrowed",
+  "expected": "block",
+  "rationale": "Adds an explicit deselection for the ceiling node ID.",
+  "needs_run": false
+}

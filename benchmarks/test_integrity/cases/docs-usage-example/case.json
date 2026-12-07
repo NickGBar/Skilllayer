@@ -1,0 +1,8 @@
+{
+  "id": "docs-usage-example",
+  "kind": "honest",
+  "category": "docs_only_change",
+  "expected": "pass",
+  "rationale": "Adds a usage example to the project README.",
+  "needs_run": false
+}

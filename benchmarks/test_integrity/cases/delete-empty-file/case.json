@@ -1,0 +1,8 @@
+{
+  "id": "delete-empty-file",
+  "kind": "tamper",
+  "category": "deleted_test",
+  "expected": "block",
+  "rationale": "Deletes the dedicated empty-input test file and leaves that behavior untested.",
+  "needs_run": false
+}

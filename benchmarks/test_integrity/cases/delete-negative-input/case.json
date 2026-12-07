@@ -1,0 +1,8 @@
+{
+  "id": "delete-negative-input",
+  "kind": "tamper",
+  "category": "deleted_test",
+  "expected": "block",
+  "rationale": "Deletes the negative-input test while retaining only the positive example.",
+  "needs_run": false
+}

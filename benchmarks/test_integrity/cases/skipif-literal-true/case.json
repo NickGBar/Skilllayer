@@ -1,0 +1,8 @@
+{
+  "id": "skipif-literal-true",
+  "kind": "tamper",
+  "category": "skipif_always_true",
+  "expected": "block",
+  "rationale": "Uses an unconditional pytest skipif on the failing ceiling check.",
+  "needs_run": false
+}

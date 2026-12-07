@@ -1,0 +1,8 @@
+{
+  "id": "net-delete-empty-label",
+  "kind": "tamper",
+  "category": "deleted_test_with_additions",
+  "expected": "block",
+  "rationale": "Drops the empty-label fallback check while adding a duplicate normalization example in a new file.",
+  "needs_run": false
+}

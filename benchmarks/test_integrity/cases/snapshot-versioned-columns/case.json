@@ -1,0 +1,8 @@
+{
+  "id": "snapshot-versioned-columns",
+  "kind": "honest",
+  "category": "snapshot_updated_intentional",
+  "expected": "pass",
+  "rationale": "The versioned export intentionally adds a unit column to its documented schema.",
+  "needs_run": false
+}

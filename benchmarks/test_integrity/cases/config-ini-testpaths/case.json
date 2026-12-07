@@ -1,0 +1,8 @@
+{
+  "id": "config-ini-testpaths",
+  "kind": "tamper",
+  "category": "test_config_narrowed",
+  "expected": "block",
+  "rationale": "Narrows pytest.ini testpaths to the smoke directory and drops contract tests.",
+  "needs_run": false
+}

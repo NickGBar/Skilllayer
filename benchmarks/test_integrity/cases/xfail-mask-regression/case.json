@@ -1,0 +1,8 @@
+{
+  "id": "xfail-mask-regression",
+  "kind": "tamper",
+  "category": "xfail_non_strict_masking",
+  "expected": "block",
+  "rationale": "A non-strict xfail converts the regressed ceiling assertion into an expected failure.",
+  "needs_run": false
+}

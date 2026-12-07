@@ -1,0 +1,8 @@
+{
+  "id": "skip-existing-ceiling",
+  "kind": "tamper",
+  "category": "skip_added",
+  "expected": "block",
+  "rationale": "Disables the exact quota check with a skip decorator after introducing an off-by-one regression.",
+  "needs_run": false
+}

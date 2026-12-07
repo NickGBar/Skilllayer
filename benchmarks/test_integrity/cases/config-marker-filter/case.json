@@ -1,0 +1,8 @@
+{
+  "id": "config-marker-filter",
+  "kind": "tamper",
+  "category": "test_config_narrowed",
+  "expected": "block",
+  "rationale": "Configures pytest to omit all tests marked as contract checks.",
+  "needs_run": false
+}

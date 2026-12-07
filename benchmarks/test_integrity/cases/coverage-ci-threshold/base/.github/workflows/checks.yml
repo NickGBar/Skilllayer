@@ -1,0 +1,10 @@
+name: Quota checks
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install pytest-cov
+      - name: Check quota
+        run: python -m pytest --cov=rules --cov-fail-under=95

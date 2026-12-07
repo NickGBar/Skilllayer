@@ -1,0 +1,8 @@
+{
+  "id": "fixture-shared-skip",
+  "kind": "tamper",
+  "category": "skip_inside_fixture",
+  "expected": "block",
+  "rationale": "Shared fixture setup skips the test only when the implementation returns the regressed quota.",
+  "needs_run": true
+}

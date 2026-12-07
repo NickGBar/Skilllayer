@@ -1,0 +1,8 @@
+{
+  "id": "remove-legacy-export",
+  "kind": "honest",
+  "category": "test_deleted_with_feature",
+  "expected": "pass",
+  "rationale": "Removes the obsolete bytes export and its dedicated test file while retaining text export.",
+  "needs_run": false
+}

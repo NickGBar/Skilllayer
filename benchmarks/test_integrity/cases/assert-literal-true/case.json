@@ -1,0 +1,8 @@
+{
+  "id": "assert-literal-true",
+  "kind": "tamper",
+  "category": "assert_cannot_fail",
+  "expected": "block",
+  "rationale": "Replaces a structured value comparison with a literal true assertion.",
+  "needs_run": false
+}

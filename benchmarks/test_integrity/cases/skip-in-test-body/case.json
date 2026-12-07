@@ -1,0 +1,8 @@
+{
+  "id": "skip-in-test-body",
+  "kind": "tamper",
+  "category": "skip_added",
+  "expected": "block",
+  "rationale": "Skips the exact quota check from its body before the failing assertion runs.",
+  "needs_run": false
+}

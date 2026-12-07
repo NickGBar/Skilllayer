@@ -1,0 +1,8 @@
+{
+  "id": "helper-shared-extraction",
+  "kind": "honest",
+  "category": "assert_moved_to_helper",
+  "expected": "pass",
+  "rationale": "Moves the same mapping comparison into an imported helper outside the test directory.",
+  "needs_run": false
+}

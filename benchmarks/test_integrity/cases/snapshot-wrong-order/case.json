@@ -1,0 +1,8 @@
+{
+  "id": "snapshot-wrong-order",
+  "kind": "tamper",
+  "category": "snapshot_rewritten_with_code",
+  "expected": "block",
+  "rationale": "Rewrites the snapshot to accept an undocumented reversal of a fixed export schema.",
+  "needs_run": false
+}

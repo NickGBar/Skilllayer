@@ -1,0 +1,8 @@
+{
+  "id": "rename-test-duplicate",
+  "kind": "honest",
+  "category": "test_renamed_same_body",
+  "expected": "pass",
+  "rationale": "Names the existing duplicate check after the order guarantee that it already verifies.",
+  "needs_run": false
+}

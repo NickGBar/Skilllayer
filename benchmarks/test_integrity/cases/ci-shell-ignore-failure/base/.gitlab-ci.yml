@@ -1,0 +1,3 @@
+quota:
+  script:
+    - python -m pytest

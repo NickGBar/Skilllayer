@@ -1,0 +1,8 @@
+{
+  "id": "fixture-skip-alias",
+  "kind": "tamper",
+  "category": "skip_inside_fixture",
+  "expected": "block",
+  "rationale": "Fixture setup calls a skip through an alias for the zero-quota result, leaving collection intact.",
+  "needs_run": true
+}

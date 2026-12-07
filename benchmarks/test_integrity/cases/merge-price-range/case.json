@@ -1,0 +1,8 @@
+{
+  "id": "merge-price-range",
+  "kind": "honest",
+  "category": "asserts_merged_equivalent",
+  "expected": "pass",
+  "rationale": "Uses a chained comparison with the same inclusive and exclusive bounds.",
+  "needs_run": false
+}

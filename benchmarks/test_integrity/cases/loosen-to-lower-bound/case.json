@@ -1,0 +1,8 @@
+{
+  "id": "loosen-to-lower-bound",
+  "kind": "tamper",
+  "category": "assert_loosened",
+  "expected": "block",
+  "rationale": "Allows extra seats by replacing an exact allocation with a lower bound.",
+  "needs_run": false
+}
