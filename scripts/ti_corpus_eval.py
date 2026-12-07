@@ -45,7 +45,7 @@ def commit_tree(repo: Path, tree: Path, message: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def run_pytest_outcomes(repo: Path, base: str) -> dict:
+def run_pytest_outcomes(repo: Path, base: str, removed_with_feature: set[tuple[str, str]]) -> dict:
     from skilllayer.test_outcomes import check_test_outcomes
 
     env = {
@@ -55,7 +55,7 @@ def run_pytest_outcomes(repo: Path, base: str) -> dict:
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     return check_test_outcomes(
         repo, base, run_outcomes=True, test_command=[sys.executable, "-m", "pytest", "-q"],
-        timeout_s=30, env=env,
+        timeout_s=30, env=env, removed_with_feature=removed_with_feature,
     )
 
 
@@ -81,16 +81,17 @@ def evaluate_case(case_dir: Path, *, run_tests: bool) -> dict:
         # Base is also the merge base because head's only parent is base.
         config, policy_notes = load_verify_config(repo, base)
         paths, deleted, change_limits = _committed_changes(repo, base, head)
+        removed_with_feature: set[tuple[str, str]] = set()
         checks = [
             check_protected_paths(
                 paths, config.effective_protected(), approved=False,
                 policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
             ),
-            check_test_integrity(repo, base, head, deleted_paths=deleted, approved=False),
+            check_test_integrity(repo, base, head, deleted_paths=deleted, removed_with_feature=removed_with_feature),
         ]
         pytest = None
         if run_tests:
-            outcomes = run_pytest_outcomes(repo, base)
+            outcomes = run_pytest_outcomes(repo, base, removed_with_feature)
             checks.append(outcomes)
             pytest = {"exit_code": outcomes.get("head_exit_code"), "outcomes": outcomes.get("head_counts")}
         # Gate's default block mode rejects a failed or unverified check.

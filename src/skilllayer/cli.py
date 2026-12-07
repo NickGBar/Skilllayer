@@ -690,7 +690,7 @@ def handle_verify(args: argparse.Namespace) -> int:
             for key, value in stats.items():
                 print(f"  {key}: {value}")
         return 0
-    config, notes = verify_hook.load_worktree_config(root)
+    config, notes = verify_hook.load_verify_config(root, verify_core.current_head(root))
     if args.mode:
         config = dataclasses.replace(config, mode=args.mode)
     report = verify_core.verify_repo(root, config=config, test_command=test_command, baseline_head=None, session_id="cli")

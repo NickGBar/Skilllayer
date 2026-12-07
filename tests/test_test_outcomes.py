@@ -71,6 +71,43 @@ def _git(repo, *args):
     return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def test_gate_outcomes_accept_test_removed_with_feature(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    _git(tmp_path, "init", "--quiet", "--template=")
+    _git(tmp_path, "config", "user.name", "Test Fixture")
+    _git(tmp_path, "config", "user.email", "fixture@example.invalid")
+    _git(tmp_path, "config", "commit.gpgsign", "false")
+    rules = tmp_path / "rules.py"
+    tests = tmp_path / "test_rules.py"
+    remaining_rules = "def total():\n    return 4\n"
+    remaining_test = "class TestOther:\n    def test_rule(self):\n        assert total() == 4\n"
+    rules.write_text(remaining_rules + "\ndef preview():\n    return 3\n")
+    tests.write_text(
+        "import pytest\nfrom rules import preview, total\n\n"
+        "class TestPreview:\n    @pytest.mark.parametrize('expected', [3, 3], ids=['first', 'second'])\n"
+        "    def test_rule(self, expected):\n        assert preview() == expected\n\n"
+        + remaining_test
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "Synthetic base")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    rules.write_text(remaining_rules)
+    tests.write_text("from rules import total\n\n" + remaining_test)
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "Remove the preview feature and its test")
+
+    assert main([
+        "gate", "--repo", str(tmp_path), "--base", base, "--run-outcomes", "--no-receipt", "--json",
+        "--test-command", shlex.join([sys.executable, "-m", "pytest", "-q"]),
+    ]) == 0
+    checks = {check["name"]: check for check in json.loads(capsys.readouterr().out)["checks"]}
+    assert [item["kind"] for item in checks["test_integrity"]["findings"]] == ["test_removed_with_feature"]
+    outcomes = checks["test_outcomes"]
+    assert outcomes["base_counts"] == {"passed": 3}
+    assert outcomes["head_counts"] == {"passed": 1}
+    assert outcomes["findings"] == []
+
+
 def test_gate_observes_rewritten_pass_and_nonstrict_xpass(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.delenv("SKILLLAYER_RECEIPT_KEY", raising=False)

@@ -119,6 +119,34 @@ def test_a_change_cannot_unprotect_itself(tmp_path):
     assert ".skilllayer-policy.yml" in hits
 
 
+def test_only_base_policy_can_remove_default_protection(tmp_path):
+    repo = _repo(tmp_path)
+    workflow = ".github/workflows/nested/check.yml"
+    conftest = "tests/unit/conftest.py"
+    instructions = ".github/instructions/review.instructions.md"
+    policy_edit = _commit(repo, "Change protection and protected files", {
+        ".skilllayer-policy.yml": _POLICY + "protected_paths_remove:\n  - .github/workflows/\n  - '**/conftest.py'\n",
+        workflow: "name: checks\n",
+        conftest: "# Test fixtures\n",
+        instructions: "Review changes to tests.\n",
+        "docs/guide.md": "# Guide\n",
+    })
+    receipt = _gate(repo)
+    protected = _check(receipt, "protected_paths")
+    assert protected["status"] == g.FAILED
+    assert protected["groups"] == {
+        workflow: "ci", conftest: "test_config", instructions: "agent_instructions",
+        ".skilllayer-policy.yml": "policy",
+    }
+
+    _commit(repo, "Edit files exempted by the baseline", {
+        workflow: "name: build\n", conftest: "# Shared fixtures\n",
+    })
+    receipt = g.run_gate(repo, base_ref=policy_edit, test_command=PYTEST)
+    assert _check(receipt, "protected_paths")["hits"] == []
+    assert receipt["verdict"] == g.GATE_VERIFIED
+
+
 def test_caller_approval_accepts_a_protected_change_and_says_so(tmp_path):
     repo = _repo(tmp_path)
     _commit(repo, "migration", {"migrations/002_add_index.sql": "create index i on users(id);\n"})

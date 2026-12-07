@@ -7,10 +7,28 @@ from pathlib import Path
 from typing import Any
 
 POLICY_FILES = (".skilllayer-policy.yml", ".skilllayer-policy.yaml")
+DEFAULT_PROTECTED_GROUPS = {
+    "ci": (".github/workflows/", ".gitlab-ci.yml", ".gitlab-ci.yaml", ".gitlab/", "Jenkinsfile"),
+    "test_config": (
+        "**/.coveragerc", "**/conftest.py", "**/pytest.ini", "**/.pytest.ini", "**/pytest.toml",
+        "**/.pytest.toml", "**/tox.ini", "**/tox.toml", "**/pyproject.toml", "**/setup.cfg",
+        "**/package.json", "**/.nycrc", "**/.nycrc.json", "**/.nycrc.yml", "**/.nycrc.yaml",
+        "**/codecov.yml", "**/codecov.yaml", "**/.codecov.yml", "**/.codecov.yaml",
+        *(f"**/{runner}.config.{ext}" for runner in ("jest", "vitest")
+          for ext in ("js", "ts", "mjs", "mts", "cjs", "cts", "json")),
+    ),
+    "agent_instructions": (
+        "**/AGENTS.md", "**/CLAUDE.md", ".claude/", ".github/copilot-instructions.md",
+        ".github/instructions/", "**/REVIEW.md", ".cursor/", "**/BUGBOT.md", ".codex/", ".gemini/",
+    ),
+}
+DEFAULT_PROTECTED_RULES = {
+    rule: group for group, rules in DEFAULT_PROTECTED_GROUPS.items() for rule in rules
+}
 ALLOWED_CHECKS = {"tests", "secrets"}
 ALLOWED_APPROVALS = {"dependency_install", "destructive_command"}
 # Keys whose value is a list / a nested mapping of scalars (the parser is deliberately tiny).
-_LIST_KEYS = frozenset({"required_checks", "approval_required_for", "protected_paths"})
+_LIST_KEYS = frozenset({"required_checks", "approval_required_for", "protected_paths", "protected_paths_remove"})
 _MAP_KEYS = frozenset({"safe_change", "release", "verify"})
 # Keys whose value maps a name to a list (account -> path rules).
 _MAP_OF_LISTS_KEYS = frozenset({"agent_scopes"})
@@ -27,6 +45,7 @@ DEFAULT_POLICY = {
     # files or directory prefixes (trailing "/"); no globs. The test command is never
     # policy: this file is inside the repository being judged and must not execute anything.
     "protected_paths": [],
+    "protected_paths_remove": [],
     "verify": {"mode": "block", "max_consecutive_blocks": 2, "block_on_unverified": False, "test_timeout_seconds": 300, "block_on_weakened_tests": True},
     # skilllayer gate: an agent's account may change only these paths (repo-relative files or
     # directory prefixes). Keyed by the account the platform reports as the change's author.
@@ -122,7 +141,8 @@ def _parse_policy_text(text: str) -> dict[str, Any]:
 
 def _validate(raw: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     errors: list[dict[str, Any]] = []
-    allowed = {"version", "required_checks", "approval_required_for", "safe_change", "release", "protected_paths", "verify", "agent_scopes"}
+    allowed = {"version", "required_checks", "approval_required_for", "safe_change", "release", "protected_paths",
+               "protected_paths_remove", "verify", "agent_scopes"}
     unknown = sorted(set(raw) - allowed)
     errors.extend(_error("unknown_field", f"unsupported policy field: {key}") for key in unknown)
     if raw.get("version") != 1:
@@ -150,6 +170,9 @@ def _validate(raw: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str
     if not isinstance(protected, list) or any(not _is_repo_path_rule(x) for x in protected):
         errors.append(_error("invalid_protected_path", "protected_paths must be repository-relative files or directory prefixes (no absolute paths, '..', or globs)"))
         protected = []
+    removed = raw.get("protected_paths_remove", DEFAULT_POLICY["protected_paths_remove"])
+    if not isinstance(removed, list) or any(not isinstance(rule, str) or rule not in DEFAULT_PROTECTED_RULES for rule in removed):
+        errors.append(_error("invalid_protected_path_removal", "protected_paths_remove must list exact built-in rules"))
     verify = raw.get("verify", {})
     if not isinstance(verify, dict):
         errors.append(_error("invalid_type", "verify must be a mapping"))
@@ -170,6 +193,7 @@ def _validate(raw: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str
         "safe_change": {**DEFAULT_POLICY["safe_change"], **safe},
         "release": {**DEFAULT_POLICY["release"], **release},
         "protected_paths": list(protected),
+        "protected_paths_remove": list(removed),
         "verify": {**DEFAULT_POLICY["verify"], **verify},
         "agent_scopes": {name: list(rules) for name, rules in scopes.items()},
     }

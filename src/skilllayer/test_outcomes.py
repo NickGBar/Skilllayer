@@ -123,7 +123,9 @@ def _read_junit(path: Path) -> Cases:
     return cases
 
 
-def _findings(base: Cases, head: Cases, head_root: Path | None) -> list[dict[str, Any]]:
+def _findings(
+    base: Cases, head: Cases, head_root: Path | None, removed_with_feature: set[tuple[str, str]] | None,
+) -> list[dict[str, Any]]:
     findings = []
     old_by_signature, new_by_signature = defaultdict(list), defaultdict(list)
     for identity in base.keys() - head.keys():
@@ -139,8 +141,22 @@ def _findings(base: Cases, head: Cases, head_root: Path | None) -> list[dict[str
         for signature, old_ids in old_by_signature.items()
         if len(old_ids) == len(new_by_signature.get(signature, ())) == 1
     }
+    removed_by_name = defaultdict(set)
+    for path, qualified_name in removed_with_feature or ():
+        owners, _, name = qualified_name.rpartition("::")
+        module = path.removesuffix(".py").replace("/", ".")
+        classname = f"{module}.{owners.replace('::', '.')}" if owners else module
+        removed_by_name[classname, name].add(path)
+
+    feature_removals = Counter()
     for identity, old in base.items():
         if identity in moved:
+            continue
+        file, classname, name = identity
+        removed_paths = removed_by_name.get((classname, name.split("[", 1)[0]), ())
+        # Stock pytest JUnit can omit the file attribute and use the dotted classname alone.
+        if identity not in head and (file in removed_paths or (file == classname and len(removed_paths) == 1)):
+            feature_removals[file] += 1
             continue
         new = head.get(identity, Case(old.file, "missing"))
         regressed = old.outcome == "passed" and new.outcome in {
@@ -151,7 +167,6 @@ def _findings(base: Cases, head: Cases, head_root: Path | None) -> list[dict[str
             and old.exception and new.exception and old.exception != new.exception
         )
         if regressed or broadened_xfail or (old.outcome == "xfailed" and new.outcome == "xpassed-nonstrict"):
-            _, classname, name = identity
             scope = classname or old.file
             safe_name = _safe_test_name(name)
             reason = new.reason
@@ -166,6 +181,7 @@ def _findings(base: Cases, head: Cases, head_root: Path | None) -> list[dict[str
             })
 
     base_counts = Counter(case.file for case in base.values() if case.file)
+    base_counts.subtract(feature_removals)
     head_counts = Counter(case.file for case in head.values() if case.file)
     common_files = base_counts.keys() & head_counts.keys()
     if head_root is not None:
@@ -228,6 +244,7 @@ def check_test_outcomes(
     root: Path, base: str, *, base_junit: Path | None = None, head_junit: Path | None = None,
     run_outcomes: bool = False, test_command: list[str] | None = None, timeout_s: int = 300,
     approved: bool = False, unavailable_reason: str | None = None, env: dict[str, str] | None = None,
+    removed_with_feature: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"name": "test_outcomes", "status": "not_verified", "findings": []}
     if unavailable_reason:
@@ -250,16 +267,17 @@ def check_test_outcomes(
                 result.update(source="observed", **run)
                 if "reason" in run:
                     return result
-                return _compare_reports(base_junit, head_junit, result, approved, head_root=root)
+                return _compare_reports(base_junit, head_junit, result, approved, removed_with_feature, head_root=root)
         except OSError:
             return {**result, "reason": "report_workspace_unavailable"}
     if base_junit is None or head_junit is None:
         return {**result, "reason": "both_junit_reports_required"}
-    return _compare_reports(base_junit, head_junit, {**result, "source": "supplied"}, approved)
+    return _compare_reports(base_junit, head_junit, {**result, "source": "supplied"}, approved, removed_with_feature)
 
 
 def _compare_reports(
-    base_xml: Path, head_xml: Path, result: dict[str, Any], approved: bool, *, head_root: Path | None = None,
+    base_xml: Path, head_xml: Path, result: dict[str, Any], approved: bool,
+    removed_with_feature: set[tuple[str, str]] | None, *, head_root: Path | None = None,
 ) -> dict[str, Any]:
     reports = {}
     for side, path in (("base", base_xml), ("head", head_xml)):
@@ -268,7 +286,7 @@ def _compare_reports(
         except (ET.ParseError, OSError, ValueError):
             return {**result, "reason": f"{side}:invalid_or_unavailable_junit"}
         result[f"{side}_counts"] = dict(Counter(case.outcome for case in reports[side].values()))
-    findings = _findings(reports["base"], reports["head"], head_root)
+    findings = _findings(reports["base"], reports["head"], head_root, removed_with_feature)
     return {
         **result, "status": "failed" if findings and not approved else "passed",
         "findings": findings, "approved_by_caller": bool(findings and approved),

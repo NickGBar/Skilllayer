@@ -85,6 +85,7 @@ def config_from_policy(policy: dict[str, Any]) -> VerifyConfig:
         test_timeout_seconds=verify["test_timeout_seconds"],
         block_on_weakened_tests=verify.get("block_on_weakened_tests", True),
         agent_scopes=tuple((name, tuple(rules)) for name, rules in policy.get("agent_scopes", {}).items()),
+        protected_paths_remove=tuple(policy.get("protected_paths_remove", ())),
     )
 
 

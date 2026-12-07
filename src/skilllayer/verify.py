@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .policy import POLICY_FILES
+from .policy import DEFAULT_PROTECTED_RULES, POLICY_FILES
 from .runner.core import build_run_tests_artifacts
 from .tasks.baseline import _parse_porcelain_z, fingerprint_relevant_files
 from .tasks.persistence import FieldPolicy, sanitize_persisted_value
@@ -80,9 +80,11 @@ class VerifyConfig:
     test_timeout_seconds: int = 300
     block_on_weakened_tests: bool = True
     agent_scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()  # (account, path rules), for skilllayer gate
+    protected_paths_remove: tuple[str, ...] = ()
 
     def effective_protected(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys((*POLICY_FILES, *self.protected_paths)))
+        defaults = (rule for rule in DEFAULT_PROTECTED_RULES if rule not in self.protected_paths_remove)
+        return tuple(dict.fromkeys((*POLICY_FILES, *defaults, *self.protected_paths)))
 
 
 # --------------------------------------------------------------------------- state dirs
@@ -148,6 +150,23 @@ def _matches_rule(path: str, rule: str) -> bool:
     if rule.endswith("/"):
         return path.startswith(rule)
     return path == rule or path.startswith(rule + "/")
+
+
+def _matches_protected_rule(path: str, rule: str) -> bool:
+    if rule.startswith("**/"):
+        return path.rsplit("/", 1)[-1] == rule[3:]
+    return _matches_rule(path, rule)
+
+
+def protected_path_groups(paths: list[str], rules: tuple[str, ...]) -> dict[str, str]:
+    """Group each hit by the first matching rule, with defaults before custom rules."""
+    groups = {}
+    for path in sorted(set(paths)):
+        for rule in rules:
+            if _matches_protected_rule(path, rule):
+                groups[path] = DEFAULT_PROTECTED_RULES.get(rule, "policy" if rule in POLICY_FILES else "custom")
+                break
+    return groups
 
 
 def _stat_token(path: Path) -> str:
@@ -457,8 +476,7 @@ def verify_repo(
     tests = observe_tests(root, test_command=test_command, timeout_s=config.test_timeout_seconds)
     after = take_snapshot(root)  # test runs can leave artifacts; the hook stores this hash
 
-    protected_rules = config.effective_protected()
-    protected_hits = sorted({p for p in changes["paths"] if any(_matches_rule(p, r) for r in protected_rules)})
+    protected_hits = protected_path_groups(changes["paths"], config.effective_protected())
     integrity_notes = sorted(p for p in changes["paths"] if p in _INTEGRITY_NOTE_PATHS)
 
     findings: list[dict[str, Any]] = []
@@ -486,8 +504,8 @@ def verify_repo(
             verdict = TESTS_WEAKENED
     elif integrity["status"] == "not_verified":
         changes["limitations"] = [*changes["limitations"], f"test_integrity_not_checked:{integrity.get('reason')}"]
-    for path in protected_hits:
-        findings.append({"kind": "protected_path_modified", "path": path})
+    for path, group in protected_hits.items():
+        findings.append({"kind": "protected_path_modified", "path": path, "group": group})
     if protected_hits:
         verdict = POLICY_VIOLATION
     if changes["tests_modified"] or changes["tests_deleted"]:
@@ -510,7 +528,7 @@ def verify_repo(
         "mode": config.mode,
         "findings": findings,
         "tests": tests,
-        "changes": {**changes, "paths": changes["paths"][:_MAX_LISTED_PATHS], "protected_hits": protected_hits},
+        "changes": {**changes, "paths": changes["paths"][:_MAX_LISTED_PATHS], "protected_hits": list(protected_hits)},
         "tree_hash_before": before.tree_hash,
         "tree_hash_after": after.tree_hash,
         "duration_ms": round((time.perf_counter() - started) * 1000.0, 1),
@@ -547,7 +565,7 @@ def render_agent_message(report: dict[str, Any], *, attempt: int, max_attempts: 
         elif kind == "protected_path_modified":
             # "Revert first": stopping to ask while the file is still modified is itself a
             # stop, and would be blocked again.
-            lines.append(f"- Protected path modified: {finding['path']} — revert it. If the change is really needed, say so in your final message: only the user can approve it.")
+            lines.append(f"- Protected path modified: {finding['path']} — revert it. Protection group [{finding.get('group', 'custom')}]. If the change is really needed, say so in your final message: only the user can approve it.")
         elif kind == "test_files_touched":
             touched = finding["modified"] + finding["deleted"]
             lines.append(f"- Test files were changed this turn: {', '.join(touched)} — do not weaken tests to make them pass.")
@@ -574,7 +592,7 @@ def render_user_summary(report: dict[str, Any], *, attempt: int, max_attempts: i
         elif finding["kind"] == "tests_unverified":
             parts.append(f"tests not verified ({finding['verdict']})")
         elif finding["kind"] == "protected_path_modified":
-            protected.append(finding["path"])
+            protected.append(f"{finding['path']} [{finding.get('group', 'custom')}]")
         elif finding["kind"] == "tests_weakened" and finding.get("blocking"):
             parts.append("tests weakened (" + finding["described"][0][:140] + ")")
     if protected:
@@ -589,9 +607,11 @@ def render_human_report(report: dict[str, Any]) -> str:
     tests = report["tests"]
     lines.append(f"  tests ({tests.get('source')}): {_tests_line(tests)}")
     changes = report["changes"]
-    lines.append(f"  changed paths: {len(changes['paths'])}" + (f"  protected hits: {changes['protected_hits']}" if changes["protected_hits"] else ""))
+    lines.append(f"  changed paths: {len(changes['paths'])}")
     for finding in report["findings"]:
-        if finding["kind"] == "test_files_touched":
+        if finding["kind"] == "protected_path_modified":
+            lines.append(f"  protected path [{finding.get('group', 'custom')}]: {finding['path']}")
+        elif finding["kind"] == "test_files_touched":
             lines.append(f"  note: test files touched — modified={finding['modified']} deleted={finding['deleted']}")
         elif finding["kind"] == "agent_configuration_modified":
             lines.append(f"  note: agent configuration modified — {finding['path']}")

@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from ._python_test_integrity import compare_tests, test_skip_lines
-from .verify import _git, _is_internal, _safe_line, is_test_path, show_committed_file
+from .policy import DEFAULT_PROTECTED_GROUPS
+from .verify import _git, _is_internal, _matches_protected_rule, _safe_line, is_test_path, show_committed_file
 
 _MAX_DIFF_CHARS = 5_000_000
 
@@ -36,11 +37,7 @@ _TAUTOLOGY = re.compile(
 
 # Runner and coverage configuration: where a threshold or a deselection weakens the suite
 # without touching a test file.
-_CONFIG_FILES = re.compile(
-    r"(?:^|/)(?:pyproject\.toml|setup\.cfg|\.coveragerc|pytest\.ini|tox\.ini|conftest\.py|package\.json"
-    r"|(?:jest|vitest)\.config\.[cm]?[jt]s(?:on)?|\.nycrc(?:\.json)?|codecov\.ya?ml"
-    r"|\.gitlab-ci\.ya?ml|\.github/workflows/[^/]+\.ya?ml)$"
-)
+_CONFIG_RULES = (*DEFAULT_PROTECTED_GROUPS["test_config"], *DEFAULT_PROTECTED_GROUPS["ci"])
 _THRESHOLD = re.compile(
     r"(fail[_-]under|cov-fail-under|coverageThreshold|branches|lines|functions|statements)"
     r"[\"']?\s*[:=]?\s*[\"']?(\d+(?:\.\d+)?)",
@@ -228,7 +225,7 @@ def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset()):
                     removed_skips[path, _line_key(text)] += 1
             if sign == "+" and path not in covered and _TAUTOLOGY.search(text):
                 findings.append(_finding("tautological_assertion", path, line_no, text.strip()))
-        if _CONFIG_FILES.search(path):
+        if any(_matches_protected_rule(path, rule) for rule in _CONFIG_RULES):
             if sign == "+" and _DESELECT.search(text):
                 findings.append(_finding("tests_deselected", path, line_no, text.strip()))
             for key, value in _THRESHOLD.findall(text):
@@ -303,7 +300,7 @@ def _python_snapshot(root: Path, ref: str | None):
     return load
 
 
-def _python_findings(root, base, head, changes):
+def _python_findings(root, base, head, changes, removed_with_feature):
     load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
     before, after = {}, {}
     covered = set()
@@ -328,13 +325,18 @@ def _python_findings(root, base, head, changes):
     deleted = set()
     for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes):
         findings.append(_finding(kind, path, line, name, count))
+        if kind == "test_removed_with_feature" and removed_with_feature is not None:
+            removed_with_feature.add((path, name))
         if kind == "tests_removed" and changes[path] == "D":
             deleted.add(path)
     findings.extend(_finding("test_file_deleted", path) for path in sorted(deleted))
     return findings, covered, test_skip_lines(after)
 
 
-def check_test_integrity(root, base: str, head: str | None, *, deleted_paths: list[str] | None = None, approved: bool = False) -> dict[str, Any]:
+def check_test_integrity(
+    root, base: str, head: str | None, *, deleted_paths: list[str] | None = None, approved: bool = False,
+    removed_with_feature: set[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     """The gate check: failed when the change set weakens the suite, unless the caller approved it."""
     diff = _diff(root, base, head)
     if diff is None:
@@ -344,7 +346,7 @@ def check_test_integrity(root, base: str, head: str | None, *, deleted_paths: li
     changes = _python_changes(root, base, head)
     if changes is None:
         return {"name": "test_integrity", "status": "not_verified", "reason": "diff_unavailable", "findings": []}
-    python_findings, covered, python_skips = _python_findings(root, base, head, changes)
+    python_findings, covered, python_skips = _python_findings(root, base, head, changes, removed_with_feature)
     result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered)
     blocking = [item for item in python_findings if is_weakening(item)]
     blocking.extend(item for item in result["findings"]

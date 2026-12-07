@@ -49,6 +49,7 @@ from .verify import (
     data_dir,
     is_test_path,
     observe_tests,
+    protected_path_groups,
 )
 from .test_outcomes import check_test_outcomes, render_outcomes
 from .verify_hook import load_verify_config
@@ -205,18 +206,24 @@ def tree_problems(root: Path, head_sha: str, *, receipt_dir: Path | None = None)
 
 
 def check_protected_paths(paths: list[str], rules: tuple[str, ...], *, approved: bool, policy_invalid: bool = False) -> dict[str, Any]:
-    hits = sorted({p for p in paths if any(_matches_rule(p, r) for r in rules)})
+    groups = protected_path_groups(paths, rules)
+    result = {"name": "protected_paths", "hits": list(groups), "groups": groups, "rules": list(rules)}
     if policy_invalid and not approved:
         # The base policy could not be read, so which paths it protects is unknown: judging
         # against the built-in list alone would quietly pass what the policy meant to stop.
-        return {"name": "protected_paths", "status": NOT_VERIFIED, "reason": "policy_invalid_at_base", "hits": hits, "rules": list(rules)}
-    if not hits:
-        return {"name": "protected_paths", "status": PASSED, "hits": [], "rules": list(rules)}
+        return {**result, "status": NOT_VERIFIED, "reason": "policy_invalid_at_base"}
+    if not groups:
+        return {**result, "status": PASSED}
     if approved:
         # The approval comes from the caller's trusted configuration (for example a CI job
         # that runs only after a person approved the merge request), never from the change.
-        return {"name": "protected_paths", "status": PASSED, "hits": hits, "rules": list(rules), "approved_by_caller": True}
-    return {"name": "protected_paths", "status": FAILED, "hits": hits, "rules": list(rules)}
+        return {**result, "status": PASSED, "approved_by_caller": True}
+    return {**result, "status": FAILED}
+
+
+def _protected_hits_detail(result: dict[str, Any]) -> str:
+    groups = result.get("groups", {})
+    return ", ".join(f"{path} [{groups[path]}]" if path in groups else path for path in result["hits"][:5])
 
 
 def check_agent_scope(
@@ -487,13 +494,15 @@ def run_gate(
         })
         return receipt
 
+    removed_with_feature: set[tuple[str, str]] = set()
     results: list[dict[str, Any]] = [
         check_protected_paths(
             paths, config.effective_protected(), approved=approve_protected,
             policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
         ),
         check_added_secrets(root, fork_point, head_sha),
-        check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes),
+        check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes,
+                             removed_with_feature=removed_with_feature),
     ]
     scope = check_agent_scope(paths, config.agent_scopes, author, approved=approve_scope)
     if scope is not None:
@@ -504,6 +513,7 @@ def run_gate(
             root, fork_point, base_junit=base_junit, head_junit=head_junit,
             run_outcomes=run_outcomes, test_command=test_command, timeout_s=timeout_s,
             approved=approve_test_changes, unavailable_reason=",".join(problems) if run_outcomes else None,
+            removed_with_feature=removed_with_feature,
         ))
     if problems:
         # Running tests here would test a different tree than the one that lands.
@@ -640,8 +650,8 @@ def _check_line(result: dict[str, Any]) -> str:
         if status == NOT_VERIFIED:
             return f"  ? protected paths: not checked ({result.get('reason')})"
         if result.get("approved_by_caller"):
-            return f"  {mark} protected paths: changed with caller approval — {', '.join(result['hits'][:5])}"
-        return f"  {mark} protected paths: " + (", ".join(result["hits"][:5]) + " (policy read from the base commit)" if result["hits"] else "none changed")
+            return f"  {mark} protected paths: changed with caller approval — {_protected_hits_detail(result)}"
+        return f"  {mark} protected paths: " + (_protected_hits_detail(result) + " (policy read from the base commit)" if result["hits"] else "none changed")
     if name == "secrets":
         if status == NOT_VERIFIED:
             return f"  ? secrets: not scanned ({result.get('reason')})"
@@ -861,9 +871,9 @@ def _check_line_ru(result: dict[str, Any]) -> str:
         if status == NOT_VERIFIED:
             return f"  ? защищённые пути: не проверены ({_reason_ru(result.get('reason'))})"
         if result.get("approved_by_caller"):
-            return f"  {mark} защищённые пути: изменены с разрешения — {', '.join(result['hits'][:5])}"
+            return f"  {mark} защищённые пути: изменены с разрешения — {_protected_hits_detail(result)}"
         if result["hits"]:
-            return f"  {mark} защищённые пути: {', '.join(result['hits'][:5])} (политика взята из базового коммита)"
+            return f"  {mark} защищённые пути: {_protected_hits_detail(result)} (политика взята из базового коммита)"
         return f"  {mark} защищённые пути: не затронуты"
     if name == "secrets":
         if status == NOT_VERIFIED:

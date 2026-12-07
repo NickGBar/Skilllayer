@@ -23,6 +23,8 @@ release:
   require_secret_check: true
 protected_paths:
   - migrations/
+protected_paths_remove:
+  - ".github/workflows/"
 verify:
   mode: block
   max_consecutive_blocks: 2
@@ -37,9 +39,17 @@ non-executable, and never creates a default policy.
 
 ## Protected paths and `skilllayer verify`
 
-`protected_paths` (repo-relative paths; a trailing `/` means everything under that directory —
-no absolute paths, `..`, backslashes or globs) and the `verify` block are read only by
-`skilllayer verify` and its Claude Code Stop hook; see [docs/VERIFY.md](docs/VERIFY.md).
+`protected_paths` adds repository-relative files or directory prefixes to the defaults.
+A trailing `/` includes everything under that directory. These entries may use literal paths only.
+The defaults cover CI, test and coverage configuration, and agent instructions. Multipurpose
+configuration files such as `pyproject.toml`, `setup.cfg`, and `package.json` are protected in full.
+To remove a default, copy its exact rule from the Gate receipt's `policy.protected_rules` into
+`protected_paths_remove`. Quote rules that start with `**/`, such as `"**/conftest.py"`, which
+matches that filename at any depth. The policy files themselves are always protected.
+
+Gate reads the policy at the base commit. The Claude Code Stop hook reads it from the commit
+at the start of the turn, and standalone Verify uses the current committed HEAD.
+See [Verify documentation](docs/VERIFY.md).
 `verify.mode` is `block` or `warn`, `max_consecutive_blocks` is 1–10, `test_timeout_seconds` is
 10–3600, `block_on_unverified` is a boolean. There is deliberately **no test-command field**:
 the policy is non-executable, and the command that runs comes from the caller's side
