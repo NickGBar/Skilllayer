@@ -470,10 +470,12 @@ def verify_repo(
     else:
         findings.append({"kind": "tests_unverified", "verdict": verdict, "outcome": tests.get("outcome")})
     # Imported here: weakened_tests builds on this module's git and path helpers.
-    from .weakened_tests import check_test_integrity, describe
+    from .weakened_tests import check_test_integrity, describe, is_weakening
 
     integrity = check_test_integrity(root, baseline_head or "HEAD", None, deleted_paths=changes["deleted"])
-    weakened = integrity.get("findings") or []
+    integrity_findings = integrity.get("findings") or []
+    weakened = [item for item in integrity_findings if is_weakening(item)]
+    findings.extend(item for item in integrity_findings if not is_weakening(item))
     if weakened:
         findings.append({
             "kind": "tests_weakened", "blocking": config.block_on_weakened_tests,
@@ -595,6 +597,10 @@ def render_human_report(report: dict[str, Any]) -> str:
             lines.append(f"  note: agent configuration modified — {finding['path']}")
         elif finding["kind"] == "tests_weakened":
             lines.append("  tests weakened: " + "; ".join(finding["described"][:5]))
+        elif finding["kind"] == "test_removed_with_feature":
+            from .weakened_tests import describe
+
+            lines.append("  " + describe(finding))
     if report["limitations"]:
         lines.append(f"  limitations: {report['limitations']}")
     if verdict in UNVERIFIED_VERDICTS:

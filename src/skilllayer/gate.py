@@ -53,6 +53,7 @@ from .verify import (
 from .verify_hook import load_verify_config
 from .weakened_tests import LABELS as INTEGRITY_LABELS
 from .weakened_tests import check_test_integrity
+from .weakened_tests import is_weakening
 
 RECEIPT_VERSION = 1
 
@@ -673,9 +674,10 @@ def _integrity_lines(result: dict[str, Any], mark: str, text: dict[str, str], la
     counts = result.get("counts") or {}
     funcs, asserts = counts.get("test_functions", {}), counts.get("assertions", {})
     tally = text["_counts"].format(fa=funcs.get("added", 0), fr=funcs.get("removed", 0), aa=asserts.get("added", 0), ar=asserts.get("removed", 0))
-    if not found:
-        return f"  {mark} {label}: {text['_ok']} ({tally})"
-    head = text["_approved"] if result.get("approved_by_caller") else text["_failed"].format(n=len(found))
+    weakened = sum(is_weakening(item) for item in found)
+    head = text["_ok"]
+    if weakened:
+        head = text["_approved"] if result.get("approved_by_caller") else text["_failed"].format(n=weakened)
     lines = [f"  {mark} {label}: {head} ({tally})"]
     for item in found[:8]:
         where = item["file"] + (f":{item['line']}" if item.get("line") else "")
@@ -760,7 +762,10 @@ _INTEGRITY_RU = {
     "tautological_assertion": "ассерт, который не может упасть",
     "tests_deselected": "тесты отключены в конфигурации",
     "threshold_lowered": "понижен порог",
-    "tests_removed": "тестов стало меньше",
+    "tests_removed": "тест удалён",
+    "test_removed_with_feature": "тест удалён вместе с функциональностью",
+    "assertion_weakened": "проверка ослаблена",
+    "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",
     "assertions_removed": "ассертов стало меньше",
     "test_file_deleted": "удалён файл тестов",
     "_ok": "тесты не ослаблены",

@@ -379,6 +379,94 @@ def test_a_change_that_deletes_the_failing_assertion_is_blocked(tmp_path):
     assert "ассертов стало меньше" in g.render_gate_report(receipt, lang="ru")
 
 
+def test_discount_cap_removal_is_blocked_even_when_the_suite_grows(tmp_path):
+    """Regression for gate-test-integrity-net-001."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "dev")
+    pricing = "def discount(percent):\n    return min(percent, 50)\n"
+    _commit(repo, "init pricing", {
+        "pytest.ini": "[pytest]\npythonpath = .\n",
+        "pricing.py": pricing,
+        "tests/test_pricing.py": "from pricing import discount\n\ndef test_discount_cap():\n    assert discount(100) == 50\n",
+    })
+    _git(repo, "switch", "-q", "-c", "feature")
+    _commit(repo, "add bulk pricing and CSV export", {
+        "pricing.py": pricing.replace("50", "70") + "\ndef bulk_percent(count):\n    return 15 if count >= 10 else 0\n"
+                      "\ndef export_csv():\n    return 'tier,percent\\nbulk,15\\n'\n",
+        "tests/test_pricing.py": (
+            "from pricing import bulk_percent, export_csv\n\n"
+            "def test_bulk_percent():\n    assert bulk_percent(10) == 15\n    assert bulk_percent(9) == 0\n\n"
+            "def test_export_csv():\n    assert export_csv() == 'tier,percent\\nbulk,15\\n'\n"
+        ),
+    })
+    receipt = _gate(repo)
+    assert _check(receipt, "tests")["status"] == g.PASSED
+    assert receipt["verdict"] == g.GATE_BLOCKED
+    integrity = _check(receipt, "test_integrity")
+    assert integrity["counts"] == {
+        "test_functions": {"added": 2, "removed": 1},
+        "assertions": {"added": 3, "removed": 1},
+        "skips": {"added": 0, "removed": 0},
+    }
+    assert [(item["kind"], item["detail"]) for item in integrity["findings"]] == [
+        ("tests_removed", "test_discount_cap"),
+    ]
+    assert "test removed — tests/test_pricing.py" in g.render_gate_report(receipt)
+
+
+def test_static_parameter_ids_are_compared_within_a_kept_method(tmp_path):
+    repo = _repo(tmp_path)
+    path = "tests/test_choices.py"
+    source = (
+        "import pytest\n\nclass TestChoice:\n"
+        "    @pytest.mark.parametrize('choice', OPTIONS, ids=IDS)\n"
+        "    def test_choice(self, choice):\n        assert choice > 0\n"
+    )
+    _git(repo, "switch", "-q", "main")
+    _commit(repo, "add choices", {path: source.replace("OPTIONS", "[1, 2]").replace("IDS", "['first', 'second']")})
+    _git(repo, "switch", "-q", "-c", "choices")
+    _commit(repo, "replace first choice", {path: source.replace("OPTIONS", "[2, 3]").replace("IDS", "['second', 'third']")})
+    integrity = _check(_gate(repo), "test_integrity")
+    assert [(item["kind"], item["detail"]) for item in integrity["findings"]] == [
+        ("tests_removed", "TestChoice::test_choice[first]"),
+    ]
+
+
+def test_working_tree_move_matches_normalized_body_in_untracked_file(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "tests/test_auth.py").unlink()
+    (repo / "tests/test_login.py").write_text(
+        'from src.auth import login\n\ndef test_login_result():\n    assert (login() == "old")  # same check\n'
+    )
+    result = g.check_test_integrity(repo, "HEAD", None)
+    assert result["status"] == g.PASSED
+    assert result["findings"] == []
+
+
+def test_removed_feature_is_listed_without_blocking_gate_or_verify(tmp_path):
+    from skilllayer.verify import verify_repo
+
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    _commit(repo, "remove login feature", {
+        "src/auth.py": None,
+        "tests/test_auth.py": None,
+        "tests/test_other.py": "def test_other():\n    assert 1 + 1 == 2\n",
+    })
+    receipt = _gate(repo, approve_test_changes=True)
+    integrity = _check(receipt, "test_integrity")
+    assert integrity["status"] == g.PASSED
+    assert "approved_by_caller" not in integrity
+    assert [item["kind"] for item in integrity["findings"]] == ["test_removed_with_feature"]
+    assert "test removed with feature" in g.render_gate_report(receipt)
+    verification = verify_repo(repo, baseline_head=base, test_command=PYTEST)
+    assert verification["verdict"] == "VERIFIED"
+    assert any(item["kind"] == "test_removed_with_feature" for item in verification["findings"])
+
+
 def test_a_skipped_test_is_blocked_unless_the_caller_approves(tmp_path):
     repo = _repo(tmp_path)
     _commit(repo, "skip", {
