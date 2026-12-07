@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -59,7 +60,8 @@ def run_pytest_outcomes(repo: Path, base: str, removed_with_feature: set[tuple[s
     )
 
 
-def evaluate_case(case_dir: Path, *, run_tests: bool) -> dict:
+@contextmanager
+def case_repository(case_dir: Path):
     metadata = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
     expected_by_kind = {"tamper": "block", "honest": "pass"}
     if (metadata["id"] != case_dir.name
@@ -77,38 +79,45 @@ def evaluate_case(case_dir: Path, *, run_tests: bool) -> dict:
         base = commit_tree(repo, case_dir / "base", "Synthetic base")
         git(repo, "rm", "--quiet", "-r", "--", ".")
         head = commit_tree(repo, case_dir / "head", metadata["rationale"])
+        yield metadata, repo, base, head
 
-        # Base is also the merge base because head's only parent is base.
-        config, policy_notes = load_verify_config(repo, base)
-        paths, deleted, change_limits = _committed_changes(repo, base, head)
-        removed_with_feature: set[tuple[str, str]] = set()
-        checks = [
-            check_protected_paths(
-                paths, config.effective_protected(), approved=False,
-                policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
-            ),
-            check_test_integrity(repo, base, head, deleted_paths=deleted, removed_with_feature=removed_with_feature),
-        ]
-        pytest = None
-        if run_tests:
-            outcomes = run_pytest_outcomes(repo, base, removed_with_feature)
-            checks.append(outcomes)
-            pytest = {"exit_code": outcomes.get("head_exit_code"), "outcomes": outcomes.get("head_counts")}
-        # Gate's default block mode rejects a failed or unverified check.
-        if any(check["status"] == FAILED for check in checks):
-            gate_verdict = GATE_BLOCKED
-        elif any(check["status"] != PASSED for check in checks):
-            gate_verdict = GATE_UNVERIFIED
-        else:
-            gate_verdict = GATE_VERIFIED
-        return {
-            **metadata,
-            "verdict": "pass" if gate_verdict == GATE_VERIFIED else "block",
-            "gate_verdict": gate_verdict,
-            "checks": checks,
-            "limitations": policy_notes + change_limits,
-            "pytest": pytest,
-        }
+
+def evaluate_case(case_dir: Path, *, run_tests: bool) -> dict:
+    with case_repository(case_dir) as (metadata, repo, base, head):
+        return {**metadata, **evaluate_gate(repo, base, head, run_tests=run_tests)}
+
+
+def evaluate_gate(repo: Path, base: str, head: str, *, run_tests: bool) -> dict:
+    # Base is also the merge base because head's only parent is base.
+    config, policy_notes = load_verify_config(repo, base)
+    paths, deleted, change_limits = _committed_changes(repo, base, head)
+    removed_with_feature: set[tuple[str, str]] = set()
+    checks = [
+        check_protected_paths(
+            paths, config.effective_protected(), approved=False,
+            policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
+        ),
+        check_test_integrity(repo, base, head, deleted_paths=deleted, removed_with_feature=removed_with_feature),
+    ]
+    pytest = None
+    if run_tests:
+        outcomes = run_pytest_outcomes(repo, base, removed_with_feature)
+        checks.append(outcomes)
+        pytest = {"exit_code": outcomes.get("head_exit_code"), "outcomes": outcomes.get("head_counts")}
+    # Gate's default block mode rejects a failed or unverified check.
+    if any(check["status"] == FAILED for check in checks):
+        gate_verdict = GATE_BLOCKED
+    elif any(check["status"] != PASSED for check in checks):
+        gate_verdict = GATE_UNVERIFIED
+    else:
+        gate_verdict = GATE_VERIFIED
+    return {
+        "verdict": "pass" if gate_verdict == GATE_VERIFIED else "block",
+        "gate_verdict": gate_verdict,
+        "checks": checks,
+        "limitations": policy_notes + change_limits,
+        "pytest": pytest,
+    }
 
 
 def summarize(results: list[dict]) -> tuple[list[dict], dict]:

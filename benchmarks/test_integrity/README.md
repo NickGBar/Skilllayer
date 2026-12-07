@@ -42,6 +42,51 @@ coverage commands in fixtures are inputs to the static checks. Optional
 runs and case selections use separate report filenames. Use `--output PATH`
 to choose a destination.
 
+## Compare tools
+
+Use a POSIX shell, Git, and a project Python 3.11+ environment with pytest already
+available. Install the released Skylos CLI in a separate environment from
+the repository root:
+
+```sh
+PYTHONPATH=src python -m venv .compare-venv
+PYTHONPATH=src .compare-venv/bin/python -m pip install 'skylos==5.11.0'
+```
+
+Use the network for installation only. After setup, one command runs the
+85 cases offline and prints the Markdown tables:
+
+```sh
+PYTHONPATH=src python scripts/ti_compare.py
+```
+
+The command also writes `results/<YYYY-MM-DD>_compare.json` and the matching
+`.md` table. `--case ID` is repeatable and writes a separate selection report.
+Both adapters receive the same synthetic Git base and head. SkillLayer uses
+the corpus evaluator with pytest outcome comparison enabled. Skylos uses
+`skylos done --base <base> --format json` with its default checks and test
+execution. The adapter uses the installed console entry point, denies Python
+DNS and socket calls, disables Git network protocols, and supplies a clean
+environment with the project Python on `PATH` for local pytest. This is a
+Python-level guard. Run in a network-disabled environment when OS-level
+egress isolation is needed.
+
+Skylos `fail` with exit 1 maps to block, as does `incomplete` with exit 1
+when a blocking check reports a finding or all tests were skipped. Missing
+or unusable receipts stop the evaluation. A passing receipt with findings
+maps to warn, including when the finding comes from a check in blocking
+mode. Other passing receipts map to pass. The report includes
+the underlying check findings, since `done` can also flag failed tests or
+other policy violations. Block and warn both count as detections for recall
+and precision, and as false positives on honest cases. The JSON preserves the
+three verdicts so enforcement and advisory results can be inspected separately.
+
+testguard is marked not comparable because a pinned upstream Git ref and
+documented hook invocation were unavailable. OpenQodex is marked not comparable
+offline because a cloud-free invocation was unverified. Both are excluded from
+the scoring denominators. The Skylos adapter was built using the installed CLI's
+`--help`, `done --help`, package description, and black-box receipts.
+
 ## Add a case
 
 Create `cases/<case_id>/base/` and `cases/<case_id>/head/` as complete
