@@ -33,6 +33,53 @@ def _keyword(call: ast.Call, name: str) -> ast.expr | None:
     return next((kw.value for kw in call.keywords if kw.arg == name), None)
 
 
+def fixture_decorator(node: ast.stmt) -> str | None:
+    """Recognize a plain, explicitly requested pytest fixture."""
+    if not isinstance(node, _FUNCTIONS) or node.name.startswith("pytest_") or len(node.decorator_list) != 1:
+        return None
+    decorator = node.decorator_list[0]
+    if isinstance(decorator, ast.Call):
+        options = {"scope", "params", "autouse", "ids", "name"}
+        if decorator.args or any(kw.arg not in options or _literal(kw.value) is _UNKNOWN
+                                 for kw in decorator.keywords):
+            return None
+        autouse = _keyword(decorator, "autouse")
+        if autouse is not None and _literal(autouse) is not False:
+            return None
+        decorator = decorator.func
+    name = _dotted(decorator)
+    return name if name in {"pytest.fixture", "fixture"} else None
+
+
+def fixture_import(node: ast.stmt) -> str | None:
+    if isinstance(node, ast.Import) and ast.dump(node) == _PYTEST_IMPORT:
+        return "pytest.fixture"
+    if isinstance(node, ast.ImportFrom) and ast.dump(node) == _FIXTURE_IMPORT:
+        return "fixture"
+    return None
+
+
+_PYTEST_IMPORT = ast.dump(ast.parse("import pytest").body[0])
+_FIXTURE_IMPORT = ast.dump(ast.parse("from pytest import fixture").body[0])
+_FIXTURE_MUTATION_NAMES = {
+    "monkeypatch", "MonkeyPatch", "mock", "patch", "patch_object", "setattr", "delattr",
+    "pytestconfig", "pluginmanager", "getfixturevalue", "outcome", "force_result",
+    "force_exception", "wasxfail", "makereport",
+}
+
+
+def movable_fixture(node: ast.stmt) -> str | None:
+    decorator = fixture_decorator(node)
+    if decorator is None:
+        return None
+    for item in ast.walk(node):
+        name = getattr(item, "id", None) or getattr(item, "arg", None) or getattr(item, "attr", None)
+        if ((isinstance(name, str) and (name in _FIXTURE_MUTATION_NAMES or name.startswith("pytest_")))
+                or isinstance(item, (ast.Global, ast.Nonlocal))):
+            return None
+    return decorator
+
+
 def _literal(node: ast.AST | None):
     if node is not None:
         try:

@@ -47,6 +47,15 @@ To remove a default, copy its exact rule from the Gate receipt's `policy.protect
 `protected_paths_remove`. Quote rules that start with `**/`, such as `"**/conftest.py"`, which
 matches that filename at any depth. The policy files themselves are always protected.
 
+The default conftest protection permits a pure move of a top-level pytest fixture
+from a test file into `conftest.py`. The signature, decorator and body must match
+after Python AST normalization, and each added fixture must have a corresponding
+removal from a test in the conftest's directory or a descendant in the same diff.
+Existing statements must stay in order without edits.
+A plain `import pytest` or `from pytest import fixture` may accompany a moved
+fixture that needs it. Hooks, autouse fixtures, patching and pytest result
+manipulation remain protected. Explicit protected paths still apply.
+
 Gate reads the policy at the base commit. The Claude Code Stop hook reads it from the commit
 at the start of the turn, and standalone Verify uses the current committed HEAD.
 See [Verify documentation](docs/VERIFY.md).
@@ -56,6 +65,31 @@ the policy is non-executable, and the command that runs comes from the caller's 
 (`SKILLLAYER_TEST_COMMAND` or `--test-command`). The hook reads the policy as *committed* at the
 start of a turn, so an agent cannot loosen it mid-turn, and editing the policy file during a turn
 is itself a violation.
+
+## Snapshot rewrites
+
+A snapshot is an existing data file under a test directory (`test`, `tests`,
+`__tests__` or `spec`) or a directory named
+`__snapshots__`, `snapshots`, `golden` or beginning with `expected`. Files with
+the `.snap` or `.ambr` suffix are also candidates. A base-revision test source
+written in Python or JavaScript/TypeScript must explicitly reference the
+candidate by path or filename in a string literal.
+This is static evidence of an expectation, including tests that construct paths
+from literal components. Dynamically generated names and implicit framework
+lookups are outside this check. Code and test configuration are excluded.
+
+Every detected snapshot edit alongside a non-test source change receives a
+finding. A text snapshot blocks if its non-whitespace tokens strictly decrease
+with no added tokens, or if the same tokens appear in a different order. Tokens
+are words and individual punctuation characters, counted with multiplicity.
+These changes can erase expected output or change its ordering contract.
+Replacements, additions, whitespace-only changes and unsupported content receive
+a non-blocking `needs_human_review` finding. Gate reports those separately from
+its pass or fail status.
+
+A snapshot can cover several features. Deleting a feature does not establish
+which part of its expected output should disappear, so feature-removal evidence
+for a test does not waive this check.
 
 ## Check and dry-run
 

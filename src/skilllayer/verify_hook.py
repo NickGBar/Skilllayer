@@ -163,6 +163,10 @@ def _observations(report: dict[str, Any]) -> list[str]:
             notes.append("test files were changed this turn (" + ", ".join(touched[:5]) + (", ..." if len(touched) > 5 else "") + ")")
         elif finding["kind"] == "agent_configuration_modified":
             notes.append(f"agent configuration was changed ({finding['path']})")
+        elif finding["kind"] == "snapshot_rewritten_with_code":
+            from .weakened_tests import describe
+
+            notes.append(describe(finding))
         elif finding["kind"] == "tests_weakened" and not finding.get("blocking"):
             notes.append("tests were weakened this turn: " + "; ".join(finding["described"][:3]))
     return notes

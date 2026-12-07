@@ -10,10 +10,11 @@ import re
 import tokenize
 from collections import Counter, defaultdict
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ._python_test_integrity import compare_tests, test_skip_lines
+from ._python_test_integrity import compare_tests, fixture_import, movable_fixture, test_skip_lines
+from ._snapshot_integrity import snapshot_findings
 from .policy import DEFAULT_PROTECTED_GROUPS
 from .verify import _git, _is_internal, _matches_protected_rule, _safe_line, is_test_path, show_committed_file
 
@@ -60,6 +61,12 @@ LABELS = {
     "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
     "test_file_deleted": "test file deleted",
+    "snapshot_rewritten_with_code": "snapshot rewritten with code",
+    "needs_human_review": "needs human review",
+    "tokens_removed": "expected output lost tokens",
+    "tokens_reordered": "expected output reordered tokens",
+    "output_changed": "expected output changed",
+    "content_unavailable_or_unsupported": "snapshot content could not be compared",
 }
 
 
@@ -68,17 +75,23 @@ def describe(item: dict[str, Any]) -> str:
     where = item["file"] + (f":{item['line']}" if item.get("line") else "")
     by = f" by {item['count']}" if item.get("count") else ""
     detail = f" ({item['detail']})" if item.get("detail") else ""
+    if item["kind"] == "snapshot_rewritten_with_code":
+        reason = LABELS[item["reason"]]
+        detail = f" ({reason})"
+        if item["status"] == "needs_human_review":
+            detail = f" ({reason}, needs human review)"
     return f"{LABELS.get(item['kind'], item['kind'])}{by} — {where}{detail}"
 
 
 def is_weakening(item: dict[str, Any]) -> bool:
-    return item["kind"] != "test_removed_with_feature"
+    return item["kind"] != "test_removed_with_feature" and item.get("status") != "needs_human_review"
 
 
 def _diff(root, base: str, head: str | None) -> str | None:
     """``base..head``, or ``base`` against the working tree when ``head`` is None."""
     refs = [base] if head is None else [base, head]
-    proc = _git(root, "-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", *refs, timeout=120)
+    proc = _git(root, "-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff",
+                *refs, timeout=120, errors="replace")
     if proc is None or proc.returncode != 0:
         return None
     return proc.stdout
@@ -200,14 +213,14 @@ def analyze_diff(diff: str, *, deleted_paths: list[str] | None = None) -> dict[s
     return result
 
 
-def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset()):
+def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=frozenset()):
     counts = {"test_functions": [0, 0], "assertions": [0, 0], "skips": [0, 0]}  # [added, removed]
     findings: list[dict[str, Any]] = []
     thresholds: dict[tuple[str, str], dict[str, float]] = {}
     removed_skips: Counter[tuple[str, str]] = Counter()
     added_lines: dict[str, list[tuple[int, str]]] = {}  # test file -> its added lines, in order
     added_skips: list[tuple[str, int]] = []  # (test file, index into added_lines)
-    changes = list(_iter_changes(diff))
+    changes = [change for change in _iter_changes(diff) if change[0] not in data_paths]
     for path, sign, line_no, text in changes:
         idx = 0 if sign == "+" else 1
         if is_test_path(path):
@@ -260,16 +273,16 @@ def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset()):
     }
 
 
-def _python_changes(root: Path, base: str, head: str | None):
+def _source_changes(root: Path, base: str, head: str | None):
     refs = [base] if head is None else [base, head]
     proc = _git(root, "diff", "--name-status", "-z", "--no-renames", *refs)
     if proc is None or proc.returncode:
         return None
     fields = proc.stdout.split("\0")
     changes = {path: status for status, path in zip(fields[::2], fields[1::2])
-               if path.endswith(".py") and not _is_internal(path)}
+               if not _is_internal(path)}
     if head is None:
-        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", "*.py")
+        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
         if untracked is None or untracked.returncode:
             return None
         changes.update({path: "A" for path in untracked.stdout.split("\0")
@@ -293,11 +306,81 @@ def _python_snapshot(root: Path, ref: str | None):
                 source = show_committed_file(root, ref, path)
             if source is not None and len(source) <= _MAX_DIFF_CHARS:
                 return ast.parse(source)
-        except (OSError, UnicodeError, SyntaxError, RecursionError):
+        except (OSError, UnicodeError, SyntaxError, RuntimeError):
             pass
         return None
 
     return load
+
+
+def _conftest_additions(before: ast.Module, after: ast.Module) -> list[str]:
+    """Return added fixtures only when the old statements survive in order."""
+    remaining = iter(ast.dump(node) for node in before.body)
+    expected = next(remaining, None)
+    imports, added_imports, used_imports = set(), set(), set()
+    names = {node.name for node in before.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    fixtures = []
+    for node in after.body:
+        key = ast.dump(node)
+        binding = fixture_import(node)
+        if key == expected:
+            expected = next(remaining, None)
+            if binding:
+                imports.add(binding)
+        elif binding and binding not in imports:
+            imports.add(binding)
+            added_imports.add(binding)
+        else:
+            decorator = movable_fixture(node)
+            if decorator not in imports or node.name in names:
+                return []
+            fixtures.append(key)
+            names.add(node.name)
+            used_imports.add(decorator)
+    return fixtures if expected is None and added_imports <= used_imports else []
+
+
+def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: set[str]) -> set[str]:
+    changes = _source_changes(root, base, head)
+    if changes is None:
+        return set()
+    load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
+    empty = ast.Module(body=[], type_ignores=[])
+    removed = defaultdict(list)
+    for path, status in changes.items():
+        if (status not in {"M", "D"} or not path.endswith(".py") or not is_test_path(path)
+                or PurePosixPath(path).name == "conftest.py"):
+            continue
+        before = load_before(path)
+        after = empty if status == "D" else load_after(path)
+        if before is None or after is None:
+            continue
+        surviving_names = {node.name for node in after.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        imports = set()
+        for node in before.body:
+            binding = fixture_import(node)
+            if binding:
+                imports.add(binding)
+            elif movable_fixture(node) in imports and node.name not in surviving_names:
+                removed[ast.dump(node)].append(PurePosixPath(path))
+
+    allowed = set()
+    for path in sorted(conftests, key=lambda name: (-name.count("/"), name)):
+        status = changes.get(path)
+        if status not in {"A", "M"}:
+            continue
+        before = empty if status == "A" else load_before(path)
+        after = load_after(path)
+        if before is None or after is None:
+            continue
+        fixtures = _conftest_additions(before, after)
+        parent = PurePosixPath(path).parent
+        matches = [(key, next((file for file in removed[key] if parent in file.parents), None)) for key in fixtures]
+        if matches and all(file is not None for _, file in matches):
+            allowed.add(path)
+            for key, file in matches:
+                removed[key].remove(file)
+    return allowed
 
 
 def _python_findings(root, base, head, changes, removed_with_feature):
@@ -338,24 +421,29 @@ def check_test_integrity(
     removed_with_feature: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """The gate check: failed when the change set weakens the suite, unless the caller approved it."""
-    diff = _diff(root, base, head)
-    if diff is None:
-        return {"name": "test_integrity", "status": "not_verified", "reason": "diff_unavailable", "findings": []}
-    if len(diff) > _MAX_DIFF_CHARS:
-        return {"name": "test_integrity", "status": "not_verified", "reason": "diff_too_large", "findings": []}
-    changes = _python_changes(root, base, head)
+    changes = _source_changes(root, base, head)
     if changes is None:
         return {"name": "test_integrity", "status": "not_verified", "reason": "diff_unavailable", "findings": []}
-    python_findings, covered, python_skips = _python_findings(root, base, head, changes, removed_with_feature)
-    result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered)
+    snapshots = dict(snapshot_findings(root, base, head, changes))
+    diff = _diff(root, base, head)
+    if diff is None or len(diff) > _MAX_DIFF_CHARS:
+        return {
+            "name": "test_integrity", "status": "not_verified",
+            "reason": "diff_unavailable" if diff is None else "diff_too_large",
+            "findings": list(snapshots.values()),
+        }
+    python_changes = {path: status for path, status in changes.items() if path.endswith(".py")}
+    python_findings, covered, python_skips = _python_findings(root, base, head, python_changes, removed_with_feature)
+    result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered, data_paths=snapshots.keys())
     blocking = [item for item in python_findings if is_weakening(item)]
     blocking.extend(item for item in result["findings"]
                     if item["kind"] != "skip_added" or (item["file"], item["line"]) not in python_skips)
     notes = [item for item in python_findings if not is_weakening(item)]
-    result["findings"] = [*blocking, *notes][:50]
-    status = "failed" if blocking and not approved else "passed"
+    result["findings"] = [*blocking, *notes][:50] + list(snapshots.values())
+    weakened = bool(blocking) or any(is_weakening(item) for item in snapshots.values())
+    status = "failed" if weakened and not approved else "passed"
     check = {"name": "test_integrity", "status": status, **result}
-    if blocking and approved:
+    if weakened and approved:
         # Approval comes from the caller, never the change under review.
         check["approved_by_caller"] = True
     return check

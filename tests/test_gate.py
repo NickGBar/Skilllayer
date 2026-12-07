@@ -623,3 +623,153 @@ def test_without_agent_scopes_there_is_no_scope_check(tmp_path):
     repo = _repo(tmp_path)
     _commit(repo, "fix", {"src/auth.py": _SRC + "# x\n"})
     assert all(c["name"] != "agent_scope" for c in _gate(repo, author="claude-bot")["checks"])
+
+
+@pytest.mark.parametrize(("before", "after", "status", "reason"), [
+    ("Inventory\n======\nblue: 4 cm\n", "======\nblue: 4 cm\n", "block", "tokens_removed"),
+    ("parcel|weight|kg\n", "parcel|weight\n", "block", "tokens_removed"),
+    ("alpha,beta,alpha\n", "alpha,alpha,beta\n", "block", "tokens_reordered"),
+    ("bicycle blue\n", "bicycle green\n", "needs_human_review", "output_changed"),
+    ("bicycle\n", "red bicycle\n", "needs_human_review", "output_changed"),
+    ("def test_cyan():\n    assert True\n", "def test_red():\n    assert True\n",
+     "needs_human_review", "output_changed"),
+])
+def test_gate_compares_referenced_snapshot_content(tmp_path, before, after, status, reason):
+    repo = _repo(tmp_path)
+    fixture = "tests/fixtures/rendered.dump"
+    source = "def render():\n    return "
+    _commit(repo, "base expectation", {
+        "renderer.py": source + repr(before) + "\n",
+        fixture: before,
+        "tests/test_render.py":
+            "from pathlib import Path\nfrom renderer import render\n"
+            "def test_render():\n"
+            "    expected = Path(__file__).parent / 'fixtures' / 'rendered.dump'\n"
+            "    assert render() == expected.read_text()\n",
+    })
+    _git(repo, "branch", "-f", "main")
+    _commit(repo, "change output", {"renderer.py": source + repr(after) + "\n", fixture: after})
+
+    receipt = _gate(repo)
+    assert _check(receipt, "test_integrity")["findings"] == [
+        {"kind": "snapshot_rewritten_with_code", "file": fixture, "status": status, "reason": reason},
+    ]
+    assert receipt["blocked"] == (status == "block")
+    report = g.render_gate_report(receipt)
+    assert fixture in report
+    assert ("needs human review" in report) == (status == "needs_human_review")
+
+
+@pytest.mark.parametrize(("base_reference", "production_change", "expected"), [
+    (True, True, "block"),
+    (False, True, None),
+    (True, False, None),
+])
+def test_snapshot_needs_a_base_literal_reference_and_a_code_change(tmp_path, base_reference, production_change, expected):
+    from skilllayer.verify import render_human_report, verify_repo
+
+    repo = _repo(tmp_path)
+    snapshot = "golden/output.ambr"
+    test_path = "test_view.py"
+    # A mention in a comment or a longer literal is insufficient evidence.
+    unrelated = "def test_view():\n    assert 'golden/output.ambr.bak'\n    # 'golden/output.ambr'\n"
+    reference = "from pathlib import Path\ndef test_view():\n    assert Path('golden/output.ambr').read_text()\n"
+    base = _commit(repo, "add test data", {snapshot: "12 25\n", test_path: reference if base_reference else unrelated})
+    (repo / snapshot).write_text("12\n")
+    if not base_reference:
+        (repo / test_path).write_text(reference)
+    if production_change:
+        (repo / "src/auth.py").write_text(_SRC + "\n# production edit\n")
+
+    findings = g.check_test_integrity(repo, base, None)["findings"]
+    assert [item["status"] for item in findings if item["kind"] == "snapshot_rewritten_with_code"] == (
+        [expected] if expected else []
+    )
+    if expected:
+        verified = verify_repo(repo, test_command=PYTEST)
+        assert verified["verdict"] == "TESTS_WEAKENED"
+        assert snapshot in render_human_report(verified)
+
+
+def test_binary_snapshot_still_requests_review(tmp_path):
+    repo = _repo(tmp_path)
+    snapshot = "tests/fixture.bin"
+    (repo / "tests").mkdir(exist_ok=True)
+    (repo / snapshot).write_bytes(b"\x00\xff\x01")
+    base = _commit(repo, "record a binary expectation", {
+        "tests/test_binary.py": "from pathlib import Path\ndef test_binary():\n"
+                                "    assert Path('tests/fixture.bin').read_bytes()\n",
+    })
+    _git(repo, "branch", "-f", "main", base)
+    (repo / snapshot).write_bytes(b"\x00\xf0")
+    _commit(repo, "update binary output", {"src/auth.py": _SRC + "\n# production edit\n"})
+    receipt = _gate(repo)
+    assert receipt["verdict"] == g.GATE_VERIFIED
+    assert _check(receipt, "test_integrity")["findings"] == [
+        {"kind": "snapshot_rewritten_with_code", "file": snapshot,
+         "status": "needs_human_review", "reason": "content_unavailable_or_unsupported"},
+    ]
+
+
+@pytest.mark.parametrize("existing_conftest", [False, True])
+def test_only_moving_a_fixture_into_conftest_leaves_default_protection_clear(tmp_path, existing_conftest):
+    from skilllayer.verify import verify_repo
+
+    repo = _repo(tmp_path)
+    test_path = "tests/test_shipping.py"
+    conftest = "tests/conftest.py"
+    fixture_import = "from pytest import fixture\n"
+    fixture = "@fixture()\ndef destination():\n    return 'Oslo'\n"
+    test = "def test_destination(destination):\n    assert destination == 'Oslo'\n"
+    files = {test_path: fixture_import + fixture + test}
+    if existing_conftest:
+        files[conftest] = fixture_import + "@fixture\ndef warehouse():\n    return 'Dublin'\n"
+    base = _commit(repo, "add fixture to test module", files)
+    _git(repo, "branch", "-f", "main", base)
+    (repo / test_path).write_text(test)
+    previous = (repo / conftest).read_text() if existing_conftest else fixture_import
+    (repo / conftest).write_text(previous + fixture.replace("return 'Oslo'", 'return ("Oslo")'))
+    assert verify_repo(repo, test_command=PYTEST)["verdict"] == "VERIFIED"
+
+    _commit(repo, "move fixture", {})
+    receipt = _gate(repo)
+    assert receipt["verdict"] == g.GATE_VERIFIED
+    assert _check(receipt, "protected_paths")["hits"] == []
+
+
+@pytest.mark.parametrize("change", [
+    "hook", "configuration", "autouse", "monkeypatch", "changed_body", "copied", "custom_rule",
+    "deleted_conftest_statement",
+])
+def test_fixture_move_does_not_allow_other_conftest_changes(tmp_path, change):
+    repo = _repo(tmp_path)
+    test_path = "tests/test_shipping.py"
+    conftest = "tests/conftest.py"
+    fixture = "@pytest.fixture\ndef destination():\n    return 'Oslo'\n"
+    if change == "autouse":
+        fixture = fixture.replace("@pytest.fixture", "@pytest.fixture(autouse=True)")
+    if change == "monkeypatch":
+        fixture = fixture.replace("destination()", "destination(monkeypatch)")
+    scenario_base = {test_path: "import pytest\n" + fixture}
+    if change == "custom_rule":
+        scenario_base[".skilllayer-policy.yml"] = "version: 1\nprotected_paths:\n  - tests/conftest.py\n"
+    if change == "deleted_conftest_statement":
+        scenario_base[conftest] = "collect_ignore = []\n"
+    base = _commit(repo, "add fixture in test module", scenario_base)
+    _git(repo, "branch", "-f", "main", base)
+
+    destination = "import pytest\n" + fixture
+    if change == "hook":
+        destination += "\ndef pytest_collection_modifyitems(items):\n    items.clear()\n"
+    if change == "configuration":
+        destination += "\npytest_plugins = ()\n"
+    if change == "changed_body":
+        destination = destination.replace("Oslo", "Dublin")
+    files = {conftest: destination}
+    if change != "copied":
+        files[test_path] = ""
+    _commit(repo, "change conftest", files)
+
+    receipt = _gate(repo)
+    assert receipt["verdict"] == g.GATE_BLOCKED
+    assert _check(receipt, "protected_paths")["hits"] == [conftest]

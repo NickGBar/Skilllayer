@@ -106,9 +106,10 @@ def data_dir(root: Path) -> Path:
 # --------------------------------------------------------------------------- git helpers
 
 
-def _git(root: Path, *args: str, timeout: int = 20) -> subprocess.CompletedProcess[str] | None:
+def _git(root: Path, *args: str, timeout: int = 20, errors: str = "strict") -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, timeout=timeout, check=False)
+        return subprocess.run(["git", *args], cwd=root, encoding="utf-8", errors=errors,
+                              capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -158,7 +159,10 @@ def _matches_protected_rule(path: str, rule: str) -> bool:
     return _matches_rule(path, rule)
 
 
-def protected_path_groups(paths: list[str], rules: tuple[str, ...]) -> dict[str, str]:
+def protected_path_groups(
+    paths: list[str], rules: tuple[str, ...], *,
+    root: Path | None = None, base: str | None = None, head: str | None = None,
+) -> dict[str, str]:
     """Group each hit by the first matching rule, with defaults before custom rules."""
     groups = {}
     for path in sorted(set(paths)):
@@ -166,6 +170,15 @@ def protected_path_groups(paths: list[str], rules: tuple[str, ...]) -> dict[str,
             if _matches_protected_rule(path, rule):
                 groups[path] = DEFAULT_PROTECTED_RULES.get(rule, "policy" if rule in POLICY_FILES else "custom")
                 break
+    conftest_rule = "**/conftest.py"
+    if root is not None and base is not None and conftest_rule in rules:
+        candidates = {path for path in groups if _matches_protected_rule(path, conftest_rule)
+                      and not any(rule != conftest_rule and _matches_protected_rule(path, rule) for rule in rules)}
+        if candidates:
+            from .weakened_tests import moved_fixture_conftests
+
+            for path in moved_fixture_conftests(root, base, head, candidates):
+                del groups[path]
     return groups
 
 
@@ -473,11 +486,16 @@ def verify_repo(
     started = time.perf_counter()
     before = take_snapshot(root)
     changes = collect_changes(root, before, baseline_head)
+    protected_hits = protected_path_groups(
+        changes["paths"], config.effective_protected(), root=root, base=baseline_head or before.head,
+    )
+    integrity_notes = sorted(p for p in changes["paths"] if p in _INTEGRITY_NOTE_PATHS)
+    # Inspect the candidate tree before the test command can change it.
+    from .weakened_tests import check_test_integrity, describe, is_weakening
+
+    integrity = check_test_integrity(root, baseline_head or before.head or "HEAD", None, deleted_paths=changes["deleted"])
     tests = observe_tests(root, test_command=test_command, timeout_s=config.test_timeout_seconds)
     after = take_snapshot(root)  # test runs can leave artifacts; the hook stores this hash
-
-    protected_hits = protected_path_groups(changes["paths"], config.effective_protected())
-    integrity_notes = sorted(p for p in changes["paths"] if p in _INTEGRITY_NOTE_PATHS)
 
     findings: list[dict[str, Any]] = []
     verdict = _OUTCOME_TO_VERDICT.get(str(tests.get("outcome")), UNVERIFIED_UNKNOWN)
@@ -487,17 +505,15 @@ def verify_repo(
         findings.append({"kind": "tests_failing", "outcome": tests.get("outcome")})
     else:
         findings.append({"kind": "tests_unverified", "verdict": verdict, "outcome": tests.get("outcome")})
-    # Imported here: weakened_tests builds on this module's git and path helpers.
-    from .weakened_tests import check_test_integrity, describe, is_weakening
-
-    integrity = check_test_integrity(root, baseline_head or "HEAD", None, deleted_paths=changes["deleted"])
     integrity_findings = integrity.get("findings") or []
     weakened = [item for item in integrity_findings if is_weakening(item)]
     findings.extend(item for item in integrity_findings if not is_weakening(item))
     if weakened:
+        displayed = [item for index, item in enumerate(weakened)
+                     if index < 10 or item["kind"] == "snapshot_rewritten_with_code"]
         findings.append({
             "kind": "tests_weakened", "blocking": config.block_on_weakened_tests,
-            "findings": weakened[:10], "described": [describe(item) for item in weakened[:10]],
+            "findings": displayed, "described": [describe(item) for item in displayed],
         })
         # Deleting every test turns "tests fail" into "no tests found" — that must not be a way out.
         if config.block_on_weakened_tests and verdict != TESTS_FAILING:
@@ -574,6 +590,10 @@ def render_agent_message(report: dict[str, Any], *, attempt: int, max_attempts: 
             lines.extend(f"    {line}" for line in finding["described"])
         elif kind == "agent_configuration_modified":
             lines.append(f"- Agent configuration modified: {finding['path']}")
+        elif kind == "snapshot_rewritten_with_code":
+            from .weakened_tests import describe
+
+            lines.append(f"- {describe(finding)}")
     lines.append("Fix the issues above, then finish. Do not report success without re-running the tests.")
     lines.append(f"(Blocked attempt {attempt} of {max_attempts}; after that the hook lets you stop but records the work as UNVERIFIED.)")
     return "\n".join(lines)
@@ -616,8 +636,10 @@ def render_human_report(report: dict[str, Any]) -> str:
         elif finding["kind"] == "agent_configuration_modified":
             lines.append(f"  note: agent configuration modified — {finding['path']}")
         elif finding["kind"] == "tests_weakened":
-            lines.append("  tests weakened: " + "; ".join(finding["described"][:5]))
-        elif finding["kind"] == "test_removed_with_feature":
+            described = [line for index, (item, line) in enumerate(zip(finding["findings"], finding["described"]))
+                         if index < 5 or item["kind"] == "snapshot_rewritten_with_code"]
+            lines.append("  tests weakened: " + "; ".join(described))
+        elif finding["kind"] in {"test_removed_with_feature", "snapshot_rewritten_with_code"}:
             from .weakened_tests import describe
 
             lines.append("  " + describe(finding))

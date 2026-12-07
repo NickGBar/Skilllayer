@@ -205,8 +205,11 @@ def tree_problems(root: Path, head_sha: str, *, receipt_dir: Path | None = None)
 # --------------------------------------------------------------------------- checks
 
 
-def check_protected_paths(paths: list[str], rules: tuple[str, ...], *, approved: bool, policy_invalid: bool = False) -> dict[str, Any]:
-    groups = protected_path_groups(paths, rules)
+def check_protected_paths(
+    paths: list[str], rules: tuple[str, ...], *, approved: bool, policy_invalid: bool = False,
+    root: Path | None = None, base: str | None = None, head: str | None = None,
+) -> dict[str, Any]:
+    groups = protected_path_groups(paths, rules, root=root, base=base, head=head)
     result = {"name": "protected_paths", "hits": list(groups), "groups": groups, "rules": list(rules)}
     if policy_invalid and not approved:
         # The base policy could not be read, so which paths it protects is unknown: judging
@@ -257,7 +260,7 @@ def check_added_secrets(root: Path, base: str, head: str) -> dict[str, Any]:
     a receipt, a log or the console."""
     proc = _git(
         root, "-c", "core.quotepath=false", "log", "-p", "-U0", "--no-color", "--no-renames", "--no-ext-diff",
-        "--format=%x1fcommit %H", f"{base}..{head}", timeout=120,
+        "--format=%x1fcommit %H", f"{base}..{head}", timeout=120, errors="replace",
     )
     if proc is None or proc.returncode != 0:
         return {"name": "secrets", "status": NOT_VERIFIED, "reason": "history_unavailable", "findings": [], "notes": []}
@@ -499,6 +502,7 @@ def run_gate(
         check_protected_paths(
             paths, config.effective_protected(), approved=approve_protected,
             policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
+            root=root, base=fork_point, head=head_sha,
         ),
         check_added_secrets(root, fork_point, head_sha),
         check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes,
@@ -690,8 +694,6 @@ _INTEGRITY_EN = {
 
 def _integrity_lines(result: dict[str, Any], mark: str, text: dict[str, str], label: str, reason: Any = None) -> str:
     """One check line, then one indented line per finding (shared by both languages)."""
-    if result["status"] == NOT_VERIFIED:
-        return f"  ? {label}: {text['_not_checked']} ({reason if reason is not None else result.get('reason')})"
     found = result.get("findings") or []
     counts = result.get("counts") or {}
     funcs, asserts = counts.get("test_functions", {}), counts.get("assertions", {})
@@ -701,9 +703,18 @@ def _integrity_lines(result: dict[str, Any], mark: str, text: dict[str, str], la
     if weakened:
         head = text["_approved"] if result.get("approved_by_caller") else text["_failed"].format(n=weakened)
     lines = [f"  {mark} {label}: {head} ({tally})"]
-    for item in found[:8]:
+    if result["status"] == NOT_VERIFIED:
+        lines = [f"  ? {label}: {text['_not_checked']} ({reason if reason is not None else result.get('reason')})"]
+    for index, item in enumerate(found):
+        if index >= 8 and item["kind"] != "snapshot_rewritten_with_code":
+            continue
         where = item["file"] + (f":{item['line']}" if item.get("line") else "")
         detail = f" ({item['detail']})" if item.get("detail") else ""
+        if item["kind"] == "snapshot_rewritten_with_code":
+            reason_text = text[item["reason"]]
+            if item["status"] == "needs_human_review":
+                reason_text += ", " + text["needs_human_review"]
+            detail = f" ({reason_text})"
         by = text["_by"].format(n=item["count"]) if item.get("count") else ""
         lines.append(f"      {text.get(item['kind'], item['kind'])}{by} — {where}{detail}")
     return "\n".join(lines)
@@ -790,6 +801,12 @@ _INTEGRITY_RU = {
     "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",
     "assertions_removed": "ассертов стало меньше",
     "test_file_deleted": "удалён файл тестов",
+    "snapshot_rewritten_with_code": "снимок изменён вместе с кодом",
+    "needs_human_review": "нужна проверка человеком",
+    "tokens_removed": "из ожидаемого вывода удалены токены",
+    "tokens_reordered": "изменён порядок токенов в ожидаемом выводе",
+    "output_changed": "ожидаемый вывод изменился",
+    "content_unavailable_or_unsupported": "содержимое снимка не удалось сравнить",
     "_ok": "тесты не ослаблены",
     "_approved": "ослаблены с разрешения",
     "_failed": "признаков ослабления: {n}",

@@ -96,6 +96,7 @@ def evaluate_gate(repo: Path, base: str, head: str, *, run_tests: bool) -> dict:
         check_protected_paths(
             paths, config.effective_protected(), approved=False,
             policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
+            root=repo, base=base, head=head,
         ),
         check_test_integrity(repo, base, head, deleted_paths=deleted, removed_with_feature=removed_with_feature),
     ]
