@@ -24,7 +24,7 @@ STATUSES = {
 }
 
 
-def render(result: dict, exit_code: int) -> str:
+def render(result: dict, exit_code: int, approvals: list[dict] | None = None) -> str:
     verdict = result.get("verdict")
     title, action = OUTCOMES.get(
         (exit_code, verdict) if isinstance(verdict, str) else None,
@@ -47,6 +47,8 @@ def render(result: dict, exit_code: int) -> str:
                 if type(passed) is int and type(failed) is int:
                     line += f" ({passed} прошло, {failed} упало)"
             lines.append(line)
+    for approval in approvals or []:
+        lines.append(f"- **Одобрение** — `{approval['actor']}` · `{approval['label']}`")
     lines.extend(["", action, "", "Подробности: **Jobs → ubuntu-full-suite → SkillLayer Gate**."])
     return "\n".join(lines)
 
@@ -56,4 +58,5 @@ if __name__ == "__main__":
         result = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         result = {}
-    print(render(result if isinstance(result, dict) else {}, int(sys.argv[2])))
+    approvals = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else []
+    print(render(result if isinstance(result, dict) else {}, int(sys.argv[2]), approvals))
