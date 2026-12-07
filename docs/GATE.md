@@ -52,6 +52,29 @@ skilllayer gate --base origin/main \
   --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
 ```
 
+## PR label approvals on GitHub
+
+After reviewing the PR head, a person with write, maintain, or admin access to the base
+repository can apply `skilllayer:approve-tests` for `--approve-test-changes` or
+`skilllayer:approve-protected` for `--approve-protected`. GitHub also allows some users with
+triage access to label PRs. The workflow checks the label event actor's current repository
+permission and lists accepted labels and reviewers in the job summary.
+
+The latest application of a label must be later than the GitHub-recorded update that put
+the exact head SHA on the PR's head branch. A new push invalidates approval. Remove and
+reapply the label after reviewing the new head. Times have one-second precision, so an
+application in the same second as the push needs to be repeated. If push activity is missing,
+inaccessible, or out of sync with the PR head, the gate runs without approval flags. The
+workflow gets the push time from [GitHub repository activity](https://docs.github.com/en/rest/repos/repos#list-repository-activities).
+Public fork activity is read anonymously. Private fork activity outside the token's access
+cannot establish approval.
+
+The approval helper runs from the base commit with a read-only token before PR code runs.
+Labels take effect once the helper exists on the base branch. A PR can edit
+`.github/workflows/ci.yml` itself. Require review of workflow changes through repository
+rules. The gate will also treat the workflow as a protected path once its pin includes
+the protected defaults from [PR #37](https://github.com/NickGBar/Skilllayer/pull/37).
+
 ## Language
 
 The console report and `--verify-receipt` speak English or Russian: `--lang ru`, or
