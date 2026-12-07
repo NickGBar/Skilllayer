@@ -50,6 +50,7 @@ from .verify import (
     is_test_path,
     observe_tests,
 )
+from .test_outcomes import check_test_outcomes, render_outcomes
 from .verify_hook import load_verify_config
 from .weakened_tests import LABELS as INTEGRITY_LABELS
 from .weakened_tests import check_test_integrity
@@ -415,6 +416,9 @@ def run_gate(
     base_ref: str,
     head_ref: str = "HEAD",
     test_command: list[str] | None = None,
+    base_junit: Path | None = None,
+    head_junit: Path | None = None,
+    run_outcomes: bool = False,
     checks: list[tuple[str, str]] | None = None,
     mode: str = "block",
     max_seconds: int | None = None,
@@ -495,6 +499,12 @@ def run_gate(
     if scope is not None:
         results.insert(0, scope)
     problems = tree_problems(root, head_sha, receipt_dir=receipt_dir)
+    if run_outcomes or base_junit is not None or head_junit is not None:
+        results.append(check_test_outcomes(
+            root, fork_point, base_junit=base_junit, head_junit=head_junit,
+            run_outcomes=run_outcomes, test_command=test_command, timeout_s=timeout_s,
+            approved=approve_test_changes, unavailable_reason=",".join(problems) if run_outcomes else None,
+        ))
     if problems:
         # Running tests here would test a different tree than the one that lands.
         reason = ",".join(problems)
@@ -615,6 +625,8 @@ _MARKS = {PASSED: "✓", FAILED: "✗", NOT_VERIFIED: "?"}
 def _check_line(result: dict[str, Any]) -> str:
     name, status = result["name"], result["status"]
     mark = _MARKS.get(status, "?")
+    if name == "test_outcomes":
+        return render_outcomes(result, mark)
     if name == "tests":
         detail = _tests_line(result) if result.get("outcome") else f"not run ({result.get('reason')})"
         lines = [f"  {mark} tests: {detail}"]
@@ -834,6 +846,8 @@ def _tests_detail_ru(result: dict[str, Any]) -> str:
 def _check_line_ru(result: dict[str, Any]) -> str:
     name, status = result["name"], result["status"]
     mark = _MARKS.get(status, "?")
+    if name == "test_outcomes":
+        return render_outcomes(result, mark, lang="ru")
     if name == "tests":
         detail = _tests_detail_ru(result) if result.get("outcome") else f"не запускались ({_reason_ru(result.get('reason'))})"
         lines = [f"  {mark} тесты: {detail}"]

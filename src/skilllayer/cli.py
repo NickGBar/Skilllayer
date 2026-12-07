@@ -251,6 +251,9 @@ def build_parser() -> argparse.ArgumentParser:
     gate_parser.add_argument("--base", default=None, help="Ref the change set is measured from, e.g. origin/main or $CI_MERGE_REQUEST_DIFF_BASE_SHA. The repository policy is read from this commit, so a change cannot loosen its own guardrails.")
     gate_parser.add_argument("--head", default="HEAD", help="Commit under judgement; it must be the checked-out commit. Defaults to HEAD.")
     gate_parser.add_argument("--test-command", default=None, help='Test command to run, e.g. "pytest -q". Trusted caller configuration, never read from repository files. Defaults to auto-detection.')
+    gate_parser.add_argument("--base-junit", type=Path, help="JUnit XML for the comparison base, used with --head-junit.")
+    gate_parser.add_argument("--head-junit", type=Path, help="JUnit XML for head, used with --base-junit.")
+    gate_parser.add_argument("--run-outcomes", action="store_true", help="Run the pytest-compatible test command at base and head to compare JUnit outcomes.")
     gate_parser.add_argument("--check", action="append", default=None, metavar="NAME=COMMAND", help="A further required check, e.g. --check 'sast=semgrep scan --error'. Repeatable; run without a shell. Trusted caller configuration.")
     gate_parser.add_argument("--mode", choices=["block", "warn"], default="block", help="block (default): a failed or unverified check rejects the change set. warn: report only.")
     gate_parser.add_argument("--max-seconds", type=int, default=None, help="Timeout for the test run and for each check. Defaults to the policy's test timeout.")
@@ -748,6 +751,9 @@ def handle_gate(args: argparse.Namespace) -> int:
             base_ref=args.base,
             head_ref=args.head,
             test_command=shlex.split(args.test_command) if args.test_command else None,
+            base_junit=args.base_junit,
+            head_junit=args.head_junit,
+            run_outcomes=args.run_outcomes,
             checks=checks,
             mode=args.mode,
             max_seconds=args.max_seconds,
