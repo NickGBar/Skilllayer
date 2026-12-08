@@ -9,9 +9,13 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime
+from ipaddress import ip_address
+from math import log2
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from urllib.parse import unquote
 
 from ..config import load_config
 from ..config.defaults import WORKFLOW_METADATA
@@ -5346,28 +5350,222 @@ def build_measure_memory_artifacts(
 
 # ---- DetectSecretPatternsWorkflow -------------------------------------------
 
+_SECRET_PLACEHOLDER_RE = re.compile(
+    r"(?:[<$]|(?:example|placeholder|replace[-_]?me|change[-_]?me|your|"
+    r"insert|fake|dummy|not[-_]a[-_]real)(?:[-_]|$))",
+    re.I,
+)
+_PLACEHOLDER_WORD_RE = re.compile(r"(?:^|[-_])placeholder(?:[-_]|$)", re.I)
+_UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+_HASH_LABEL_RE = re.compile(r"(?:sha\d+|md5)[-:]", re.I)
+_CODE_IDENTIFIER_RE = re.compile(r"[a-z]+(?:[A-Z][a-z]+){2,}")
+_ENV_ASSIGNMENT_RE = re.compile(r"^\s*(?:(?i:export|ENV|ARG)\s+)?[A-Z_][A-Z0-9_]*=")
+_CONFIG_ASSIGNMENT_PREFIX_RE = re.compile(r"\s*(?:(?:-|export|env|arg)\s+)?", re.I)
+_CONFIG_ASSIGNMENT_END_RE = re.compile(r"(?:\s+#.*)?\s*")
+_DOTTED_REFERENCE_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+_HEX_SECRET_RE = re.compile(r"[a-f0-9]+", re.I)
+_UPPER_RE = re.compile(r"[A-Z]")
+_LOWER_RE = re.compile(r"[a-z]")
+_DIGIT_RE = re.compile(r"[0-9]")
+_MIXED_CASE_SECRET_RE = re.compile(r"(?:[A-Z][a-z].*?){5}")
+_CONFIG_SUFFIXES = frozenset({".cfg", ".conf", ".env", ".ini", ".properties", ".toml", ".yaml", ".yml"})
+_JWT = r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{16,}(?![\w.-])"
+
+
+def _is_dotenv(name: str) -> bool:
+    return name == ".env" or name.startswith(".env.") or name.endswith(".env")
+
+
+def _is_secret_config_path(name: str) -> bool:
+    return (_is_dotenv(name) or name == "dockerfile" or name.startswith("dockerfile.")
+            or Path(name).suffix in _CONFIG_SUFFIXES)
+
+
+def _secret_value_entropy(value: str) -> float:
+    return -sum((count / len(value)) * log2(count / len(value)) for count in Counter(value).values())
+
+
+def _secret_name_boundary(name: str, index: int) -> bool:
+    if index in (0, len(name)):
+        return True
+    before, after = name[index - 1], name[index]
+    return (before in "_-" or after in "_-" or (
+        after.isupper() and (not before.isupper() or name[index + 1:index + 2].islower())
+    ))
+
+
+class _SecretAssignment:
+    """Keyword plus value check with the same search interface Gate uses for regexes."""
+
+    def __init__(self, keyword: str, redaction_key: str) -> None:
+        # Accept plain text and escaped quotes from notebook source lines.
+        bare = r"[A-Za-z0-9_./~+!%&*@^:=#?-]{16,256}"
+        quoted = r"[A-Za-z0-9_./~+!%&*@^:=#?$()-]{16,256}"
+        self.keyword = re.compile(keyword, re.I)
+        self.pattern = re.compile(
+            rf"(?<![\w.-])(?P<name>[a-z0-9_-]{{1,128}})(?:\\?[\"'])?\s*[:=]\s*"
+            rf"(?:(?P<quote>\\?[\"'])(?P<quoted>{quoted})(?P=quote)"
+            rf"|(?P<bare>{bare})(?=$|[\s,;}}\]]))",
+            re.I,
+        )
+        # Context cleaning needs broader coverage and uses group 1 for the quote.
+        self.redaction_pattern = re.compile(
+            rf"""{redaction_key}\s*=\s*(?:(["'])[^"']{{16,}}\1|[^\s"']{{16,}})""", re.I,
+        )
+
+    def finditer(self, text: str) -> Iterator[re.Match[str]]:
+        return self.redaction_pattern.finditer(text)
+
+    def search(self, line: str, *, allow_bare: bool | None = None) -> re.Match[str] | None:
+        for match in self.pattern.finditer(line):
+            name = match["name"]
+            if not any(
+                _secret_name_boundary(name, part.start()) and _secret_name_boundary(name, part.end())
+                for part in self.keyword.finditer(name)
+            ):
+                continue
+            value = match["quoted"] or match["bare"]
+            if match["bare"] and allow_bare is not True:
+                if (allow_bare is False
+                        or not _CONFIG_ASSIGNMENT_PREFIX_RE.fullmatch(line, 0, match.start())
+                        or not _CONFIG_ASSIGNMENT_END_RE.fullmatch(line, match.end())
+                        or _DOTTED_REFERENCE_RE.fullmatch(value)):
+                    continue
+                if not _ENV_ASSIGNMENT_RE.match(line):
+                    # Gate only has the line. Require more evidence when a bare
+                    # scalar could instead be an identifier in source code.
+                    if not (_HEX_SECRET_RE.fullmatch(value) or _MIXED_CASE_SECRET_RE.search(value)
+                            or (_UPPER_RE.search(value) and _LOWER_RE.search(value) and _DIGIT_RE.search(value))):
+                        continue
+            if (
+                _SECRET_PLACEHOLDER_RE.match(value)
+                or _PLACEHOLDER_WORD_RE.search(value)
+                or "://" in value
+                or _UUID_RE.fullmatch(value)
+                or _HASH_LABEL_RE.match(value)
+                or _CODE_IDENTIFIER_RE.fullmatch(value)
+            ):
+                continue
+            if _secret_value_entropy(value) >= 3.2:
+                return match
+        return None
+
+
+_URL_USERNAME = r"""[^\s:@/<>"'`\\]+"""
+_CREDENTIAL_URL_RE = re.compile(
+    r"\b(?:(?P<password_only>rediss?://)|"
+    rf"(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|s?ftp)://{_URL_USERNAME})"
+    r""":(?P<password>[^\s@/<>"'`\\]+)@"""
+    r"""(?P<host>\[[0-9a-f:.]+\]|[a-z0-9_][a-z0-9_.-]*)(?![\w.%-])""",
+    re.I,
+)
+_URL_VALUE_PREFIX_RE = re.compile(
+    r"""\s*(?:(?:(?:-|export|env|arg)\s+)?["']?[A-Za-z_][\w.-]*["']?\s*[:=]\s*)?["']?""", re.I,
+)
+
+
+def _is_example_host(host: str) -> bool:
+    host = host.lower().rstrip(".").strip("[]")
+    try:
+        address = ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        return len(labels) == 1 or "example" in labels or labels[-1] in {"test", "invalid", "localhost"}
+    return address.is_loopback or address.is_unspecified
+
+
+class _CredentialURL:
+    def finditer(self, text: str) -> Iterator[re.Match[str]]:
+        return _CREDENTIAL_URL_RE.finditer(text)
+
+    def search(self, line: str, *, allow_local: bool | None = None) -> re.Match[str] | None:
+        if allow_local is None:
+            allow_local = bool(_ENV_ASSIGNMENT_RE.match(line))
+        for match in self.finditer(line):
+            password = unquote(match["password"])
+            if (len(password) < 8 or (len(password) <= 12 and password.isalpha()
+                                     and (password.islower() or password.isupper()))
+                    or _SECRET_PLACEHOLDER_RE.match(password) or _PLACEHOLDER_WORD_RE.search(password)
+                    or _secret_value_entropy(password) < 2.75):
+                continue
+            if (allow_local or not _is_example_host(match["host"]) or (
+                match["password_only"] and _URL_VALUE_PREFIX_RE.fullmatch(line, 0, match.start())
+            )):
+                return match
+        return None
+
+
+class _JWTToken:
+    pattern = re.compile(_JWT)
+    example = re.compile(r"^\s*example\s+(?:jwt|json web token)\s*:\s*`*", re.I)
+
+    def finditer(self, text: str) -> Iterator[re.Match[str]]:
+        return self.pattern.finditer(text)
+
+    def search(self, line: str) -> re.Match[str] | None:
+        marker = self.example.match(line)
+        start = marker.end() if marker else 0
+        # Downgrade the labeled token only. Another JWT on the line still blocks.
+        example = self.pattern.match(line, start) if marker else None
+        return self.pattern.search(line, example.end() if example else 0)
+
+
 _SECRET_PATTERNS: list[dict[str, Any]] = [
     # CRITICAL
     {"name": "anthropic_api_key", "severity": "critical",
-     "pattern": re.compile(r"sk-ant-[a-zA-Z0-9]{20,}")},
+     "pattern": re.compile(r"\bsk-ant-(?:api[0-9]{2}-[A-Za-z0-9_-]{40,}|[A-Za-z0-9]{20,})(?![\w-])")},
     {"name": "openai_api_key", "severity": "critical",
-     "pattern": re.compile(r"sk-[a-zA-Z0-9]{48}")},
+     "pattern": re.compile(
+         r"\bsk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{64,256}|[A-Za-z0-9]{48})(?![\w-])"
+     )},
     {"name": "aws_access_key", "severity": "critical",
-     "pattern": re.compile(r"AKIA[0-9A-Z]{16}")},
+     "pattern": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")},
     {"name": "aws_secret_key", "severity": "critical",
-     "pattern": re.compile(r"""aws_secret\w*\s*=\s*(?:(["'])[a-zA-Z0-9/+=]{40}\1|[a-zA-Z0-9/+=]{40})""", re.I)},
+     "pattern": re.compile(
+         r"""\baws_secret\w*(?:\\?["'])?\s*[:=]\s*"""
+         r"""(?:(\\?["'])[A-Za-z0-9/+=]{40}\1|[A-Za-z0-9/+=]{40}(?=$|[\s,;}\]]))""",
+         re.I,
+     )},
     {"name": "private_key_block", "severity": "critical",
      "pattern": re.compile(r"-----BEGIN.*PRIVATE KEY-----")},
     {"name": "github_token", "severity": "critical",
-     "pattern": re.compile(r"gh[pousr]_[a-zA-Z0-9]{36,}")},
+     "pattern": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59})\b")},
+    {"name": "stripe_secret", "severity": "critical",
+     "pattern": re.compile(r"\b(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}|whsec_[A-Za-z0-9]{32,})\b")},
+    {"name": "slack_token", "severity": "critical",
+     "pattern": re.compile(
+         r"\b(?:xox[baprs]-(?:\d{8,14}-){1,3}[A-Za-z0-9]{20,64}"
+         r"|xapp-\d+-[A-Z0-9]{8,16}-\d{10,14}-[a-fA-F0-9]{64})(?![\w-])"
+     )},
+    {"name": "google_api_key", "severity": "high",
+     "pattern": re.compile(r"(?<![\w-])AIza[A-Za-z0-9_-]{35}(?![\w-])")},
+    {"name": "google_oauth_credential", "severity": "critical",
+     "pattern": re.compile(r"\b(?:ya29\.[A-Za-z0-9_-]{20,}|GOCSPX-[A-Za-z0-9_-]{28})(?![\w-])")},
+    {"name": "gitlab_token", "severity": "critical",
+     "pattern": re.compile(r"\b(?:glpat-[A-Za-z0-9_-]{20,}|glptt-[a-fA-F0-9]{40}|glrt-[A-Za-z0-9_-]{20,})(?![\w-])")},
+    {"name": "sendgrid_api_key", "severity": "critical",
+     "pattern": re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![\w-])")},
+    {"name": "pypi_token", "severity": "critical",
+     "pattern": re.compile(r"\bpypi-AgEIc[A-Za-z0-9_-]{40,}(?![\w-])")},
+    {"name": "huggingface_token", "severity": "critical",
+     "pattern": re.compile(r"\bhf_[A-Za-z0-9]{34}\b")},
+    {"name": "docker_hub_token", "severity": "critical",
+     "pattern": re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{27}(?![\w-])")},
     # HIGH
+    {"name": "jwt", "severity": "high",
+     "pattern": _JWTToken()},
+    {"name": "credential_url", "severity": "high",
+     "pattern": _CredentialURL()},
     {"name": "generic_api_key", "severity": "high",
-     "pattern": re.compile(r"""(?:api_key|apikey|api_secret)\s*=\s*(?:(["'])[^"']{16,}\1|[^\s"']{16,})""", re.I)},
+     "pattern": _SecretAssignment(r"api[_-]?(?:key|secret)", r"(?:api_key|apikey|api_secret)")},
     {"name": "generic_token", "severity": "high",
-     "pattern": re.compile(r"""\b(?:token|secret|password)\s*=\s*(?:(["'])[^"']{16,}\1|[^\s"']{16,})""", re.I)},
+     "pattern": _SecretAssignment(r"(?:token|(?<!api)(?<!api[_-])secret|password|private[_-]?key)",
+                                  r"\b(?:token|secret|password)")},
     {"name": "bearer_token", "severity": "high",
      "pattern": re.compile(r"Bearer\s+[a-zA-Z0-9\-._~+/]{20,}")},
     # MEDIUM
+    {"name": "example_jwt", "severity": "medium",
+     "pattern": re.compile(_JWTToken.example.pattern + _JWT, re.I)},
     {"name": "ip_address", "severity": "medium",
      "pattern": re.compile(
          r"\b(?!127\.|0\.|10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)"
@@ -5377,7 +5575,8 @@ _SECRET_PATTERNS: list[dict[str, Any]] = [
      "pattern": re.compile(r"(?:postgres|mysql|mongodb|redis)://[^\s\"']+:[^\s\"']+@")},
 ]
 
-_TEST_FILE_RE = re.compile(r"(?:^|[\\/])tests?[\\/]test_", re.I)
+_TEST_FILE_RE = re.compile(r"(?:^|[\\/])tests?[\\/](?:[^\\/]+[\\/])*test_", re.I)
+_FIXTURE_DIR_RE = re.compile(r"(?:^|[\\/])(?:tests?[\\/](?:[^\\/]+[\\/])*fixtures?|testdata)[\\/]", re.I)
 
 
 def _is_binary_file(path: Path) -> bool:
@@ -5389,7 +5588,7 @@ def _is_binary_file(path: Path) -> bool:
 
 
 def _is_test_fixture_path(rel_path: str) -> bool:
-    return bool(_TEST_FILE_RE.search(rel_path))
+    return bool(_TEST_FILE_RE.search(rel_path) or _FIXTURE_DIR_RE.search(rel_path))
 
 
 def _load_gitignore_patterns(repo: Path) -> list[str]:
@@ -5534,10 +5733,18 @@ def build_detect_secrets_artifacts(repo: Path) -> dict[str, Any]:
         scanned_files += 1
         scanned_bytes += size
         is_test_fixture = _is_test_fixture_path(rel_path)
+        filename = path.name.lower()
+        allow_bare = _is_secret_config_path(filename)
 
         for line_no, line in enumerate(content.splitlines(), 1):
             for pat in _SECRET_PATTERNS:
-                m = pat["pattern"].search(line)
+                matcher = pat["pattern"]
+                if isinstance(matcher, _SecretAssignment):
+                    m = matcher.search(line, allow_bare=allow_bare)
+                elif isinstance(matcher, _CredentialURL):
+                    m = matcher.search(line, allow_local=_is_dotenv(filename))
+                else:
+                    m = matcher.search(line)
                 if m:
                     matched = m.group(0)
                     preview = matched[:6] + "..."

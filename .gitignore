@@ -35,3 +35,6 @@ PRE_USER_TEST_READINESS.md
 WORKFLOW_RELIABILITY_REPORT.md
 
 /.replay-cache/
+
+# Verified release binary for the synthetic secrets comparison.
+/.compare-bin/

@@ -140,8 +140,8 @@ class TestSecretPatterns:
         # Same quoted-vs-unquoted gap class as aws_secret_key, inverted: this
         # pattern used to require quotes and missed the unquoted form.
         pat = next(p for p in _SECRET_PATTERNS if p["name"] == "generic_token")
-        assert pat["pattern"].search("token = supersecretvalue12345678")
-        assert pat["pattern"].search("password = anotherlongsecretvalue")
+        assert pat["pattern"].search("token = supersecretvalue12345678", allow_bare=True)
+        assert pat["pattern"].search("password = anotherlongsecretvalue", allow_bare=True)
 
     def test_generic_api_key_pattern(self):
         pat = next(p for p in _SECRET_PATTERNS if p["name"] == "generic_api_key")
@@ -150,8 +150,8 @@ class TestSecretPatterns:
 
     def test_generic_api_key_pattern_matches_unquoted_value(self):
         pat = next(p for p in _SECRET_PATTERNS if p["name"] == "generic_api_key")
-        assert pat["pattern"].search("api_key = myverylongapikey123456")
-        assert pat["pattern"].search("api_secret = averylongapivalue12345")
+        assert pat["pattern"].search("api_key = myverylongapikey123456", allow_bare=True)
+        assert pat["pattern"].search("api_secret = averylongapivalue12345", allow_bare=True)
 
     def test_ip_address_excludes_private_ranges(self):
         pat = next(p for p in _SECRET_PATTERNS if p["name"] == "ip_address")
