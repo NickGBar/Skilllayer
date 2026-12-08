@@ -76,7 +76,8 @@ def test_load_approvals(head_repo, permission, pushed_at, activity_head, current
             }
             if activity_head is None:
                 return []
-            return [{"ref": "refs/heads/topic/branch", "after": activity_head, "pushed_at": pushed_at}]
+            return [{"ref": "refs/heads/topic/branch", "after": activity_head, "timestamp": pushed_at,
+                     "activity_type": "force_push"}]
         assert token == "synthetic-token"
         if target.path == f"/repos/{REPO}/pulls/12":
             return {
