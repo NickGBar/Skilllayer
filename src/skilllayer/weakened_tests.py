@@ -539,7 +539,11 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
         packages = js.package_roots(block.path, read_before)
         imported = js.imports(text, packages)
         remote = js.imported_names(text)
-        used = [name for name in sorted(block.names) if name in imported] or sorted(imported)
+        reachable = js.scope_names(block)
+        bindings = js.module_bindings(text) if text else {}
+        for _ in range(2):  # module-level helpers defined from helpers
+            reachable |= {item for name in list(reachable) for item in bindings.get(name, ())}
+        used = [name for name in sorted(reachable) if name in imported] or sorted(imported)
         changed = False
         for name in used:
             module = js.resolve(block.path, imported[name], exists_before, packages)
@@ -547,7 +551,7 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
                 continue
             status = changes.get(module)
             exported = remote.get(name, name)
-            if status == "D" or (status and name in block.names and js.exports_name(read_before(module), exported)
+            if status == "D" or (status and name in reachable and js.exports_name(read_before(module), exported)
                                  and not js.exports_name(read_after(module), exported)):
                 return "test_removed_with_feature"
             changed = changed or status is not None

@@ -295,6 +295,7 @@ class Block:
     body_key: str = ""
     body_lines: frozenset = frozenset()
     names: set = field(default_factory=set)
+    bindings: dict = field(default_factory=dict)
     path: str = ""
 
     def inherited(self, flag):
@@ -460,7 +461,25 @@ def _parse(text: str, path: str) -> list[Block]:
         block.full = " > ".join(reversed(names))
         if block.kind == "test" and block.body:
             _read_body(block, toks, pairs, blocks)
+        elif block.body:
+            block.bindings = _scan_bindings(toks, pairs, _own_positions(block, blocks))
     return blocks
+
+
+def _own_positions(block, blocks) -> list[int]:
+    """Token positions of a suite body outside the blocks nested in it."""
+    start, end = block.body
+    skips = sorted((b.start, b.end) for b in blocks if b is not block and start <= b.start < end)
+    own, k, n = [], start, 0
+    while k < end:
+        while n < len(skips) and skips[n][1] < k:
+            n += 1
+        if n < len(skips) and skips[n][0] <= k:
+            k = max(k, skips[n][1]) + 1
+            continue
+        own.append(k)
+        k += 1
+    return own
 
 
 def _read_body(block, toks, pairs, blocks):
@@ -595,6 +614,57 @@ def _import_entries(text: str):
                 remote = remote[5:].strip()
             if re.fullmatch(r"[\w$]+", local) and local != "type":
                 yield local, remote if re.fullmatch(r"[\w$]+", remote) else local, module
+
+
+def scope_names(block) -> set[str]:
+    """Names a test reaches: its own, plus what the bindings of its enclosing suites use
+    (``const createSelector = createSelectorCreator(autotrackMemoize)`` in a ``describe``)."""
+    names, node = set(block.names), block.parent
+    while node is not None:
+        for _ in range(2):  # a binding defined from another binding
+            names |= {item for name in list(names) for item in node.bindings.get(name, ())}
+        node = node.parent
+    return names
+
+
+def _scan_bindings(toks, pairs, indices) -> dict[str, set[str]]:
+    """``const NAME = ...`` among these token positions: NAME -> names the initializer uses."""
+    order = list(indices)
+    position = {k: n for n, k in enumerate(order)}
+    bindings, n = {}, 0
+    while n < len(order):
+        k = order[n]
+        if toks[k].kind == "punct" and k in pairs:
+            n = position.get(pairs[k], n) + 1
+            continue
+        if (toks[k].text in _DECLARE and n + 2 < len(order) and toks[order[n + 1]].kind == "name"
+                and _punct(toks[order[n + 2]], "=")):
+            name, m, used = toks[order[n + 1]].text, n + 3, set()
+            while m < len(order):
+                j = order[m]
+                if _punct(toks[j], ";") or toks[j].text in _DECLARE or (
+                        toks[j].line > toks[order[m - 1]].line and toks[j].kind == "name"
+                        and not _punct(toks[order[m - 1]], "=")
+                        and toks[order[m - 1]].text not in {".", ",", "(", "?", ":", "&&", "||", "??", "+", "-"}):
+                    break
+                if toks[j].kind == "punct" and j in pairs:
+                    used |= {toks[q].text for q in range(j, pairs[j] + 1) if toks[q].kind == "name"}
+                    m = position.get(pairs[j], m) + 1
+                    continue
+                if toks[j].kind == "name":
+                    used.add(toks[j].text)
+                m += 1
+            bindings[name] = used
+            n = m
+            continue
+        n += 1
+    return bindings
+
+
+def module_bindings(text: str) -> dict[str, set[str]]:
+    """Top-level ``const NAME = ...``: NAME -> the names its initializer uses."""
+    toks = tokenize(text)
+    return _scan_bindings(toks, bracket_pairs(toks), range(len(toks)))
 
 
 def _own_package(module: str, packages) -> bool:

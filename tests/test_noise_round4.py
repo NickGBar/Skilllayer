@@ -405,3 +405,39 @@ def test_jest_existing_named_project_ignoring_more_still_blocks(repo):
     path = "jest.config.ts"
     status, reasons = protected(repo, {path: JEST % ("", "", "")}, {path: JEST % (", '/test/slow/'", "", "")}, path)
     assert status == "weakening" and reasons == ["tests_deselected"]
+
+
+SUITE_BINDING = """import {{ atomWithReset as reset, keep }} from '../src/react/utils'
+
+describe('utils', () => {{
+  const make = (value) => reset(value)
+  const kept = keep
+
+  it('resets', () => {{
+    expect(make(1).value).toBe(1)
+  }})
+{kept_test}}})
+"""
+KEPT_TEST = "  it('keeps', () => {\n    expect(kept()).toBe(1)\n  })\n"
+
+
+def test_removed_test_reaching_a_removed_feature_through_a_suite_binding_is_not_a_removal(repo):
+    before = {"src/react/utils.js": UTILS, "tests/utils.test.js": SUITE_BINDING.format(kept_test=KEPT_TEST)}
+    after = {"src/react/utils.js": UTILS.split("\n\n")[1] + "\n",
+             "tests/utils.test.js": SUITE_BINDING.format(kept_test=KEPT_TEST)
+             .replace("  it('resets', () => {\n    expect(make(1).value).toBe(1)\n  })\n", "")
+             .replace("  const make = (value) => reset(value)\n", "")
+             .replace("atomWithReset as reset, ", "")}
+    status, blocking, _ = integrity(repo, before, after)
+    assert status == "passed" and blocking == []
+
+
+def test_removed_test_of_a_kept_helper_beside_a_removed_feature_still_blocks(repo):
+    before = {"src/react/utils.js": UTILS, "tests/utils.test.js": SUITE_BINDING.format(kept_test=KEPT_TEST)}
+    after = {"src/react/utils.js": UTILS.split("\n\n")[1].replace("return 1", "return 1 + 0") + "\n",
+             "tests/utils.test.js": SUITE_BINDING.format(kept_test="")
+             .replace("  it('resets', () => {\n    expect(make(1).value).toBe(1)\n  })\n", "")
+             .replace("  const make = (value) => reset(value)\n", "")
+             .replace("atomWithReset as reset, ", "")}
+    status, blocking, _ = integrity(repo, before, after)
+    assert status == "failed" and blocking == ["tests_removed"]
