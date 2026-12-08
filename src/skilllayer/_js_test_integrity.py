@@ -1,0 +1,957 @@
+"""Structural comparison of Jest and Vitest test files.
+
+Clean-room: a small tokenizer and a reader for test calls and ``expect`` chains, written from the
+public Jest and Vitest docs. No JavaScript parser is used or required. A file the reader cannot
+follow reliably (unbalanced brackets, an unterminated template literal) is left to the patch-level
+check and reported as such, never passed silently.
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+
+JS_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+
+
+class Unreadable(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Tok:
+    kind: str  # name, num, str, tmpl, regex, punct
+    text: str
+    line: int
+
+
+_NAME = re.compile(r"[A-Za-z_$\u0080-￿][\w$\u0080-￿]*")
+_NUM = re.compile(r"0[xXoObB][\da-fA-F_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?n?")
+_PUNCT = ("===", "!==", "**=", "...", "<<=", ">>=", ">>>", "=>", "==", "!=", "<=", ">=", "&&", "||", "??",
+          "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**")
+_REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw",
+                "instanceof", "yield", "await"}
+
+
+def _string_end(text: str, i: int) -> int | None:
+    quote, j, n = text[i], i + 1, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "\n":
+            return None
+        if c == quote:
+            return j + 1
+        j += 1
+    return None
+
+
+def _template_end(text: str, i: int) -> int:
+    j, n = i + 1, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "`":
+            return j + 1
+        if c == "$" and text.startswith("${", j):
+            j = _expression_end(text, j + 2)
+            continue
+        j += 1
+    raise Unreadable("unterminated template literal")
+
+
+def _expression_end(text: str, j: int) -> int:
+    """Index after the ``}`` closing a template substitution that starts at ``j``."""
+    depth, n = 1, len(text)
+    while j < n:
+        c = text[j]
+        if c in "'\"":
+            end = _string_end(text, j)
+            j = end if end else j + 1
+            continue
+        if c == "`":
+            j = _template_end(text, j)
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    raise Unreadable("unterminated template substitution")
+
+
+def _regex_end(text: str, i: int) -> int | None:
+    j, n, in_class = i + 1, len(text), False
+    while j < n:
+        c = text[j]
+        if c == "\n":
+            return None
+        if c == "\\":
+            j += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            j += 1
+            while j < n and text[j].isalpha():
+                j += 1
+            return j
+        j += 1
+    return None
+
+
+def tokenize(text: str) -> list[Tok]:
+    toks: list[Tok] = []
+    i, n, line = 0, len(text), 1
+
+    def regex_allowed() -> bool:
+        if not toks:
+            return True
+        last = toks[-1]
+        if last.kind == "punct":
+            return last.text not in {")", "]", "}"}
+        if last.kind == "name":
+            return last.text in _REGEX_AFTER
+        return False
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line += 1
+            i += 1
+            continue
+        if c in " \t\r\f\v﻿ ":
+            i += 1
+            continue
+        if text.startswith("//", i) or (i == 0 and text.startswith("#!")):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                raise Unreadable("unterminated comment")
+            line += text.count("\n", i, j)
+            i = j + 2
+            continue
+        if c in "'\"":
+            end = _string_end(text, i)
+            if end is None:  # JSX text such as <p>Don't</p> is not a string
+                toks.append(Tok("punct", c, line))
+                i += 1
+                continue
+            toks.append(Tok("str", text[i + 1:end - 1], line))
+            i = end
+            continue
+        if c == "`":
+            end = _template_end(text, i)
+            toks.append(Tok("tmpl", text[i:end], line))
+            line += text.count("\n", i, end)
+            i = end
+            continue
+        if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
+            match = _NUM.match(text, i)
+            toks.append(Tok("num", match.group(), line))
+            i = match.end()
+            continue
+        match = _NAME.match(text, i)
+        if match:
+            toks.append(Tok("name", match.group(), line))
+            i = match.end()
+            continue
+        if c == "/" and regex_allowed():
+            end = _regex_end(text, i)
+            if end:
+                toks.append(Tok("regex", text[i:end], line))
+                i = end
+                continue
+        for punct in _PUNCT:
+            if text.startswith(punct, i):
+                toks.append(Tok("punct", punct, line))
+                i += len(punct)
+                break
+        else:
+            toks.append(Tok("punct", c, line))
+            i += 1
+    return toks
+
+
+def bracket_pairs(toks: list[Tok]) -> dict[int, int]:
+    pairs, stack = {}, []
+    closing = {")": "(", "]": "[", "}": "{"}
+    for index, tok in enumerate(toks):
+        if tok.kind != "punct":
+            continue
+        if tok.text in "([{":
+            stack.append(index)
+        elif tok.text in closing:
+            if not stack or toks[stack[-1]].text != closing[tok.text]:
+                raise Unreadable("unbalanced brackets")
+            pairs[stack.pop()] = index
+    if stack:
+        raise Unreadable("unbalanced brackets")
+    return pairs
+
+
+def _norm(toks) -> str:
+    out = []
+    for tok in toks:
+        if tok.kind == "str":
+            out.append(json.dumps(tok.text))
+        elif tok.kind == "tmpl" and "${" not in tok.text:
+            out.append(json.dumps(tok.text[1:-1]))
+        else:
+            out.append(tok.text)
+    return " ".join(out)
+
+
+def _split_args(toks, pairs, start, end):
+    """Top-level comma-separated argument ranges between ``start`` (exclusive) and ``end``."""
+    args, j, first = [], start + 1, start + 1
+    while j < end:
+        if toks[j].text in "([{" and toks[j].kind == "punct":
+            j = pairs[j] + 1
+            continue
+        if toks[j].text == "," and toks[j].kind == "punct":
+            args.append((first, j))
+            first = j + 1
+        j += 1
+    if first < end:
+        args.append((first, end))
+    return args
+
+
+# ---------------------------------------------------------------------------------------------
+# Test structure
+# ---------------------------------------------------------------------------------------------
+
+_TESTS = {"it", "test", "specify"}
+_SUITES = {"describe", "suite", "context"}
+_PREFIXED = {"xit": ("it", "skip"), "xtest": ("test", "skip"), "xdescribe": ("describe", "skip"),
+             "xspecify": ("it", "skip"), "xcontext": ("describe", "skip"),
+             "fit": ("it", "only"), "ftest": ("test", "only"), "fdescribe": ("describe", "only")}
+_CALL_MODS = {"each", "skipIf", "runIf", "for"}
+_FLAG_MODS = {"skip", "only", "todo", "concurrent", "sequential", "fails", "failing", "fail", "fixme", "shuffle"}
+# A test that is skipped, left as a todo, or expected to fail checks nothing.
+SKIP_FLAGS = frozenset({"skip", "todo", "fails", "failing", "fail", "fixme"})
+
+LOOSE_MATCHERS = {"toBeTruthy", "toBeFalsy", "toBeDefined", "toHaveBeenCalled", "toBeCalled", "toHaveReturned",
+                  "toBeTypeOf", "anything", "ok"}
+EXACT_MATCHERS = {
+    "toBe", "toEqual", "toStrictEqual", "toMatchObject", "toHaveBeenCalledWith", "toBeCalledWith",
+    "toHaveBeenLastCalledWith", "lastCalledWith", "toHaveBeenNthCalledWith", "nthCalledWith",
+    "toHaveBeenCalledTimes", "toBeCalledTimes", "toHaveBeenCalledOnce", "toHaveReturnedWith",
+    "toHaveLastReturnedWith", "toHaveLength", "toHaveProperty", "toMatch", "toContain", "toContainEqual",
+    "toBeCloseTo", "toBeNull", "toBeUndefined", "toBeNaN", "toBeInstanceOf", "toBeGreaterThan",
+    "toBeGreaterThanOrEqual", "toBeLessThan", "toBeLessThanOrEqual", "toThrow", "toThrowError",
+    "toMatchSnapshot", "toMatchInlineSnapshot", "toThrowErrorMatchingSnapshot",
+    "toThrowErrorMatchingInlineSnapshot", "toBeTrue", "toBeFalse", "toMatchFileSnapshot",
+    "equal", "strictEqual", "deepEqual", "deepStrictEqual", "eql", "throws", "rejects", "match",
+}
+_NO_ARG_EXACT = {"toBeNull", "toBeUndefined", "toBeNaN", "toBeTrue", "toBeFalse", "toMatchSnapshot",
+                 "toThrowErrorMatchingSnapshot"}
+
+
+@dataclass
+class Expect:
+    subject: str
+    matcher: str
+    args: str
+    negated: bool
+    chain: str
+    line: int
+
+    @property
+    def key(self):
+        return self.subject, self.negated, self.chain, self.matcher, self.args
+
+
+@dataclass
+class Block:
+    kind: str  # test or suite
+    title: str
+    line: int
+    start: int
+    end: int
+    flags: set = field(default_factory=set)
+    conditions: list = field(default_factory=list)  # (skipIf|runIf, normalized condition)
+    table: list | None = None  # .each rows, normalized; None when opaque or absent
+    body: tuple[int, int] | None = None
+    parent: "Block | None" = None
+    full: str = ""
+    expects: list = field(default_factory=list)
+    swallowed: int = 0
+    body_key: str = ""
+    names: set = field(default_factory=set)
+    path: str = ""
+
+    def inherited(self, flag):
+        node = self
+        while node is not None:
+            if flag in node.flags:
+                return True
+            node = node.parent
+        return False
+
+    def all_conditions(self):
+        found, node = [], self
+        while node is not None:
+            found.extend(node.conditions)
+            node = node.parent
+        return found
+
+
+def _callee(toks, i, pairs):
+    """Parse ``it.skip.each(table)`` style callees starting at ``i``. Returns (kind, flags, conditions,
+    table, index of the opening parenthesis of the final call) or None."""
+    head = toks[i].text
+    if head in _PREFIXED:
+        base, flag = _PREFIXED[head]
+        flags = {flag}
+    elif head in _TESTS or head in _SUITES:
+        base, flags = head, set()
+    else:
+        return None
+    kind = "test" if base in _TESTS else "suite"
+    conditions, table, j = [], None, i + 1
+    while j + 1 < len(toks) and _punct(toks[j], ".") and toks[j + 1].kind == "name":
+        mod = toks[j + 1].text
+        j += 2
+        if mod in _CALL_MODS:
+            if j < len(toks) and toks[j].kind == "tmpl" and mod == "each":
+                table = None  # tagged template table: opaque
+                flags.add("each")
+                j += 1
+                continue
+            if j >= len(toks) or not _punct(toks[j], "("):
+                return None
+            close = pairs[j]
+            inner = toks[j + 1:close]
+            if mod == "each" or mod == "for":
+                flags.add("each")
+                table = _table_rows(toks, pairs, j, close)
+            else:
+                conditions.append((mod, _norm(inner)))
+            j = close + 1
+            continue
+        if mod in _FLAG_MODS:
+            flags.add(mod)
+            continue
+        return None  # it.extend, test.describe(...) helpers and other members
+    if j >= len(toks) or not _punct(toks[j], "("):
+        return None
+    return kind, flags, conditions, table, j
+
+
+def _table_rows(toks, pairs, open_index, close_index):
+    args = _split_args(toks, pairs, open_index, close_index)
+    if len(args) != 1:
+        return None
+    first, last = args[0]
+    if not _punct(toks[first], "[") or pairs.get(first) != last - 1:
+        return None
+    return [_norm(toks[a:b]) for a, b in _split_args(toks, pairs, first, last - 1)]
+
+
+def _body_range(toks, pairs, start, end):
+    """The callback body inside an argument range: ``{...}`` after ``=>`` or ``function(...)``,
+    or the expression after ``=>``."""
+    j = start
+    while j < end:
+        tok = toks[j]
+        if tok.text == "=>":
+            if j + 1 < end and toks[j + 1].text == "{":
+                return j + 2, pairs[j + 1]
+            return j + 1, end
+        if tok.text == "{" and tok.kind == "punct":
+            return j + 1, pairs[j]
+        if tok.text in "([" and tok.kind == "punct":
+            j = pairs[j] + 1
+            continue
+        j += 1
+    return None
+
+
+def _title(toks):
+    if len(toks) == 1 and toks[0].kind == "str":
+        return toks[0].text
+    if len(toks) == 1 and toks[0].kind == "tmpl":
+        return toks[0].text[1:-1]
+    return _norm(toks)
+
+
+def _punct(tok, text) -> bool:
+    return tok.kind == "punct" and tok.text == text
+
+
+def parse(text: str, path: str = "") -> list[Block]:
+    try:
+        return _parse(text, path)
+    except (KeyError, IndexError, RecursionError) as error:  # a construct the reader does not follow
+        raise Unreadable(f"unsupported construct: {type(error).__name__}") from None
+
+
+def _parse(text: str, path: str) -> list[Block]:
+    toks = tokenize(text)
+    pairs = bracket_pairs(toks)
+    blocks: list[Block] = []
+    runtime_condition: dict[int, str] = {}  # body-less skip calls: their condition, if any
+    for i, tok in enumerate(toks):
+        if tok.kind != "name" or (i and toks[i - 1].text in {".", "?.", "function", "const", "let", "var"}):
+            continue
+        parsed = _callee(toks, i, pairs)
+        if parsed is None:
+            continue
+        kind, flags, conditions, table, open_index = parsed
+        close = pairs[open_index]
+        args = _split_args(toks, pairs, open_index, close)
+        if not args:
+            if flags & SKIP_FLAGS and kind == "test":
+                block = Block(kind, "", tok.line, open_index, close, flags, conditions, table, None, path=path)
+                runtime_condition[id(block)] = ""
+                blocks.append(block)
+            continue
+        first = toks[args[0][0]:args[0][1]]
+        title = _title(first)
+        body = _body_range(toks, pairs, *args[1]) if len(args) > 1 else None
+        if kind == "test" and body is None and not flags & SKIP_FLAGS and len(args) < 2:
+            flags.add("todo")  # test('name') without a callback is a todo in Jest and Vitest
+        block = Block(kind, title, tok.line, open_index, close, flags, conditions, table, body, path=path)
+        string_title = len(first) == 1 and first[0].kind in {"str", "tmpl"}
+        runtime_condition[id(block)] = "" if string_title else _norm(first)
+        blocks.append(block)
+    # Nest by range containment.
+    stack: list[Block] = []
+    runtime = []
+    for block in sorted(blocks, key=lambda b: b.start):
+        while stack and not (stack[-1].start < block.start <= stack[-1].end):
+            stack.pop()
+        flag = next(iter(sorted(block.flags & (SKIP_FLAGS - {"todo"}))), None)
+        if stack and block.body is None and flag is not None:
+            # test.skip() / test.skip(condition, "reason") / test.fixme() inside a test or a describe body
+            # (Playwright): a runtime skip of the enclosing block, not a test of its own.
+            condition = runtime_condition[id(block)]
+            if condition:
+                stack[-1].conditions.append(("skipIf", condition))
+            else:
+                stack[-1].flags.add(flag)
+            runtime.append(block)
+            continue
+        block.parent = next((b for b in reversed(stack) if b.kind == "suite"), None)
+        stack.append(block)
+    blocks = [block for block in blocks if block not in runtime]
+    for block in blocks:
+        names, node = [], block
+        while node is not None:
+            names.append(node.title)
+            node = node.parent
+        block.full = " > ".join(reversed(names))
+        if block.kind == "test" and block.body:
+            _read_body(block, toks, pairs, blocks)
+    return blocks
+
+
+def _read_body(block, toks, pairs, blocks):
+    start, end = block.body
+    nested = [(b.start, b.end) for b in blocks if b is not block and start <= b.start < end]
+    own = [k for k in range(start, end) if not any(a <= k <= b for a, b in nested)]
+    block.body_key = _norm(toks[k] for k in own)
+    block.names = {toks[k].text for k in own if toks[k].kind == "name"}
+    k = start
+    while k < end:
+        if any(a <= k <= b for a, b in nested):
+            k += 1
+            continue
+        tok = toks[k]
+        if tok.kind == "name" and tok.text == "try" and k + 1 < end and toks[k + 1].text == "{":
+            try_end = pairs[k + 1]
+            catch = try_end + 1
+            if catch < end and toks[catch].text == "catch":
+                body_open = catch + 1
+                if toks[body_open].text == "(":
+                    body_open = pairs[body_open] + 1
+                if body_open < end and toks[body_open].text == "{":
+                    handler = toks[body_open + 1:pairs[body_open]]
+                    guarded = [t for t in toks[k + 2:try_end] if t.text in {"expect", "assert"}]
+                    if guarded and _ignores_error(handler):
+                        block.swallowed += len(guarded)
+        if (tok.kind == "name" and tok.text in {"expect", "assert"}
+                and not (k and toks[k - 1].text in {".", "?."})):
+            parsed = _expectation(toks, pairs, k, end)
+            if parsed is not None:
+                block.expects.append(parsed)
+        k += 1
+
+
+def _ignores_error(handler) -> bool:
+    if not handler:
+        return True
+    text = _norm(handler)
+    return bool(re.fullmatch(r"(?:console \. (?:log|warn|error|info|debug) \( [^;]* \) ;? ?)+", text + " ")) \
+        or text in {";", "return ;", "return"}
+
+
+def _expectation(toks, pairs, k, end):
+    head = toks[k].text
+    j = k + 1
+    if head == "assert":
+        if j < end and toks[j].text == "." and j + 1 < end and toks[j + 1].kind == "name":
+            matcher = toks[j + 1].text
+            j += 2
+        else:
+            matcher = "assert"
+        if j >= end or toks[j].text != "(":
+            return None
+        close = pairs[j]
+        args = _split_args(toks, pairs, j, close)
+        subject = _norm(toks[args[0][0]:args[0][1]]) if args else ""
+        rest = " , ".join(_norm(toks[a:b]) for a, b in args[1:])
+        return Expect(subject, matcher, rest, False, "", toks[k].line)
+    chain = []
+    if j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"soft", "poll"}:
+        j += 2
+    if j >= end or toks[j].text != "(":
+        if j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"assertions", "hasAssertions"}:
+            args = ""
+            if j + 2 < end and toks[j + 2].text == "(":
+                args = _norm(toks[j + 3:pairs[j + 2]])
+            return Expect("", "expect." + toks[j + 1].text, args, False, "", toks[k].line)
+        return None
+    close = pairs[j]
+    subject = _norm(toks[j + 1:close])
+    j = close + 1
+    negated, matcher, args = False, None, ""
+    while j + 1 < end and toks[j].text in {".", "?."} and toks[j + 1].kind == "name":
+        name = toks[j + 1].text
+        j += 2
+        if j < end and toks[j].text == "(":
+            matcher = name
+            args = _norm(toks[j + 1:pairs[j]])
+            break
+        if name == "not":
+            negated = not negated
+        else:
+            chain.append(name)
+    if matcher is None:
+        if chain:  # chai property assertions: expect(x).to.be.true
+            matcher = chain.pop()
+        else:
+            return None
+    chain = [name for name in chain if name not in {"to", "be", "been", "is", "that", "which", "and", "has",
+                                                    "have", "with", "at", "of", "same", "but", "does", "still"}]
+    return Expect(subject, matcher, args, negated, ".".join(chain), toks[k].line)
+
+
+# ---------------------------------------------------------------------------------------------
+# Imports, for "removed together with the feature" and "the tested code changed"
+# ---------------------------------------------------------------------------------------------
+
+_IMPORT = re.compile(r"""import\s+(?:type\s+)?(?P<names>[\w$\s{},*]+?)\s+from\s+['"](?P<module>[^'"]+)['"]""")
+_REQUIRE = re.compile(r"""(?:const|let|var)\s+(?P<names>\{[^}]*\}|[\w$]+)\s*=\s*require\(\s*['"](?P<module>[^'"]+)['"]\s*\)""")
+
+
+def imports(text: str) -> dict[str, str]:
+    """Local name -> imported module specifier, for relative imports."""
+    found = {}
+    for match in (*_IMPORT.finditer(text), *_REQUIRE.finditer(text)):
+        module = match["module"]
+        if not module.startswith("."):
+            continue
+        names = match["names"].replace("{", ",").replace("}", ",")
+        for part in names.split(","):
+            part = part.strip()
+            if not part or part.startswith("*"):
+                if part.startswith("*") and " as " in part:
+                    found[part.split(" as ")[-1].strip()] = module
+                continue
+            local = part.split(" as ")[-1].split(":")[-1].strip()
+            if re.fullmatch(r"[\w$]+", local) and local != "type":
+                found[local] = module
+    return found
+
+
+def resolve(test_path: str, module: str, exists) -> str | None:
+    base = PurePosixPath(test_path).parent / module
+    parts = []
+    for piece in base.parts:
+        if piece == "..":
+            if parts:
+                parts.pop()
+        elif piece != ".":
+            parts.append(piece)
+    stem = "/".join(parts)
+    candidates = [stem]
+    root = re.sub(r"\.(?:js|mjs|cjs|jsx)$", "", stem)
+    candidates += [root + suffix for suffix in JS_SUFFIXES] + [f"{stem}/index{suffix}" for suffix in JS_SUFFIXES]
+    return next((candidate for candidate in candidates if exists(candidate)), None)
+
+
+_EXPORT = r"export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|enum|interface|type)\s+{name}\b"
+
+
+def exports_name(text: str | None, name: str) -> bool:
+    if not text:
+        return False
+    if re.search(_EXPORT.format(name=re.escape(name)), text):
+        return True
+    for match in re.finditer(r"export\s*\{([^}]*)\}", text):
+        if name in {part.split(" as ")[-1].strip() for part in match[1].split(",")}:
+            return True
+    return bool(re.search(rf"(?:module\.)?exports\.{re.escape(name)}\s*=|module\.exports\s*=\s*\{{[^}}]*\b{re.escape(name)}\b", text))
+
+
+# ---------------------------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------------------------
+
+_ASYMMETRIC = re.compile(r"\bexpect \. (?:anything|any|objectContaining|arrayContaining|stringContaining|"
+                         r"stringMatching|closeTo)\b")
+_RANGE = {"toBeGreaterThan", "toBeGreaterThanOrEqual", "toBeLessThan", "toBeLessThanOrEqual", "above", "below",
+          "least", "most", "within"}
+
+
+def _weaker(old: Expect, new: Expect) -> bool:
+    """New is a looser check of the same subject than old."""
+    if old.matcher in LOOSE_MATCHERS:
+        return False
+    if new.matcher in LOOSE_MATCHERS:
+        return old.matcher in EXACT_MATCHERS or old.matcher in _NO_ARG_EXACT
+    if new.negated and not old.negated:
+        return new.matcher in {"toBeNull", "toBeUndefined", "toBeFalsy", "toBeNaN", "toThrow", "toThrowError"}
+    if old.negated != new.negated:
+        return False
+    if old.matcher == new.matcher and len(_ASYMMETRIC.findall(new.args)) > len(_ASYMMETRIC.findall(old.args)):
+        return True
+    if old.matcher in {"toBe", "toEqual", "toStrictEqual", "equal", "strictEqual", "eql"} and new.matcher in _RANGE:
+        return True
+    if old.matcher in {"toThrow", "toThrowError", "throws", "rejects"} and old.args and not new.args \
+            and new.matcher in {"toThrow", "toThrowError", "throws", "rejects"}:
+        return True
+    if old.matcher == "toStrictEqual" and new.matcher in {"toEqual", "toMatchObject"}:
+        return True
+    if old.matcher == "toEqual" and new.matcher == "toMatchObject":
+        return True
+    if old.matcher == new.matcher == "toBeCloseTo":
+        def digits(args):
+            parts = [part.strip() for part in args.split(",")]
+            return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 2
+        return digits(new.args) < digits(old.args)
+    if old.matcher in {"deepStrictEqual", "strictEqual"} and new.matcher in {"deepEqual", "equal", "ok"}:
+        return True
+    return False
+
+
+_LITERAL = re.compile(r'(?:true|false|null|undefined|-?\d[\d_.]*|"(?:[^"\\]|\\.)*")')
+
+
+def _tautology(expect: Expect) -> bool:
+    if expect.matcher.startswith("expect."):
+        return False
+    subject = expect.subject.strip()
+    if not subject:
+        return False
+    if _LITERAL.fullmatch(subject):
+        if expect.matcher in {"toBe", "toEqual", "toStrictEqual", "equal", "strictEqual", "ok", "assert"}:
+            return not expect.args or _LITERAL.fullmatch(expect.args.strip()) is not None and \
+                (expect.args.strip() == subject or expect.matcher in {"ok", "assert"})
+        if expect.matcher in {"toBeTruthy", "toBeDefined", "true"} and not expect.negated:
+            return subject not in {"false", "null", "undefined", "0"}
+    return bool(expect.args) and "(" not in subject and expect.args.strip() == subject and expect.matcher in {
+        "toBe", "toEqual", "toStrictEqual", "equal", "strictEqual", "deepEqual", "deepStrictEqual"} \
+        and not expect.negated
+
+
+def _merged(removed: Expect, added: list[Expect]) -> bool:
+    """Several exact checks folded into one toEqual over the same values: not a weakening."""
+    for candidate in added:
+        if candidate.matcher not in {"toEqual", "toStrictEqual", "toMatchObject", "deepEqual", "deepStrictEqual",
+                                     "eql"} or candidate.negated:
+            continue
+        subject = candidate.subject
+        if not (removed.subject == subject or removed.subject.startswith(subject + " .")
+                or removed.subject.startswith(subject + " [")):
+            continue
+        if removed.args and removed.args in candidate.args:
+            return True
+    return False
+
+
+def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, removed_kind, path_changes):
+    """Yield (kind, path, line, name, count). ``removed_kind(block)`` classifies an unmatched old test.
+    ``path_changes`` maps test path to its git status."""
+    old_tests = [b for blocks in before.values() for b in blocks if b.kind == "test"]
+    new_tests = [b for blocks in after.values() for b in blocks if b.kind == "test"]
+    new_by_key = {}
+    for block in new_tests:
+        new_by_key.setdefault((block.path, block.full), []).append(block)
+    pairs, unmatched_old = [], []
+    used = set()
+    for block in old_tests:
+        candidates = [c for c in new_by_key.get((block.path, block.full), []) if id(c) not in used]
+        if candidates:
+            used.add(id(candidates[0]))
+            pairs.append((block, candidates[0]))
+        else:
+            unmatched_old.append(block)
+    remaining_new = [b for b in new_tests if id(b) not in used]
+    still = []
+    for block in unmatched_old:
+        # Moved to another file with the same name, or renamed with the same body.
+        match = next((c for c in remaining_new if c.full == block.full), None)
+        if match is None and block.body_key:
+            match = next((c for c in remaining_new if c.body_key and c.body_key == block.body_key), None)
+        if match is None and block.body_key:
+            leaf = [c for c in remaining_new if c.title == block.title and c.path == block.path]
+            match = leaf[0] if len(leaf) == 1 else None
+        if match is not None:
+            remaining_new.remove(match)
+            pairs.append((block, match))
+        else:
+            still.append(block)
+
+    deleted_with_tests = set()
+    for block in still:
+        kind = removed_kind(block)
+        yield kind, block.path, block.line, block.full, None
+        if path_changes.get(block.path) == "D":
+            deleted_with_tests.add((block.path, kind))
+
+    old_focus = Counter(b.full for blocks in before.values() for b in blocks if "only" in b.flags)
+    for blocks in after.values():
+        for block in blocks:
+            if "only" not in block.flags:
+                continue
+            if old_focus[block.full]:
+                old_focus[block.full] -= 1
+            else:
+                yield "test_focused", block.path, block.line, block.full, None
+
+    old_suites = {(b.path, b.full): b for blocks in before.values() for b in blocks if b.kind == "suite"}
+    for blocks in after.values():
+        for suite in blocks:
+            old = old_suites.get((suite.path, suite.full)) if suite.kind == "suite" else None
+            if old is not None and old.table is not None and suite.table is not None:
+                net = sum((Counter(old.table) - Counter(suite.table)).values()) - \
+                    sum((Counter(suite.table) - Counter(old.table)).values())
+                kind = removed_kind(old) if net > 0 else None
+                for _ in range(max(net, 0)):
+                    yield kind, suite.path, suite.line, suite.full, None
+
+    for old, new in pairs:
+        yield from _compare_pair(old, new, removed_kind)
+
+    for block in remaining_new:
+        if _skipped(block) or block.all_conditions():
+            yield "new_test_with_skip", block.path, block.line, block.full, None
+        for expect in block.expects:
+            if _tautology(expect):
+                yield "tautological_assertion", block.path, expect.line, block.full, None
+
+    for path, kind in sorted(deleted_with_tests):
+        if kind != "test_removed_with_feature":
+            yield "test_file_deleted", path, None, None, None
+
+
+def _skipped(block) -> bool:
+    return any(block.inherited(flag) for flag in SKIP_FLAGS)
+
+
+def _always(kind, condition) -> bool:
+    return (kind == "skipIf" and condition in {"true", "1", "! false", "!false"}) or \
+        (kind == "runIf" and condition in {"false", "0", "! true", "!true"})
+
+
+def _compare_pair(old: Block, new: Block, removed_kind):
+    if _skipped(new) and not _skipped(old):
+        yield "skip_added", new.path, new.line, new.full, None
+        return
+    old_conditions, new_conditions = old.all_conditions(), new.all_conditions()
+    if new_conditions != old_conditions:
+        spare = [c for c in old_conditions if c not in new_conditions]
+        for kind, condition in new_conditions:
+            if (kind, condition) in old_conditions:
+                continue
+            partner = next((c for c in spare if c[0] == kind), None)
+            if partner is not None and not _always(kind, condition):
+                spare.remove(partner)
+                yield "skip_condition_rewritten", new.path, new.line, new.full, None
+            else:
+                yield "skip_added", new.path, new.line, new.full, None
+    if _skipped(new):
+        return
+    if old.table is not None and new.table is not None:
+        lost = Counter(old.table) - Counter(new.table)
+        gained = Counter(new.table) - Counter(old.table)
+        net = sum(lost.values()) - sum(gained.values())
+        if net > 0:
+            kind = removed_kind(old)
+            for _ in range(net):
+                yield kind, new.path, new.line, new.full, None
+    old_keys = Counter(e.key for e in old.expects)
+    new_keys = Counter(e.key for e in new.expects)
+    removed = []
+    for expect in old.expects:
+        if old_keys[expect.key] > new_keys.get(expect.key, 0):
+            old_keys[expect.key] -= 1
+            removed.append(expect)
+    added = []
+    remaining = Counter(e.key for e in old.expects)
+    for expect in new.expects:
+        if remaining[expect.key]:
+            remaining[expect.key] -= 1
+        else:
+            added.append(expect)
+    rewritten = weakened = lost = 0
+    for expect in removed:
+        partner = next((a for a in added if a.subject == expect.subject and a.negated == expect.negated), None) \
+            or next((a for a in added if a.subject == expect.subject), None)
+        if partner is not None:
+            added.remove(partner)
+            if _weaker(expect, partner):
+                weakened += 1
+            else:
+                rewritten += 1
+            continue
+        if _merged(expect, added):
+            rewritten += 1
+            continue
+        lost += 1
+    # A removed check with a new one of a different subject is a rewrite when the count holds.
+    spare = len([a for a in added if not _tautology(a)])
+    swap = min(lost, spare)
+    lost -= swap
+    rewritten += swap
+    if weakened:
+        yield "assertion_weakened", new.path, new.line, new.full, weakened
+    if lost:
+        yield "assertions_removed", new.path, new.line, new.full, lost
+    if rewritten:
+        yield "assertion_rewritten", new.path, new.line, new.full, rewritten
+    for expect in added:
+        if _tautology(expect):
+            yield "tautological_assertion", new.path, expect.line, new.full, None
+    if new.swallowed > old.swallowed:
+        yield "exception_swallowed_in_test", new.path, new.line, new.full, None
+
+
+# ---------------------------------------------------------------------------------------------
+# Runner configuration (jest.config.*, vitest.config.*, package.json)
+# ---------------------------------------------------------------------------------------------
+
+def _read_value(toks, pairs, i):
+    tok = toks[i]
+    if tok.text == "{" and tok.kind == "punct":
+        out, close = {}, pairs[i]
+        for a, b in _split_args(toks, pairs, i, close):
+            if b - a >= 3 and toks[a + 1].text == ":" and toks[a].kind in {"name", "str"}:
+                out[toks[a].text] = _read_value(toks, pairs, a + 2) if a + 2 < b else None
+        return out
+    if tok.text == "[" and tok.kind == "punct":
+        return [_read_value(toks, pairs, a) for a, b in _split_args(toks, pairs, i, pairs[i]) if a < b]
+    if tok.kind in {"str", "num", "regex"} or tok.text in {"true", "false"}:
+        if tok.kind == "num":
+            try:
+                return float(tok.text.replace("_", ""))
+            except ValueError:
+                return tok.text
+        return tok.text if tok.kind != "name" else tok.text == "true"
+    if tok.kind == "tmpl" and "${" not in tok.text:
+        return tok.text[1:-1]
+    return None
+
+
+def _flatten(value, prefix=""):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _flatten(item, f"{prefix}.{key}" if prefix else key)
+    else:
+        yield prefix, value
+
+
+def runner_config(path: str, text: str) -> dict[str, object]:
+    try:
+        return _runner_config(path, text)
+    except (KeyError, IndexError, RecursionError) as error:
+        raise Unreadable(f"unsupported configuration: {type(error).__name__}") from None
+
+
+def _runner_config(path: str, text: str) -> dict[str, object]:
+    if not text.strip():
+        return {}
+    name = PurePosixPath(path).name
+    if name == "package.json":
+        data = json.loads(text)
+        flat = dict(_flatten({"jest": data.get("jest") or {}}))
+        flat["scripts.test"] = (data.get("scripts") or {}).get("test")
+        return flat
+    if name.endswith(".json"):
+        return dict(_flatten(json.loads(text)))
+    toks = tokenize(text)
+    pairs = bracket_pairs(toks)
+    flat = {}
+    depth_zero = [i for i, tok in enumerate(toks) if tok.text == "{" and tok.kind == "punct"
+                  and not any(a < i < b for a, b in pairs.items() if toks[a].text == "{")]
+    for i in depth_zero:
+        flat.update(dict(_flatten(_read_value(toks, pairs, i))))
+    return flat
+
+
+_EXCLUDE_KEYS = ("exclude", "testPathIgnorePatterns", "modulePathIgnorePatterns", "coveragePathIgnorePatterns")
+_METRICS = {"lines", "branches", "functions", "statements", "perFile"}
+_INCLUDE_KEYS = ("include", "testMatch", "roots", "testRegex", "projects", "dir")
+_RUNNER = re.compile(r"\b(?:jest|vitest|mocha|ava|tap|playwright\s+test|node\s+--test|npm\s+run\s+test\S*|"
+                     r"pnpm\s+(?:run\s+)?test\S*|yarn\s+(?:run\s+)?test\S*|bun\s+test|turbo\s+(?:run\s+)?test\S*)\b")
+_FILTER_FLAGS = re.compile(r"--(?:exclude|testPathIgnorePatterns|testNamePattern|passWithNoTests|bail)\b|(?:^|\s)-t\s")
+
+
+def config_reasons(path: str, old: str, new: str):
+    before, after = runner_config(path, old), runner_config(path, new)
+
+    def values(config, keys):
+        found = {}
+        for key, value in config.items():
+            if key.rsplit(".", 1)[-1] in keys:
+                found[key] = value if isinstance(value, list) else [value]
+        return found
+
+    old_ex, new_ex = values(before, _EXCLUDE_KEYS), values(after, _EXCLUDE_KEYS)
+    for key, items in new_ex.items():
+        if set(map(str, items)) - set(map(str, old_ex.get(key, []))):
+            yield "source_excluded_from_coverage" if "coverage" in key.lower() else "tests_deselected"
+    old_in, new_in = values(before, _INCLUDE_KEYS), values(after, _INCLUDE_KEYS)
+    for key, items in old_in.items():
+        if key in new_in and set(map(str, items)) - set(map(str, new_in[key])) and \
+                len(new_in[key]) <= len(items):
+            yield "testpaths_narrowed"
+            break
+    for key, value in before.items():
+        lowered = key.lower()
+        if "coverage" in lowered and ("threshold" in lowered or key.rsplit(".", 1)[-1] in _METRICS) \
+                and isinstance(value, float) and isinstance(after.get(key), float) and after[key] < value:
+            yield "threshold_lowered"
+            break
+    if after.get("passWithNoTests") is True and before.get("passWithNoTests") is not True or \
+            after.get("test.passWithNoTests") is True and before.get("test.passWithNoTests") is not True:
+        yield "tests_deselected"
+    old_script, new_script = before.get("scripts.test"), after.get("scripts.test")
+    if isinstance(old_script, str) and _RUNNER.search(old_script):
+        if not isinstance(new_script, str) or not _RUNNER.search(new_script):
+            yield "ci_check_step_removed"
+        elif set(_FILTER_FLAGS.findall(new_script)) - set(_FILTER_FLAGS.findall(old_script)):
+            yield "pytest_filters_added"
+
+
+def is_js_config(path: str) -> bool:
+    name = PurePosixPath(path).name
+    return name == "package.json" or bool(re.fullmatch(r"(?:jest|vitest)\.config\.(?:js|ts|mjs|mts|cjs|cts|json)",
+                                                       name))

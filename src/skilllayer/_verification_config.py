@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 
-from . import _workflow_yaml
+from . import _js_test_integrity, _workflow_yaml
 from ._pytest_collection import PytestCollection, _glob, _words, tomllib
 from ._snapshot_integrity import _CODE_SUFFIXES
 from .verify import _git, is_test_path, show_committed_file
@@ -715,6 +715,8 @@ def configuration_finding(path: str, group: str, sources: ConfigSources) -> dict
             changes = _ci_reasons(path, old, new, tuple(floor[1]) if floor else None)
         elif PurePosixPath(path).name == "conftest.py":
             changes = _conftest_reasons(old, new)
+        elif group == "test_config" and _js_test_integrity.is_js_config(path):
+            changes = _js_test_integrity.config_reasons(path, old, new)
         elif group == "coverage" and PurePosixPath(path).name != ".coveragerc":
             changes = _coverage_reasons(path, old, new, sources)
         else:
