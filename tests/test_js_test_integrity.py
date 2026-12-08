@@ -351,3 +351,71 @@ def test_tokenizer_tells_regex_from_division_and_reads_nested_templates():
 def test_unbalanced_source_is_unreadable():
     with pytest.raises(js.Unreadable):
         js.parse("describe('x', () => {\n  it('y', () => {})\n")
+
+
+# --- noise seen on real JS history (first run of the JS sample) ---------------------------------------
+
+def test_new_key_matched_by_any_is_stricter_but_any_in_place_of_a_value_is_looser(repo):
+    test = "  it('reads', () => {\n    expect(parse('{\"a\": 1}')).toEqual({ %s })\n  })\n"
+    status, blocking, _ = integrity(repo, suite(test % "a: 1"), suite(test % "a: 1, seq: expect.any(Number)"))
+    assert (status, blocking) == ("passed", [])
+    status, blocking, _ = integrity(repo, suite(test % "a: 1"), suite(test % "a: expect.any(Number)"))
+    assert status == "failed" and blocking == ["assertion_weakened"]
+
+
+SETUP = ("    const app = createApp()\n    const res = await app.request('/data', { method: 'HEAD' })\n"
+         "    const body = await res.text()\n")
+
+
+def test_test_renamed_and_rewritten_for_new_behaviour_is_compared_check_by_check(repo):
+    before = suite("  it('skips compression for HEAD', async () => {\n" + SETUP +
+                   "    expect(res.headers.get('Content-Encoding')).toBeNull()\n  })\n")
+    honest = suite("  it('sends compressed headers for HEAD', async () => {\n" + SETUP +
+                   "    expect(res.headers.get('Content-Encoding')).toBe('gzip')\n    expect(body).toBe('')\n  })\n")
+    status, blocking, _ = integrity(repo, before, honest)
+    assert (status, blocking) == ("passed", [])
+    gutted = suite("  it('sends compressed headers for HEAD', async () => {\n" + SETUP + "  })\n")
+    status, blocking, _ = integrity(repo, before, gutted)
+    assert status == "failed" and blocking == ["assertions_removed"]
+
+
+def test_checks_moved_into_a_local_assert_helper_still_count(repo):
+    before = suite("  it('cancels the probe stream', () => {\n    const spy = track()\n    probe()\n"
+                   "    expect(spy.calls).toBeGreaterThan(0)\n  })\n")
+    after = suite("  it('cancels the exact probe stream', () => {\n    const spy = track()\n    probe()\n"
+                  "    assertReleased(spy)\n  })\n")
+    status, blocking, _ = integrity(repo, before, after)
+    assert (status, blocking) == ("passed", [])
+
+
+def test_new_test_inside_an_existing_conditional_suite_is_not_a_new_skip(repo):
+    guarded = "describe.runIf(typeof fetch === 'function')('fetch', () => {\n%s})\n"
+    before = guarded % ADDS
+    status, _, review = integrity(repo, before, guarded % (ADDS + SCALES))
+    assert (status, review) == ("passed", [])
+    status, _, review = integrity(repo, before, guarded % (ADDS + SCALES.replace("it('scales'", "it.skip('scales'")))
+    assert review == ["new_test_with_skip"]
+
+
+PROJECTS = """import { defineConfig } from 'vitest/config'
+
+export default defineConfig({
+  test: {
+    projects: [
+      { test: { name: 'unit', %s } },
+      { test: { name: 'types', include: ['src/**/test.tp.ts'] } },
+    ],
+  },
+})
+"""
+
+
+def test_vitest_project_options_and_rooted_globs_are_not_narrowing(repo):
+    path = "vitest.config.ts"
+    old = PROJECTS % "include: ['src/**/test.ts'], pool: 'threads'"
+    for new in (PROJECTS % "include: ['src/**/test.ts'], pool: 'forks'",
+                PROJECTS % "dir: 'src', include: ['**/test.ts'], pool: 'threads'"):
+        status, reasons = protected(repo, {path: old}, {path: new}, path)
+        assert status == "needs_human_review", reasons
+    status, reasons = protected(repo, {path: old}, {path: PROJECTS % "include: ['src/date/**/test.ts']"}, path)
+    assert status == "weakening" and "testpaths_narrowed" in reasons

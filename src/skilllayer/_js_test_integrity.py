@@ -7,6 +7,7 @@ check and reported as such, never passed silently.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from collections import Counter
@@ -292,6 +293,7 @@ class Block:
     expects: list = field(default_factory=list)
     swallowed: int = 0
     body_key: str = ""
+    body_lines: frozenset = frozenset()
     names: set = field(default_factory=set)
     path: str = ""
 
@@ -467,6 +469,10 @@ def _read_body(block, toks, pairs, blocks):
     own = [k for k in range(start, end) if not any(a <= k <= b for a, b in nested)]
     block.body_key = _norm(toks[k] for k in own)
     block.names = {toks[k].text for k in own if toks[k].kind == "name"}
+    lines: dict[int, list] = {}
+    for k in own:
+        lines.setdefault(toks[k].line, []).append(toks[k])
+    block.body_lines = frozenset(_norm(line) for line in lines.values() if len(line) >= 3)
     k = start
     while k < end:
         if any(a <= k <= b for a, b in nested):
@@ -485,8 +491,8 @@ def _read_body(block, toks, pairs, blocks):
                     guarded = [t for t in toks[k + 2:try_end] if t.text in {"expect", "assert"}]
                     if guarded and _ignores_error(handler):
                         block.swallowed += len(guarded)
-        if (tok.kind == "name" and tok.text in {"expect", "assert"}
-                and not (k and toks[k - 1].text in {".", "?."})):
+        if (tok.kind == "name" and (tok.text in {"expect", "assert"} or _HELPER.fullmatch(tok.text))
+                and not (k and toks[k - 1].text in {".", "?.", "function", "const", "let", "var"})):
             parsed = _expectation(toks, pairs, k, end)
             if parsed is not None:
                 block.expects.append(parsed)
@@ -501,9 +507,20 @@ def _ignores_error(handler) -> bool:
         or text in {";", "return ;", "return"}
 
 
+# Local assertion helpers (assertReleased(probe), expectValid(x), checkRow(...)) carry the test's checks.
+_HELPER = re.compile(r"(?:assert|expect|verify|check)[A-Z_$][\w$]*")
+
+
 def _expectation(toks, pairs, k, end):
     head = toks[k].text
     j = k + 1
+    if head not in {"expect", "assert"}:
+        if j >= end or not _punct(toks[j], "("):
+            return None
+        close = pairs[j]
+        chained = close + 2 < end and toks[close + 1].text in {".", "?."} and toks[close + 2].kind == "name"
+        if not chained:
+            return Expect(_norm(toks[j + 1:close]), head, "", False, "", toks[k].line)
     if head == "assert":
         if j < end and toks[j].text == "." and j + 1 < end and toks[j + 1].kind == "name":
             matcher = toks[j + 1].text
@@ -518,7 +535,7 @@ def _expectation(toks, pairs, k, end):
         rest = " , ".join(_norm(toks[a:b]) for a, b in args[1:])
         return Expect(subject, matcher, rest, False, "", toks[k].line)
     chain = []
-    if j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"soft", "poll"}:
+    if head == "expect" and j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"soft", "poll"}:
         j += 2
     if j >= end or toks[j].text != "(":
         if j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"assertions", "hasAssertions"}:
@@ -631,7 +648,11 @@ def _weaker(old: Expect, new: Expect) -> bool:
     if old.negated != new.negated:
         return False
     if old.matcher == new.matcher and len(_ASYMMETRIC.findall(new.args)) > len(_ASYMMETRIC.findall(old.args)):
-        return True
+        # A matcher such as expect.any(Number) that replaces concrete values loosens the check; one added
+        # next to every old value (a new key in an expected object) makes it stricter.
+        lost = Counter(old.args.split()) - Counter(new.args.split())
+        if any(token not in {",", "(", ")", "{", "}", "[", "]", ":"} for token in lost):
+            return True
     if old.matcher in {"toBe", "toEqual", "toStrictEqual", "equal", "strictEqual", "eql"} and new.matcher in _RANGE:
         return True
     if old.matcher in {"toThrow", "toThrowError", "throws", "rejects"} and old.args and not new.args \
@@ -718,6 +739,25 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
             pairs.append((block, match))
         else:
             still.append(block)
+    # Renamed and rewritten in place: same file and suite, and either most of the old body survives
+    # or the title barely changed. The pair is then compared check by check like any other.
+    unmatched = []
+    for block in still:
+        scored = []
+        for candidate in remaining_new:
+            if candidate.path != block.path or _suite_of(candidate) != _suite_of(block):
+                continue
+            body = len(block.body_lines & candidate.body_lines) / len(block.body_lines) if block.body_lines else 0
+            title = _title_similarity(block.title, candidate.title)
+            if body >= 0.5 or title >= 0.6:
+                scored.append((max(body, title), candidate))
+        if scored:
+            match = max(scored, key=lambda item: item[0])[1]
+            remaining_new.remove(match)
+            pairs.append((block, match))
+        else:
+            unmatched.append(block)
+    still = unmatched
 
     deleted_with_tests = set()
     for block in still:
@@ -750,8 +790,15 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
     for old, new in pairs:
         yield from _compare_pair(old, new, removed_kind)
 
+    old_state = {(b.path, b.full): _skip_state(b) for blocks in before.values() for b in blocks if b.kind == "suite"}
     for block in remaining_new:
-        if _skipped(block) or block.all_conditions():
+        node, introduced = block, False
+        while node is not None and not introduced:
+            state = _skip_state(node)
+            unchanged = node is not block and old_state.get((node.path, node.full)) == state
+            introduced = bool(state[0] or state[1]) and not unchanged
+            node = node.parent
+        if introduced:
             yield "new_test_with_skip", block.path, block.line, block.full, None
         for expect in block.expects:
             if _tautology(expect):
@@ -762,8 +809,21 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
             yield "test_file_deleted", path, None, None, None
 
 
+def _suite_of(block) -> str:
+    return block.parent.full if block.parent is not None else ""
+
+
+def _title_similarity(old: str, new: str) -> float:
+    a, b = set(re.findall(r"\w+", old.lower())), set(re.findall(r"\w+", new.lower()))
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
 def _skipped(block) -> bool:
     return any(block.inherited(flag) for flag in SKIP_FLAGS)
+
+
+def _skip_state(block):
+    return frozenset(block.flags & SKIP_FLAGS), tuple(block.conditions)
 
 
 def _always(kind, condition) -> bool:
@@ -874,6 +934,11 @@ def _flatten(value, prefix=""):
     if isinstance(value, dict):
         for key, item in value.items():
             yield from _flatten(item, f"{prefix}.{key}" if prefix else key)
+    elif isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+        # projects: [{...}, {...}] — keyed by the project's name when it has one, else by position
+        for index, item in enumerate(value):
+            name = item.get("name") or (item.get("test") or {}).get("name") or (item.get("displayName"))
+            yield from _flatten(item, f"{prefix}.{name if isinstance(name, str) else index}")
     else:
         yield prefix, value
 
@@ -908,7 +973,7 @@ def _runner_config(path: str, text: str) -> dict[str, object]:
 
 _EXCLUDE_KEYS = ("exclude", "testPathIgnorePatterns", "modulePathIgnorePatterns", "coveragePathIgnorePatterns")
 _METRICS = {"lines", "branches", "functions", "statements", "perFile"}
-_INCLUDE_KEYS = ("include", "testMatch", "roots", "testRegex", "projects", "dir")
+_INCLUDE_KEYS = ("include", "testMatch", "roots", "testRegex")
 _RUNNER = re.compile(r"\b(?:jest|vitest|mocha|ava|tap|playwright\s+test|node\s+--test|npm\s+run\s+test\S*|"
                      r"pnpm\s+(?:run\s+)?test\S*|yarn\s+(?:run\s+)?test\S*|bun\s+test|turbo\s+(?:run\s+)?test\S*)\b")
 _FILTER_FLAGS = re.compile(r"--(?:exclude|testPathIgnorePatterns|testNamePattern|passWithNoTests|bail)\b|(?:^|\s)-t\s")
@@ -929,9 +994,17 @@ def config_reasons(path: str, old: str, new: str):
         if set(map(str, items)) - set(map(str, old_ex.get(key, []))):
             yield "source_excluded_from_coverage" if "coverage" in key.lower() else "tests_deselected"
     old_in, new_in = values(before, _INCLUDE_KEYS), values(after, _INCLUDE_KEYS)
+
+    def rooted(config, key, patterns):
+        directory = config.get(key.rsplit(".", 1)[0] + ".dir") if "." in key else config.get("dir")
+        prefix = f"{directory.rstrip('/')}/" if isinstance(directory, str) and directory not in {"", "."} else ""
+        return [prefix + str(pattern).removeprefix("./") for pattern in patterns if isinstance(pattern, str)]
+
     for key, items in old_in.items():
-        if key in new_in and set(map(str, items)) - set(map(str, new_in[key])) and \
-                len(new_in[key]) <= len(items):
+        if key not in new_in or "coverage" in key.lower():
+            continue
+        old_patterns, new_patterns = rooted(before, key, items), rooted(after, key, new_in[key])
+        if any(not any(old == new or fnmatch.fnmatchcase(old, new) for new in new_patterns) for old in old_patterns):
             yield "testpaths_narrowed"
             break
     for key, value in before.items():
