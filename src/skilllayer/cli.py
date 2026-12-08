@@ -25,6 +25,7 @@ from .cost_tracking import USAGE_EVENTS_JSONL, aggregate_usage
 from .cost_optimization import run_cost_optimization_report
 from .cursor_mcp_validation import run_cursor_mcp_validation
 from .demand_tracking import DEMAND_EVENTS_JSONL, build_demand_report
+from .dep_vulns import configure_parser as configure_deps_check_parser
 from .diagnostics import build_diagnostics
 from .operations import apply_uninstall_plan, build_uninstall_plan, detect_installation_type
 from .policy import load_policy, policy_dry_run
@@ -86,7 +87,7 @@ COMMANDS = {
     "policy",
     "mcp-config",
     "mcp-config-check",
-    "safe-change", "release-readiness", "resume-work", "verify", "gate", "cases", "review-packet", "context",
+    "safe-change", "release-readiness", "resume-work", "verify", "gate", "cases", "review-packet", "context", "deps-check",
     "stats", "analytics", "benchmark", "analyze-failures", "repair-workflows-report",
     "optimize-cost-report", "generalization-report", "packaging-audit", "open-source-audit",
     "usage-report", "cost-report", "ab-benchmark", "validate-live-telemetry", "demand-report",
@@ -113,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     started = time.perf_counter()
     command_name = str(getattr(args, "command", None) or argv[0] or "unknown")
-    telemetry_exempt = {"release-check", "update-check", "diagnostics", "verify", "gate", "cases", "review-packet", "context"}
+    telemetry_exempt = {"release-check", "update-check", "diagnostics", "verify", "gate", "cases", "review-packet", "context", "deps-check"}
     if automatic_telemetry_enabled() and command_name not in telemetry_exempt:
         telemetry_paths = (
             automatic_telemetry_paths()
@@ -242,6 +243,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--json", action="store_true", help="Print strict JSON only.")
     verify_parser.add_argument("--stats", action="store_true", help="Show verification counts recorded for this repository.")
     verify_parser.set_defaults(handler=handle_verify)
+
+    deps_parser = subparsers.add_parser("deps-check", help="Check newly introduced dependency versions against a local OSV snapshot.")
+    configure_deps_check_parser(deps_parser)
 
     gate_parser = subparsers.add_parser(
         "gate",

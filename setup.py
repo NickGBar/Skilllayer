@@ -28,6 +28,7 @@ REQUIRED_RUNTIME_MODULES = frozenset({
     "_pytest_collection",
     "_snapshot_integrity",
     "test_outcomes",
+    "dep_vulns",
 })
 
 # Reachable only through documented maintainer/report commands. They are public
