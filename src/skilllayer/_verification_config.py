@@ -31,6 +31,10 @@ _TEST_COMMAND = re.compile(
 _COV_COMMAND = re.compile(r"^\s*(?:python[\d.]*\s+-m\s+)?coverage\s+(?:report|html|xml|json)\b")
 _COV_OPTION = re.compile(r"(?:^|\s)--(?:cov-)?fail-under(?:=|\s+)(\d+(?:\.\d+)?)(?=\s|$)")
 _DISABLED = re.compile(r"(?:\$\{\{\s*)?false(?:\s*\}\})?", re.I)
+_MATRIX_TERM = re.compile(r"""\(?\s*matrix\.([\w-]+)\s*==\s*(['"])(.*?)\2\s*\)?""")
+_NON_CHECK_JOB = re.compile(r"releas|publish|deploy|\btag|docs?\b|pages|label|stale|bump|changelog|upload|notify|"
+                            r"sync|cache|snapshot|canary|version|backport|triage|greet|welcome", re.I)
+_CHECK_JOB = re.compile(r"test|check|lint|type|verify|coverage|spec", re.I)
 _SHELL_LITERAL = re.compile(r"""'(?:[^']*)'|"(?:[^"\\]|\\.)*"|(?<!\S)\#.*""")
 
 
@@ -412,17 +416,44 @@ def _commands(value) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
-        return [command.strip() for command in re.split(r"\n|\s+&&\s+", value) if command.strip()]
+        # Workflow expressions are masked while splitting: ``&&`` inside ``${{ }}`` is not a shell operator.
+        expressions = []
+
+        def mask(match):
+            expressions.append(match.group())
+            return f"\x00{len(expressions) - 1}\x00"
+
+        masked = re.sub(r"\$\{\{.*?\}\}", mask, value, flags=re.S)
+        commands = []
+        for command in re.split(r"\n|\s+&&\s+", masked):
+            command = command.strip()
+            # A leading expression is an optional wrapper (``${{ cond && 'bash x.sh' || '' }} tox run``);
+            # the command after it still runs.
+            command = re.sub(r"^(?:\x00\d+\x00\s+)+", "", command) or command
+            command = re.sub(r"\x00(\d+)\x00", lambda match: expressions[int(match[1])], command)
+            if command:
+                commands.append(command)
+        return commands
     if isinstance(value, list):
         return [command for item in value for command in _commands(item)]
     raise ValueError("unsupported workflow script")
 
 
-def _steps(job: dict) -> list[_Step]:
-    steps = job.get("steps") or []
+def _flat_steps(steps) -> list[dict]:
+    """Steps, with GitHub's ``parallel:`` groups expanded into the steps they run."""
     if not isinstance(steps, list):
         raise ValueError("expected workflow steps")
-    steps = [_table(step) for step in steps]
+    flat = []
+    for step in map(_table, steps):
+        if set(step) == {"parallel"}:
+            flat.extend(_flat_steps(step["parallel"]))
+        else:
+            flat.append(step)
+    return flat
+
+
+def _steps(job: dict) -> list[_Step]:
+    steps = _flat_steps(job.get("steps") or [])
     if "script" in job:
         steps.append({"run": job["script"]})
     return [_Step(str(step.get("name") or step.get("id") or ""), _commands(step.get("run")),
@@ -556,6 +587,46 @@ def _matrix_narrowed(old, new, floor=None) -> bool:
     return bool(previous) and len(current) < len(kept)
 
 
+def _new_rows_only(value, prior: dict) -> bool:
+    """``continue-on-error: ${{ matrix.ts == 'next' }}`` where every named value is a matrix row
+    the job did not have before: only the new rows may fail, the old ones still gate."""
+    if not isinstance(value, str):
+        return False
+    inner = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", value.strip())
+    if not inner:
+        return False
+    try:
+        matrix = _table(_table(prior.get("strategy")).get("matrix"))
+    except ValueError:
+        return False
+    for term in re.split(r"\s*\|\|\s*", inner.group(1)):
+        match = _MATRIX_TERM.fullmatch(term.strip())
+        if not match:
+            return False
+        key, wanted = match.group(1), match.group(3)
+        values = matrix.get(key)
+        seen = {str(item) for item in values} if isinstance(values, list) else (
+            {str(values)} if values is not None else set())
+        includes = matrix.get("include")
+        if isinstance(includes, list):
+            seen |= {str(item[key]) for item in includes if isinstance(item, dict) and key in item}
+        if wanted in seen:
+            return False
+    return True
+
+
+def _gating_job(name: str, job: dict, checked: bool) -> bool:
+    """Whether removing this job can remove a check. A job that may fail without failing the
+    workflow did not gate anything; a release or docs job with no recognizable check is not one."""
+    allowed = job.get("continue-on-error", job.get("allow_failure"))
+    if allowed is True or str(allowed).strip().lower() == "true":
+        return False
+    if checked:
+        return True
+    label = f"{name} {job.get('name') or ''}"
+    return not (_NON_CHECK_JOB.search(label) and not _CHECK_JOB.search(label))
+
+
 def _ci_reasons(path, old, new, floor=None):
     before, after = _workflow_yaml.loads(old), _workflow_yaml.loads(new)
     gitlab = path.startswith(".gitlab")
@@ -578,13 +649,14 @@ def _ci_reasons(path, old, new, floor=None):
             # An unchanged verification job may have been renamed.
             if prior in added_jobs:
                 added_jobs.remove(prior)
-            else:
+            elif _gating_job(name, prior, name in old_checks):
                 yield "ci_check_job_removed"
             continue
         if _DISABLED.fullmatch(str(job.get("if"))) and not _DISABLED.fullmatch(str(prior.get("if"))):
             yield "ci_check_disabled"
         if (_allows_failure(job.get("continue-on-error") or job.get("allow_failure"))
-                and not _allows_failure(prior.get("continue-on-error") or prior.get("allow_failure"))):
+                and not _allows_failure(prior.get("continue-on-error") or prior.get("allow_failure"))
+                and not _new_rows_only(job.get("continue-on-error"), prior)):
             yield "ci_failure_ignored"
         candidates = list(new_checks.get(name, ()))
         # A check can move between equally scoped jobs, or share a step with

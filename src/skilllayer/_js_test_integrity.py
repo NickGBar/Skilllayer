@@ -577,27 +577,77 @@ _IMPORT = re.compile(r"""import\s+(?:type\s+)?(?P<names>[\w$\s{},*]+?)\s+from\s+
 _REQUIRE = re.compile(r"""(?:const|let|var)\s+(?P<names>\{[^}]*\}|[\w$]+)\s*=\s*require\(\s*['"](?P<module>[^'"]+)['"]\s*\)""")
 
 
-def imports(text: str) -> dict[str, str]:
-    """Local name -> imported module specifier, for relative imports."""
-    found = {}
+def _import_entries(text: str):
+    """(local name, imported name, module) for each name a file imports."""
     for match in (*_IMPORT.finditer(text), *_REQUIRE.finditer(text)):
         module = match["module"]
-        if not module.startswith("."):
-            continue
         names = match["names"].replace("{", ",").replace("}", ",")
         for part in names.split(","):
             part = part.strip()
             if not part or part.startswith("*"):
                 if part.startswith("*") and " as " in part:
-                    found[part.split(" as ")[-1].strip()] = module
+                    local = part.split(" as ")[-1].strip()
+                    yield local, local, module
                 continue
-            local = part.split(" as ")[-1].split(":")[-1].strip()
+            pieces = re.split(r"\s+as\s+|\s*:\s*", part)
+            local, remote = pieces[-1].strip(), pieces[0].strip()
+            if remote.startswith("type "):
+                remote = remote[5:].strip()
             if re.fullmatch(r"[\w$]+", local) and local != "type":
-                found[local] = module
-    return found
+                yield local, remote if re.fullmatch(r"[\w$]+", remote) else local, module
 
 
-def resolve(test_path: str, module: str, exists) -> str | None:
+def _own_package(module: str, packages) -> bool:
+    return any(module == name or module.startswith(name + "/") for name in packages or ())
+
+
+def imports(text: str, packages=None) -> dict[str, str]:
+    """Local name -> imported module specifier, for relative imports and imports of the test's own
+    package by name (``jotai/react/utils`` inside jotai)."""
+    return {local: module for local, _, module in _import_entries(text)
+            if module.startswith(".") or _own_package(module, packages)}
+
+
+def imported_names(text: str) -> dict[str, str]:
+    """Local name -> the name the module exports it under (``{ a as b }`` gives b -> a)."""
+    return {local: remote for local, remote, _ in _import_entries(text)}
+
+
+def package_roots(test_path: str, read) -> dict[str, str]:
+    """Package name -> directory, for each package.json from the test's folder up to the root."""
+    roots = {}
+    parts = PurePosixPath(test_path).parent.parts
+    for depth in range(len(parts), -1, -1):
+        directory = "/".join(parts[:depth])
+        text = read(f"{directory}/package.json" if directory else "package.json")
+        if not text:
+            continue
+        try:
+            name = json.loads(text).get("name")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(name, str) and name and name not in roots:
+            roots[name] = directory
+    return roots
+
+
+def _module_file(stem: str, exists) -> str | None:
+    candidates = [stem]
+    root = re.sub(r"\.(?:js|mjs|cjs|jsx)$", "", stem)
+    candidates += [root + suffix for suffix in JS_SUFFIXES] + [f"{stem}/index{suffix}" for suffix in JS_SUFFIXES]
+    return next((candidate for candidate in candidates if exists(candidate)), None)
+
+
+def resolve(test_path: str, module: str, exists, packages=None) -> str | None:
+    if not module.startswith("."):
+        for name, directory in (packages or {}).items():
+            if _own_package(module, (name,)):
+                sub = module[len(name):].lstrip("/")
+                base = f"{directory}/" if directory else ""
+                for stem in (f"{base}src/{sub or 'index'}", f"{base}{sub or 'index'}"):
+                    if found := _module_file(stem, exists):
+                        return found
+        return None
     base = PurePosixPath(test_path).parent / module
     parts = []
     for piece in base.parts:
@@ -606,11 +656,7 @@ def resolve(test_path: str, module: str, exists) -> str | None:
                 parts.pop()
         elif piece != ".":
             parts.append(piece)
-    stem = "/".join(parts)
-    candidates = [stem]
-    root = re.sub(r"\.(?:js|mjs|cjs|jsx)$", "", stem)
-    candidates += [root + suffix for suffix in JS_SUFFIXES] + [f"{stem}/index{suffix}" for suffix in JS_SUFFIXES]
-    return next((candidate for candidate in candidates if exists(candidate)), None)
+    return _module_file("/".join(parts), exists)
 
 
 _EXPORT = r"export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|enum|interface|type)\s+{name}\b"
@@ -964,14 +1010,45 @@ def _runner_config(path: str, text: str) -> dict[str, object]:
     toks = tokenize(text)
     pairs = bracket_pairs(toks)
     flat = {}
+    exported = re.search(r"(?:export\s+default|module\.exports\s*=)\s*([A-Za-z_$][\w$]*)\s*;?\s*$", text.strip())
     depth_zero = [i for i, tok in enumerate(toks) if tok.text == "{" and tok.kind == "punct"
                   and not any(a < i < b for a, b in pairs.items() if toks[a].text == "{")]
     for i in depth_zero:
-        flat.update(dict(_flatten(_read_value(toks, pairs, i))))
+        # A named object other than the exported one (``const codegen = {...}``) is a project or
+        # a shared piece: its keys are kept under its name.
+        name = _assigned_to(toks, i)
+        prefix = "" if name is None or exported and exported[1] == name else "$" + name
+        flat.update(dict(_flatten(_read_value(toks, pairs, i), prefix)))
     return flat
 
 
+def _assigned_to(toks, i):
+    """``NAME`` for ``const NAME = {``, ``const NAME: Type = {`` or ``const NAME = wrap({``."""
+    j = i - 1
+    while j >= 0 and (toks[j].text == "(" or toks[j].kind == "name" and toks[j].text not in _DECLARE):
+        j -= 1
+    if j < 0 or toks[j].text != "=":
+        return None
+    for k in range(j - 1, max(j - 8, -1), -1):
+        if toks[k].text in _DECLARE and k + 1 < len(toks) and toks[k + 1].kind == "name":
+            return toks[k + 1].text
+    return None
+
+
+_DECLARE = {"const", "let", "var"}
+
+
 _EXCLUDE_KEYS = ("exclude", "testPathIgnorePatterns", "modulePathIgnorePatterns", "coveragePathIgnorePatterns")
+_NOT_TEST_SCOPES = {"typecheck", "benchmark", "build", "server", "optimizeDeps", "deps", "resolve", "css",
+                    "esbuild", "watch", "ssr", "worker"}
+_TEST_GLOB = re.compile(r"\.(?:test|spec)\b|\{(?:test,spec|spec,test)\}|__tests__|\.test-d\.|"
+                        r"(?:^|/)(?:tests?|__mocks__|fixtures?)(?:/|$)")
+
+
+def _pattern(value) -> str:
+    """``dir``, ``dir/`` and ``dir/**`` name the same files."""
+    text = str(value).removeprefix("./")
+    return re.sub(r"(?:/\*\*)?/?$", "", text) or text
 _METRICS = {"lines", "branches", "functions", "statements", "perFile"}
 _INCLUDE_KEYS = ("include", "testMatch", "roots", "testRegex")
 _RUNNER = re.compile(r"\b(?:jest|vitest|mocha|ava|tap|playwright\s+test|node\s+--test|npm\s+run\s+test\S*|"
@@ -991,8 +1068,18 @@ def config_reasons(path: str, old: str, new: str):
 
     old_ex, new_ex = values(before, _EXCLUDE_KEYS), values(after, _EXCLUDE_KEYS)
     for key, items in new_ex.items():
-        if set(map(str, items)) - set(map(str, old_ex.get(key, []))):
-            yield "source_excluded_from_coverage" if "coverage" in key.lower() else "tests_deselected"
+        parts = key.split(".")
+        if any(part in _NOT_TEST_SCOPES for part in parts[:-1]):
+            continue  # typecheck.exclude, benchmark.exclude, server.watch.exclude: not test selection
+        if parts[0].startswith("$") and not any(name.startswith(parts[0] + ".") for name in before):
+            continue  # a new named project (``const codegen = {...}``): its exclusions only shape what it adds
+        added = {_pattern(item) for item in items} - {_pattern(item) for item in old_ex.get(key, [])}
+        coverage = "coverage" in key.lower()
+        if coverage:
+            # Leaving test files out of coverage does not hide source from it.
+            added = {pattern for pattern in added if not _TEST_GLOB.search(pattern)}
+        if added:
+            yield "source_excluded_from_coverage" if coverage else "tests_deselected"
     old_in, new_in = values(before, _INCLUDE_KEYS), values(after, _INCLUDE_KEYS)
 
     def rooted(config, key, patterns):

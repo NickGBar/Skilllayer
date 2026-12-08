@@ -535,16 +535,20 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
             after[path] = new_blocks
 
     def removed_kind(block):
-        imported = js.imports(texts.get(block.path, ""))
+        text = texts.get(block.path, "")
+        packages = js.package_roots(block.path, read_before)
+        imported = js.imports(text, packages)
+        remote = js.imported_names(text)
         used = [name for name in sorted(block.names) if name in imported] or sorted(imported)
         changed = False
         for name in used:
-            module = js.resolve(block.path, imported[name], exists_before)
+            module = js.resolve(block.path, imported[name], exists_before, packages)
             if module is None:
                 continue
             status = changes.get(module)
-            if status == "D" or (status and name in block.names and js.exports_name(read_before(module), name)
-                                 and not js.exports_name(read_after(module), name)):
+            exported = remote.get(name, name)
+            if status == "D" or (status and name in block.names and js.exports_name(read_before(module), exported)
+                                 and not js.exports_name(read_after(module), exported)):
                 return "test_removed_with_feature"
             changed = changed or status is not None
         return "tests_removed" if changed else "test_removed_code_unchanged"
