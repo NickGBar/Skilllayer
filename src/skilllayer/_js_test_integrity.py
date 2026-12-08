@@ -554,7 +554,7 @@ def _expectation(toks, pairs, k, end):
         rest = " , ".join(_norm(toks[a:b]) for a, b in args[1:])
         return Expect(subject, matcher, rest, False, "", toks[k].line)
     chain = []
-    if head == "expect" and j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"soft", "poll"}:
+    if head == "expect" and j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"soft", "poll", "element"}:
         j += 2
     if j >= end or toks[j].text != "(":
         if j + 1 < end and toks[j].text == "." and toks[j + 1].text in {"assertions", "hasAssertions"}:
@@ -850,6 +850,12 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
         if match is None and block.body_key:
             leaf = [c for c in remaining_new if c.title == block.title and c.path == block.path]
             match = leaf[0] if len(leaf) == 1 else None
+        if match is None and path_changes.get(block.path) == "D" and block.body_lines:
+            # A test file renamed with edits (git sees a delete and an add): the same test title in a
+            # new file, with at least half of its body kept. The pair is then compared check by check.
+            moved = [c for c in remaining_new if c.title == block.title and path_changes.get(c.path) == "A"
+                     and len(block.body_lines & c.body_lines) >= 0.5 * len(block.body_lines)]
+            match = moved[0] if len(moved) == 1 else None
         if match is not None:
             remaining_new.remove(match)
             pairs.append((block, match))

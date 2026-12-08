@@ -610,6 +610,18 @@ def _assertion_call(call: ast.Call, line: int, bindings: dict[str, tuple],
         yield _Assertion(name, tuple(_key(arg, bindings) for arg in call.args), line)
 
 
+def _statement_key(stmt: ast.stmt) -> str:
+    """A statement's dump with ``raise E()`` and ``raise E`` spelled the same."""
+    if not any(isinstance(node, ast.Raise) for node in ast.walk(stmt)):
+        return ast.dump(stmt)
+    stmt = copy.deepcopy(stmt)
+    for node in ast.walk(stmt):
+        if (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+                and not node.exc.args and not node.exc.keywords):
+            node.exc = node.exc.func
+    return ast.dump(stmt)
+
+
 _VISIT_BUDGET = 300  # helper visits per test; a safety net for very large call graphs
 
 
@@ -667,7 +679,7 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> 
                 assertions.extend(_predicate(node.test, line, bindings, imports))
             elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 if any(isinstance(stmt, (ast.Assert, ast.Call)) for stmt in _walk(node.body)):
-                    body = tuple(ast.dump(stmt) for stmt in node.body)
+                    body = tuple(_statement_key(stmt) for stmt in node.body)
                     implementation = (path != test.path and not is_test_path(path)
                                       and not function.name.startswith(("assert", "check", "expect"))
                                       and not any(isinstance(item, ast.Assert) for item in _walk(node.body)))
@@ -786,8 +798,12 @@ def _condition_rewritten(old_mark: ast.expr, new_mark: ast.expr) -> bool:
             and old_mark.args and new_mark.args):
         return False
     family = _dotted(old_mark.func).rsplit(".", 1)[-1]
-    if family not in {"skipif", "skipIf", "skipUnless"} or _dotted(new_mark.func).rsplit(".", 1)[-1] != family:
+    if family not in {"skipif", "skipIf", "skipUnless", "xfail"} or _dotted(new_mark.func).rsplit(".", 1)[-1] != family:
         return False
+    if family == "xfail":  # strict, raises and run must stay as they were
+        others = lambda mark: sorted(ast.dump(item) for item in mark.keywords if item.arg != "reason")
+        if len(old_mark.args) != 1 or len(new_mark.args) != 1 or others(old_mark) != others(new_mark):
+            return False
     reason = _skip_reason(old_mark)
     return reason is not None and reason == _skip_reason(new_mark) and not _always_true(new_mark.args[0])
 
@@ -850,7 +866,11 @@ def _module_controls(path: str, tree: ast.Module, owned: set[ast.expr]):
         ignores = {"collect_ignore", "collect_ignore_glob"}
         for node in module_body:
             if _assigned_names(node) & ignores and node.value is not None:
-                if not isinstance(node.value, (ast.List, ast.Tuple)) or node.value.elts:
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    # One entry per ignored path: a path dropped from the list collects more, not less.
+                    for element in node.value.elts:
+                        yield "tests_deselected", element
+                else:
                     yield "tests_deselected", node
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if _dotted(node.func.value) in ignores and node.func.attr in {"append", "extend", "insert"}:
