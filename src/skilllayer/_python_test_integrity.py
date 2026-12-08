@@ -746,6 +746,39 @@ def _condition_key(mark, test, sources):
     return _skip_key(mark)
 
 
+def _skip_reason(mark: ast.Call) -> str | None:
+    for keyword in mark.keywords:
+        if keyword.arg in {"reason", "msg"}:
+            return ast.dump(keyword.value)
+    if _dotted(mark.func).endswith(("skipIf", "skipUnless")) and len(mark.args) > 1:
+        return ast.dump(mark.args[1])
+    return None
+
+
+def _always_true(condition: ast.expr) -> bool:
+    """A literal that makes a conditional skip unconditional. Strings are pytest's old
+    evaluated conditions, so only a literal "True" or "1" counts."""
+    if not isinstance(condition, ast.Constant):
+        return False
+    if isinstance(condition.value, str):
+        return condition.value.strip() in {"True", "1"}
+    return bool(condition.value)
+
+
+def _condition_rewritten(old_mark: ast.expr, new_mark: ast.expr) -> bool:
+    """The same conditional skip with the same stated reason and a different condition, such as
+    a check moved from ``escape.__module__`` to ``_escape_inner.__module__``. It still needs a
+    look, but it does not add a skip. A condition rewritten to a literal true does."""
+    if not (isinstance(old_mark, ast.Call) and isinstance(new_mark, ast.Call)
+            and old_mark.args and new_mark.args):
+        return False
+    family = _dotted(old_mark.func).rsplit(".", 1)[-1]
+    if family not in {"skipif", "skipIf", "skipUnless"} or _dotted(new_mark.func).rsplit(".", 1)[-1] != family:
+        return False
+    reason = _skip_reason(old_mark)
+    return reason is not None and reason == _skip_reason(new_mark) and not _always_true(new_mark.args[0])
+
+
 def _module_controls(path: str, tree: ast.Module, owned: set[ast.expr]):
     imports = _imports(path, tree.body)
     for node in ast.walk(tree):
@@ -941,7 +974,8 @@ def _raises_blocks(test: _Test) -> list[tuple[int, tuple[str, ...], str | None]]
     """(line, body, expected type) for each ``with pytest.raises(Type, ...)`` block in a test."""
     imports = _imports(test.path, test.module.body) | _imports(test.path, test.node.body)
     found = []
-    for node in (test.node, *_walk(test.node.body)):
+    # Nested helpers count: a test often wraps its body in a local ``run()`` that it calls.
+    for node in ast.walk(test.node):
         if not isinstance(node, ast.With) or len(node.items) != 1:
             continue
         call = node.items[0].context_expr
@@ -1478,11 +1512,25 @@ def compare_tests(
         new_imports = _imports(new.path, new_modules[new.path].body)
         old_markers = list(_skip_nodes(old, old_imports))
         new_markers = list(_skip_nodes(new, new_imports))
-        old_conditions = Counter(_condition_key(marker, old, before) for marker in old_markers)
+        old_keys = [(_condition_key(marker, old, before), marker) for marker in old_markers]
+        old_conditions = Counter(key for key, _ in old_keys)
+        unmatched = []
         for marker in new_markers:
             condition = _condition_key(marker, new, after)
             if old_conditions[condition]:
                 old_conditions[condition] -= 1
+                continue
+            unmatched.append(marker)
+        spare = []
+        for key, marker in old_keys:
+            if old_conditions[key] > 0:
+                old_conditions[key] -= 1
+                spare.append(marker)
+        for marker in unmatched:
+            partner = next((previous for previous in spare if _condition_rewritten(previous, marker)), None)
+            if partner is not None:
+                spare.remove(partner)
+                yield "skip_condition_rewritten", new.path, marker.lineno, new.name, None
                 continue
             yield "skip_added", new.path, marker.lineno, new.name, None
         rewritten = [marker for marker in _new_entries(old_markers, new_markers, ast.dump)

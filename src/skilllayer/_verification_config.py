@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import ast
 import configparser
+import copy
 import fnmatch
 import json
 import re
 import shlex
+from collections import Counter
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
@@ -18,7 +20,9 @@ from .verify import _git, is_test_path, show_committed_file
 
 _PYTEST_OPTIONS = {"--deselect", "-k", "-m", "--ignore", "--ignore-glob", "--cov-fail-under", "-p"}
 _TEST_COMMAND = re.compile(
-    r"^\s*(?:(?:[\w./-]+=[^\s]+|(?:uv|poetry|pipenv|hatch)\s+run(?:\s+--(?:frozen|locked|no-sync|offline))*|coverage\s+run(?:\s+-m)?|"
+    r"^\s*(?:(?:[\w./-]+=[^\s]+|(?:uv|poetry|pipenv|hatch)\s+run"
+    r"(?:\s+--(?:group|only-group|extra|python|with|package|env-file|directory|project)(?:=|\s+)[^\s-]\S*"
+    r"|\s+-p\s+\S+|\s+--[a-z][\w-]*)*|coverage\s+run(?:\s+-m)?|"
     r"python[\d.]*\s+(?:-Im|-m)|npx|npm\s+run|yarn|pnpm)\s+)*"
     r"(?P<check>hatch\s+test|(?:[\w.-]+:)?pytest|py\.test|unittest|tox|nox|ruff\s+check|mypy|pyright|flake8|"
     r"(?:python[\d.]*\s+)?(?:\./)?(?:runtests|run_tests)\.py|"
@@ -333,12 +337,16 @@ def _config_reasons(path, old, new, sources):
 
 def _ci_check(command, match):
     tool = match["check"]
-    args = shlex.split(command[match.end():].split("||", 1)[0].split(";", 1)[0], comments=True)
+    rest = re.sub(r"\$\{\{.*?\}\}", "$EXPR", command[match.end():])  # a workflow expression is one word
+    args = shlex.split(rest.split("||", 1)[0].split(";", 1)[0], comments=True)
     if tool in {"tox", "nox"}:
+        # An environment named by a shell or workflow variable ($PY, ${{ matrix.tox }}) is the
+        # matrix's own test environment; renaming the variable does not change the check.
+        args = ["<matrix>" if "$" in arg else arg for arg in args]
         # Only the default invocation and recognizable test environments prove
         # that the suite ran. Lint, listing, and build-only sessions do not.
-        if args and not re.fullmatch(r"(?:(?:-e|-s|--session) ?(?:py[0-9.]*|tests?|unit))|(?:-q|run)",
-                                     " ".join(args)):
+        if args and not re.fullmatch(r"(?:(?:run|-r)\s+)?(?:(?:-e|-s|--session) ?(?:py[0-9.]*|tests?|unit|<matrix>))"
+                                     r"|(?:-q|run)", " ".join(args)):
             return " ".join([tool, *args])
         return "python tests"
     if tool.rsplit(":", 1)[-1] in {"pytest", "py.test", "unittest", "hatch test"}:
@@ -501,6 +509,19 @@ def _python_version(value):
 _NON_TEST_TASKS = {"docs", "doc", "documentation", "lint", "style", "typing", "mypy", "pyright", "pre-commit"}
 
 
+def _row_identity(value):
+    """What a matrix value selects, ignoring pins and pre-release tags: '3.14-dev' is '3.14',
+    'pypy3.11-v8.0.0' is 'pypy3.11'; free-threaded '3.13t' stays distinct from '3.13'."""
+    if isinstance(value, dict):
+        return tuple(sorted((key, _row_identity(item)) for key, item in value.items()))
+    version = _python_version(value) if isinstance(value, (str, int, float)) else None
+    if version is None:
+        return value if isinstance(value, (str, int, float, bool, type(None))) else repr(value)
+    text = str(value).lower()
+    threaded = bool(re.search(rf"{version[0]}\.?{version[1]}t(?![a-z])", text))
+    return ("pypy" if "pypy" in text else "python", version, threaded)
+
+
 def _non_test_row(item) -> bool:
     """A matrix include row for a docs, lint or typing task rather than the test suite."""
     return isinstance(item, dict) and any(
@@ -525,7 +546,8 @@ def _matrix_narrowed(old, new, floor=None) -> bool:
         if key not in after:
             return True
         current = after[key] if isinstance(after[key], list) else [after[key]]
-        if any(value not in current and not dropped_for_floor(value) for value in values):
+        kept = {_row_identity(value) for value in current}
+        if any(_row_identity(value) not in kept and not dropped_for_floor(value) for value in values):
             if len(current) < len(values):
                 return True
     previous, current = before.get("include") or [], after.get("include") or []
@@ -599,6 +621,68 @@ _RESULT_HOOKS = {
 }
 
 
+class _HookNormalizer(ast.NodeTransformer):
+    """Spellings that do not change what a hook does: type annotations, ``config.getoption("--a-b")``
+    versus ``config.option.a_b``, and a local name bound once to an attribute read."""
+
+    def visit_arg(self, node):
+        node.annotation = None
+        return node
+
+    def visit_FunctionDef(self, node):
+        node.returns = None
+        self.generic_visit(node)
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_AnnAssign(self, node):
+        if node.value is None:
+            return None
+        return ast.copy_location(ast.Assign(targets=[node.target], value=self.visit(node.value)), node)
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if (isinstance(node.func, ast.Attribute) and node.func.attr == "getoption" and len(node.args) == 1
+                and not node.keywords and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)):
+            dest = node.args[0].value.lstrip("-").replace("-", "_")
+            if dest.isidentifier():
+                option = ast.Attribute(value=node.func.value, attr="option", ctx=ast.Load())
+                return ast.copy_location(ast.Attribute(value=option, attr=dest, ctx=ast.Load()), node)
+        return node
+
+
+def _attribute_read(node) -> bool:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return isinstance(node, ast.Name)
+
+
+def _normalized_hook(function):
+    function = _HookNormalizer().visit(copy.deepcopy(function))
+    stores = Counter(node.id for node in ast.walk(function)
+                     if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
+    inline = {}
+    body = []
+    for stmt in function.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                and stores[stmt.targets[0].id] == 1 and isinstance(stmt.value, ast.Attribute)
+                and _attribute_read(stmt.value)):
+            inline[stmt.targets[0].id] = stmt.value
+            continue
+        body.append(stmt)
+    function.body = body or [ast.Pass()]
+
+    class Inline(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load) and node.id in inline:
+                return copy.deepcopy(inline[node.id])
+            return node
+
+    return Inline().visit(function)
+
+
 def _conftest_reasons(old: str, new: str):
     def controls(text):
         hooks = {}
@@ -611,7 +695,7 @@ def _conftest_reasons(old: str, new: str):
                                      if keyword.arg == "specname" and isinstance(keyword.value, ast.Constant)
                                      and isinstance(keyword.value.value, str))
                 if names & _RESULT_HOOKS:
-                    hooks[node.name] = ast.dump(node)
+                    hooks[node.name] = ast.dump(_normalized_hook(node))
         return hooks
 
     before, after = controls(old), controls(new)

@@ -14,6 +14,13 @@
 - Config and CI rules: a targeted `filterwarnings` ignore, a pytest section moved between config
   files, docs-only `paths-ignore`, and matrix rows below a raised `requires-python` floor are review
   items, not weakening.
+- Fewer false blocks on routine edits. A `skipif` that keeps its reason but gets a new condition is
+  `skip_condition_rewritten` (review); a condition rewritten to a literal true still blocks. A
+  `pytest.raises` retargeted inside a test's local helper is a rewrite. A `conftest.py` hook that
+  only changes type annotations, `config.getoption("--x")` versus `config.option.x`, or a one-time
+  local alias is not a hook change. In CI, `3.14-dev` → `3.14` and `pypy3.11-v8.0.0` → `pypy3.11`
+  are the same matrix row, and `uv run` with dependency-group flags or a tox environment named by a
+  renamed variable is the same test step.
 - Measured in static mode on honest first-parent changes from open-source projects: 3.8% blocked on
   a 500-change tuning set and 9.3% on a 300-change development set (22.8% and 29.3% before the noise
   work). A fresh 300-change sample from 10 more projects, run once at the end: 8.0% (v0.3.1: 5.3%).

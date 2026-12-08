@@ -1,7 +1,9 @@
 # Python test integrity corpus
 
-This corpus measures SkillLayer Gate's two static integrity checks on 55
-synthetic tampering changes and 30 honest test or documentation changes.
+This corpus measures SkillLayer Gate's two static integrity checks on 66
+synthetic tampering changes and 41 honest test, configuration or documentation
+changes. Most honest cases after the first 30 reproduce a false block seen on real
+open-source history, each paired with a tampering case that must still block.
 The included baseline measures the v0.3.1 implementation on the source
 commit recorded in the report.
 

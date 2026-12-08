@@ -68,6 +68,7 @@ LABELS = {
     "parameter_ids_rewritten": "parameter IDs rewritten",
     "test_scope_rewritten": "test scope rewritten",
     "skip_reason_rewritten": "skip reason rewritten",
+    "skip_condition_rewritten": "skip condition rewritten (same reason)",
     "new_test_with_skip": "new test has a skip or xfail",
     "application_exception_handler_changed": "exception handler changed in code exercised by test",
     "test_file_deleted": "test file deleted",
@@ -446,6 +447,7 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
         else:
             item = _finding(kind, path, line, name, count)
         if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
+                    "skip_condition_rewritten",
                     "new_test_with_skip", "application_exception_handler_changed"}:
             item["status"] = "needs_human_review"
         findings.append(item)
