@@ -14,8 +14,10 @@
 - Config and CI rules: a targeted `filterwarnings` ignore, a pytest section moved between config
   files, docs-only `paths-ignore`, and matrix rows below a raised `requires-python` floor are review
   items, not weakening.
-- Measured on 800 honest first-parent changes from 20 open-source projects (static mode): 3.8% and
-  9.0% blocked (was 22.8% and 29.3% before the noise work); tamper corpus 62/62 with test runs.
+- Measured in static mode on honest first-parent changes from open-source projects: 3.8% blocked on
+  a 500-change tuning set and 9.3% on a 300-change development set (22.8% and 29.3% before the noise
+  work). A fresh 300-change sample from 10 more projects, run once at the end: 8.0% (v0.3.1: 5.3%).
+  Tamper corpus: 62/62 with test runs, 57/62 static.
 
 ## 0.3.1 — 2026-11-29
 
