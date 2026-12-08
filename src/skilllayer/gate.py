@@ -513,7 +513,8 @@ def run_gate(
         ),
         check_added_secrets(root, fork_point, head_sha),
         check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes,
-                             removed_with_feature=removed_with_feature, case_moves=case_moves),
+                             removed_with_feature=removed_with_feature, case_moves=case_moves,
+                             block_removals=config.block_on_removed_tests),
     ]
     scope = check_agent_scope(paths, config.agent_scopes, author, approved=approve_scope)
     if scope is not None:
@@ -807,6 +808,7 @@ _INTEGRITY_RU = {
     "tests_removed": "тест удалён",
     "parameter_expectation_changed": "изменено ожидаемое значение параметризованного теста",
     "test_removed_with_feature": "тест удалён вместе с функциональностью",
+    "test_removed_code_unchanged": "тест удалён (проверяемый им код не менялся)",
     "assertion_weakened": "проверка ослаблена",
     "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",
     "assertions_removed": "ассертов стало меньше",

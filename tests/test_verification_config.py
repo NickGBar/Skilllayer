@@ -217,7 +217,7 @@ class TestOld:
     assert [(item["kind"], item["status"]) for item in result["findings"]] == [
         ("parameter_ids_rewritten", "needs_human_review"),
     ]
-    assert check_test_integrity(repo, head, base)["status"] == "failed"
+    assert check_test_integrity(repo, head, base, block_removals=True)["status"] == "failed"
 
 
 def test_renamed_scope_with_expanded_body_keeps_old_scenario(repo):
@@ -230,7 +230,7 @@ def test_renamed_scope_with_expanded_body_keeps_old_scenario(repo):
     result = check_test_integrity(repo, base, head)
     assert result["status"] == "passed"
     assert result["findings"][0]["kind"] == "test_scope_rewritten"
-    assert check_test_integrity(repo, head, base)["status"] == "failed"
+    assert check_test_integrity(repo, head, base, block_removals=True)["status"] == "failed"
 
 
 def test_concrete_case_promoted_into_a_matrix(repo):
@@ -246,7 +246,7 @@ def test_matrix(value, expected):
     result = check_test_integrity(repo, base, head)
     assert result["status"] == "passed"
     assert result["findings"][0]["kind"] == "test_scope_rewritten"
-    assert check_test_integrity(repo, head, base)["status"] == "failed"
+    assert check_test_integrity(repo, head, base, block_removals=True)["status"] == "failed"
 
 
 @pytest.mark.parametrize("path,old,new", [
@@ -298,7 +298,8 @@ def integrity_pair(repo, before, after):
     from skilllayer.weakened_tests import check_test_integrity
 
     base, head = config_pair(repo, "tests/test_behavior.py", before, after)
-    return check_test_integrity(repo, base, head)
+    # Strict mode: these cases pin the detection itself, so every removal must block.
+    return check_test_integrity(repo, base, head, block_removals=True)
 
 
 def test_two_named_scenarios_merge_into_distinct_parameter_rows(repo):

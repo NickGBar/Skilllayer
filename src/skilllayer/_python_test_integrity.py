@@ -401,6 +401,46 @@ def _exports(tree: ast.Module) -> set[str]:
     return exports
 
 
+def _definition(tree: ast.Module, symbol: str) -> str | None:
+    """A normalized dump of a module-level definition, or None if the module does not define it."""
+    for node in tree.body:
+        if isinstance(node, (*_FUNCTIONS, ast.ClassDef)) and node.name == symbol:
+            return ast.dump(node, include_attributes=False)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Name) and target.id == symbol for target in targets):
+                return ast.dump(node, include_attributes=False)
+    return None
+
+
+def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed: set[str]) -> bool:
+    """Whether code the removed test exercised was edited in the same diff.
+
+    This is the agent pattern "change the behaviour, delete the test that pinned it". A test deleted
+    while the code it checked is unchanged (cleanup, duplicate, superseded scenario) is not."""
+    imports = _imports(test.path, before.modules[test.path].body) | _imports(test.path, test.node.body)
+    for node in _walk(test.node.body):
+        if isinstance(node, (ast.Attribute, ast.Call)):
+            name = _dotted(node.func if isinstance(node, ast.Call) else node)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            name = node.id
+        else:
+            continue
+        reference = _reference(name, imports)
+        if not reference or not (source := before.resolve(reference[0])) or source[0] in before.modules:
+            continue
+        if source[0] not in changed:
+            continue
+        target = after.resolve(reference[0])
+        if target is None:
+            continue  # the whole module went away: that is the removed-with-feature case
+        old_definition = _definition(source[1], reference[1])
+        new_definition = _definition(target[1], reference[1])
+        if old_definition is not None and new_definition is not None and old_definition != new_definition:
+            return True
+    return False
+
+
 def _feature_removed(test: _Test, before: _Sources, after: _Sources, changed: set[str]) -> bool:
     imports = _imports(test.path, before.modules[test.path].body) | _imports(test.path, test.node.body)
     references = set()
@@ -1370,7 +1410,12 @@ def compare_tests(
                         new, _ = merged[0]
                         yield "test_scope_rewritten", new.path, new.node.lineno, new.name, None
         if new is None:
-            kind = "test_removed_with_feature" if _feature_removed(old, before, after, changed) else "tests_removed"
+            if _feature_removed(old, before, after, changed):
+                kind = "test_removed_with_feature"
+            elif _tested_code_changed(old, before, after, changed):
+                kind = "tests_removed"
+            else:
+                kind = "test_removed_code_unchanged"
             yield kind, old.path, old.node.lineno, old.name, None
             continue
         if matched_paths is not None:
@@ -1398,6 +1443,9 @@ def compare_tests(
         elif old.rows and new.rows and all(row for row, _ in old.rows):
             # Count removed scenarios by their values, not by ids: generated ids such as
             # ``environment5`` are positional and shift when an earlier row goes away.
+            def row_kind(old=old):
+                return ("tests_removed" if _tested_code_changed(old, before, after, changed)
+                        else "test_removed_code_unchanged")
             lost = set(old.inputs) - set(new.inputs)
             new_labels = {label for _, label in new.rows}
             if old.explicit_ids and new.explicit_ids:
@@ -1408,7 +1456,7 @@ def compare_tests(
                         if label is not None and changed_ids[label]:
                             changed_ids[label] -= 1
                             continue
-                        yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
+                        yield row_kind(), old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
             else:
                 # Generated ids are positional or derived from the values, so they shift or change
                 # on any edit. An edited row is one scenario lost and one gained: count the net loss.
@@ -1417,7 +1465,7 @@ def compare_tests(
                     ordered = sorted((row for row in old.rows if row[0] in lost),
                                      key=lambda item: item[1] in new_labels)  # vanished labels first
                     for _, label in ordered[:removed]:
-                        yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
+                        yield row_kind(), old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
         elif old.ids is not None and new.ids is not None:
             for case, count in (old.ids - new.ids).items():
                 if case:

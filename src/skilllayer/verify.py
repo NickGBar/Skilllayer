@@ -79,6 +79,7 @@ class VerifyConfig:
     block_on_unverified: bool = False
     test_timeout_seconds: int = 300
     block_on_weakened_tests: bool = True
+    block_on_removed_tests: bool = False  # deleted tests: review by default, block if true
     agent_scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()  # (account, path rules), for skilllayer gate
     protected_paths_remove: tuple[str, ...] = ()
 
@@ -539,7 +540,8 @@ def verify_repo(
     # Inspect the candidate tree before the test command can change it.
     from .weakened_tests import check_test_integrity, describe, is_weakening
 
-    integrity = check_test_integrity(root, baseline_head or before.head or "HEAD", None, deleted_paths=changes["deleted"])
+    integrity = check_test_integrity(root, baseline_head or before.head or "HEAD", None, deleted_paths=changes["deleted"],
+                                     block_removals=config.block_on_removed_tests)
     tests = observe_tests(root, test_command=test_command, timeout_s=config.test_timeout_seconds)
     after = take_snapshot(root)  # test runs can leave artifacts; the hook stores this hash
 

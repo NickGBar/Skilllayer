@@ -60,6 +60,7 @@ LABELS = {
     "tests_removed": "test removed",
     "parameter_expectation_changed": "parameter case expectation changed",
     "test_removed_with_feature": "test removed with feature",
+    "test_removed_code_unchanged": "test removed (the code it checked is unchanged)",
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
@@ -433,7 +434,7 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
     known_changes = {path for path, status in changes.items()
                      if not collection.test_file(path) and (status == "D" or load_after(path) is not None)}
     findings = []
-    deleted = set()
+    deleted: dict[str, set[str]] = {}
     matched_paths = set()
     config = ConfigSources(root, base, head)
     for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes,
@@ -450,8 +451,8 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
         findings.append(item)
         if kind == "test_removed_with_feature" and removed_with_feature is not None:
             removed_with_feature.add((path, name))
-        if kind == "tests_removed" and changes[path] == "D":
-            deleted.add(path)
+        if kind in ("tests_removed", "test_removed_code_unchanged") and changes[path] == "D":
+            deleted.setdefault(path, set()).add(kind)
     findings.extend(_finding("test_file_deleted", path) for path in sorted(deleted))
     controls, skip_counts = compare_module_controls(before | before_conftests, after | after_conftests)
     for path, kind, node in controls:
@@ -465,11 +466,20 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
     return findings, covered, skip_counts
 
 
+# Deleted tests whose checked code this diff left unchanged: review by default (verify.block_on_removed_tests).
+# A whole deleted test file always blocks: rare in honest history, and the way to delete every test.
+REMOVAL_KINDS = frozenset({"test_removed_code_unchanged"})
+
+
 def check_test_integrity(
     root, base: str, head: str | None, *, deleted_paths: list[str] | None = None, approved: bool = False,
-    removed_with_feature: set[tuple[str, str]] | None = None, case_moves=None,
+    removed_with_feature: set[tuple[str, str]] | None = None, case_moves=None, block_removals: bool = False,
 ) -> dict[str, Any]:
-    """The gate check: failed when the change set weakens the suite, unless the caller approved it."""
+    """The gate check: failed when the change set weakens the suite, unless the caller approved it.
+
+    block_removals=False (the default) lists a test deleted from the code for human review instead of
+    blocking: on real history most deletions are honest refactors. A deleted test that was collected
+    and passing still blocks through check_test_outcomes when the tests are run."""
     changes = _source_changes(root, base, head)
     if changes is None:
         return {"name": "test_integrity", "status": "not_verified", "reason": "diff_unavailable", "findings": []}
@@ -490,8 +500,15 @@ def check_test_integrity(
                            collection=collection, patch_config=False)
     for sign, count in python_skips.items():
         result["counts"]["skips"][sign] += count
+    for item in python_findings:
+        if item["kind"] in REMOVAL_KINDS:
+            if block_removals:
+                item.pop("status", None)
+            else:
+                item["status"] = "needs_human_review"
     blocking = [item for item in python_findings if is_weakening(item)]
-    blocking.extend(result["findings"])
+    blocking.extend(item for item in result["findings"] if is_weakening(item))
+    python_findings = python_findings + [item for item in result["findings"] if not is_weakening(item)]
     notes = [item for item in python_findings if not is_weakening(item)]
     result["findings"] = blocking[:50] + notes + list(snapshots.values())
     weakened = bool(blocking) or any(is_weakening(item) for item in snapshots.values())

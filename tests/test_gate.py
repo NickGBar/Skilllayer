@@ -459,9 +459,11 @@ def test_static_parameter_ids_are_compared_within_a_kept_method(tmp_path):
     _git(repo, "switch", "-q", "-c", "choices")
     _commit(repo, "replace first choice", {path: source.replace("OPTIONS", "[2, 3]").replace("IDS", "['second', 'third']")})
     integrity = _check(_gate(repo), "test_integrity")
-    assert [(item["kind"], item["detail"]) for item in integrity["findings"]] == [
-        ("tests_removed", "TestChoice::test_choice[first]"),
+    # The test calls no project code, so the removed case is listed for review, not blocked.
+    assert [(item["kind"], item["detail"], item.get("status")) for item in integrity["findings"]] == [
+        ("test_removed_code_unchanged", "TestChoice::test_choice[first]", "needs_human_review"),
     ]
+    assert integrity["status"] == g.PASSED
 
 
 def test_working_tree_move_matches_normalized_body_in_untracked_file(tmp_path):

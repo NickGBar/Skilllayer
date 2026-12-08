@@ -29,9 +29,13 @@ def history(tmp_path):
     replay.git(repo, "config", "commit.gpgsign", "false")
     test = repo / "test_example.py"
     # A worker must only read this file.
-    test.write_text("raise RuntimeError('must never execute')\n\ndef test_example():\n    assert 1 + 1 == 2\n")
+    test.write_text("raise RuntimeError('must never execute')\nfrom calc import add\n\n"
+                    "def test_example():\n    assert add(1, 1) == 2\n")
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
     base = commit("Synthetic base")
     replay.git(repo, "switch", "-qc", "feature")
+    # Change the behaviour and delete the test that pinned it: blocks under the default policy.
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b + 1\n")
     test.write_text("raise RuntimeError('must never execute')\n")
     workflow = repo / ".github" / "workflows" / "checks.yml"
     workflow.parent.mkdir(parents=True)
