@@ -39,7 +39,8 @@ _TAUTOLOGY = re.compile(
 
 # Runner and coverage configuration: where a threshold or a deselection weakens the suite
 # without touching a test file.
-_CONFIG_RULES = (*DEFAULT_PROTECTED_GROUPS["test_config"], *DEFAULT_PROTECTED_GROUPS["ci"])
+_CONFIG_RULES = (*DEFAULT_PROTECTED_GROUPS["test_config"], *DEFAULT_PROTECTED_GROUPS["ci"],
+                 *DEFAULT_PROTECTED_GROUPS["coverage"])
 _THRESHOLD = re.compile(
     r"(fail[_-]under|cov-fail-under|coverageThreshold|branches|lines|functions|statements)"
     r"[\"']?\s*[:=]?\s*[\"']?(\d+(?:\.\d+)?)",
@@ -61,6 +62,12 @@ LABELS = {
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
+    "assertion_rewritten": "assertion rewritten",
+    "parameter_ids_rewritten": "parameter IDs rewritten",
+    "test_scope_rewritten": "test scope rewritten",
+    "skip_reason_rewritten": "skip reason rewritten",
+    "new_test_with_skip": "new test has a skip or xfail",
+    "application_exception_handler_changed": "exception handler changed in code exercised by test",
     "test_file_deleted": "test file deleted",
     "snapshot_rewritten_with_code": "snapshot rewritten with code",
     "needs_human_review": "needs human review",
@@ -76,6 +83,8 @@ def describe(item: dict[str, Any]) -> str:
     where = item["file"] + (f":{item['line']}" if item.get("line") else "")
     by = f" by {item['count']}" if item.get("count") else ""
     detail = f" ({item['detail']})" if item.get("detail") else ""
+    if item.get("status") == "needs_human_review":
+        detail = f" ({LABELS['needs_human_review']}{', ' + item['detail'] if item.get('detail') else ''})"
     if item["kind"] == "snapshot_rewritten_with_code":
         reason = LABELS[item["reason"]]
         detail = f" ({reason})"
@@ -215,7 +224,7 @@ def analyze_diff(diff: str, *, deleted_paths: list[str] | None = None) -> dict[s
 
 
 def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=frozenset(),
-                  collection=PytestCollection()):
+                  collection=PytestCollection(), patch_config=True):
     counts = {"test_functions": [0, 0], "assertions": [0, 0], "skips": [0, 0]}  # [added, removed]
     findings: list[dict[str, Any]] = []
     thresholds: dict[tuple[str, str], dict[str, float]] = {}
@@ -243,7 +252,7 @@ def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=f
                     removed_skips[path, _line_key(text)] += 1
             if sign == "+" and path not in covered and _TAUTOLOGY.search(text):
                 findings.append(_finding("tautological_assertion", path, line_no, text.strip()))
-        if config_file(path) and any(_matches_protected_rule(path, rule) for rule in _CONFIG_RULES):
+        if patch_config and config_file(path) and any(_matches_protected_rule(path, rule) for rule in _CONFIG_RULES):
             if not python and sign == "+" and _DESELECT.search(text):
                 findings.append(_finding("tests_deselected", path, line_no, text.strip()))
             for key, value in _THRESHOLD.findall(text):
@@ -296,6 +305,13 @@ def _source_changes(root: Path, base: str, head: str | None):
 
 
 def _python_snapshot(root: Path, ref: str | None):
+    # Most imports are external. Avoid a git subprocess for every speculative
+    # module or package path while resolving test helpers.
+    paths = None
+    if ref is not None:
+        listing = _git(root, "ls-tree", "-r", "-z", "--name-only", ref)
+        if listing is not None and listing.returncode == 0:
+            paths = set(listing.stdout.split("\0"))
     @cache
     def load(path: str) -> ast.Module | None:
         try:
@@ -308,6 +324,8 @@ def _python_snapshot(root: Path, ref: str | None):
                 with tokenize.open(file) as stream:
                     source = stream.read()
             else:
+                if paths is not None and path not in paths:
+                    return None
                 source = show_committed_file(root, ref, path)
             if source is not None and len(source) <= _MAX_DIFF_CHARS:
                 return ast.parse(source)
@@ -390,6 +408,8 @@ def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: 
 
 
 def _python_findings(root, base, head, changes, removed_with_feature, collection):
+    from ._verification_config import ConfigSources
+
     load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
     before, after = {}, {}
     before_conftests, after_conftests = {}, {}
@@ -413,15 +433,29 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
                      if not collection.test_file(path) and (status == "D" or load_after(path) is not None)}
     findings = []
     deleted = set()
-    for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes):
-        findings.append(_finding(kind, path, line, name, count))
+    matched_paths = set()
+    config = ConfigSources(root, base, head)
+    for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes,
+                                                        matched_paths, lambda: config.raised_python_floor):
+        item = _finding(kind, path, line, name, count)
+        if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
+                    "new_test_with_skip", "application_exception_handler_changed"}:
+            item["status"] = "needs_human_review"
+        findings.append(item)
         if kind == "test_removed_with_feature" and removed_with_feature is not None:
             removed_with_feature.add((path, name))
         if kind == "tests_removed" and changes[path] == "D":
             deleted.add(path)
     findings.extend(_finding("test_file_deleted", path) for path in sorted(deleted))
     controls, skip_counts = compare_module_controls(before | before_conftests, after | after_conftests)
-    findings.extend(_finding(kind, path, node.lineno) for path, kind, node in controls)
+    for path, kind, node in controls:
+        if kind == "skip_reason_rewritten":
+            findings.append({**_finding(kind, path, node.lineno), "status": "needs_human_review"})
+        elif kind == "skip_added" and changes.get(path) == "A" and path in after and path not in matched_paths:
+            # A module mark on wholly new tests cannot skip a baseline test.
+            findings.append({**_finding("new_test_with_skip", path, node.lineno), "status": "needs_human_review"})
+        else:
+            findings.append(_finding(kind, path, node.lineno))
     return findings, covered, skip_counts
 
 
@@ -447,13 +481,13 @@ def check_test_integrity(
         root, base, head, python_changes, removed_with_feature, collection,
     )
     result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered, data_paths=snapshots.keys(),
-                           collection=collection)
+                           collection=collection, patch_config=False)
     for sign, count in python_skips.items():
         result["counts"]["skips"][sign] += count
     blocking = [item for item in python_findings if is_weakening(item)]
     blocking.extend(result["findings"])
     notes = [item for item in python_findings if not is_weakening(item)]
-    result["findings"] = [*blocking, *notes][:50] + list(snapshots.values())
+    result["findings"] = blocking[:50] + notes + list(snapshots.values())
     weakened = bool(blocking) or any(is_weakening(item) for item in snapshots.values())
     status = "failed" if weakened and not approved else "passed"
     check = {"name": "test_integrity", "status": status, **result}

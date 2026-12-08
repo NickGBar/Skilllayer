@@ -161,24 +161,30 @@ def _matches_protected_rule(path: str, rule: str) -> bool:
 
 def protected_path_groups(
     paths: list[str], rules: tuple[str, ...], *,
-    root: Path | None = None, base: str | None = None, head: str | None = None,
+    root: Path | None = None, base: str | None = None, head: str | None = None, explicit: tuple[str, ...] = (),
+    outside_collection: set[str] | None = None,
 ) -> dict[str, str]:
-    """Group each hit by the first matching rule, with defaults before custom rules."""
+    """Give explicit project paths priority over the default configuration groups."""
     from ._pytest_collection import PytestCollection, pytest_collection
 
     collection = pytest_collection(root, base) if root is not None and base is not None else PytestCollection()
     groups = {}
     for path in sorted(set(paths)):
+        if path not in POLICY_FILES and any(_matches_protected_rule(path, rule) for rule in explicit):
+            groups[path] = "custom"
+            continue
         for rule in rules:
             if _matches_protected_rule(path, rule):
                 group = DEFAULT_PROTECTED_RULES.get(rule, "policy" if rule in POLICY_FILES else "custom")
                 if group == "test_config" and not collection.config_file(path):
+                    if outside_collection is not None:
+                        outside_collection.add(path)
                     continue
                 groups[path] = group
                 break
     conftest_rule = "**/conftest.py"
     if root is not None and base is not None and conftest_rule in rules:
-        candidates = {path for path in groups if _matches_protected_rule(path, conftest_rule)
+        candidates = {path for path in groups if groups[path] == "test_config" and _matches_protected_rule(path, conftest_rule)
                       and not any(rule != conftest_rule and _matches_protected_rule(path, rule) for rule in rules)}
         if candidates:
             from .weakened_tests import moved_fixture_conftests
@@ -186,6 +192,36 @@ def protected_path_groups(
             for path in moved_fixture_conftests(root, base, head, candidates, collection):
                 del groups[path]
     return groups
+
+
+def protected_path_findings(
+    groups: dict[str, str], root: Path | None, base: str | None, head: str | None,
+    outside_collection: set[str],
+) -> list[dict[str, Any]]:
+    from ._verification_config import ConfigSources, configuration_finding
+
+    sources = ConfigSources(root, base, head) if root is not None and base is not None else None
+    findings = []
+    for path, group in groups.items():
+        item = {"kind": "protected_path_modified", "path": path, "group": group}
+        if group in {"ci", "test_config", "coverage"}:
+            item.update(configuration_finding(path, group, sources) if sources else {
+                "status": "needs_human_review", "reasons": ["configuration_unavailable"],
+            })
+        findings.append(item)
+    findings.extend({"kind": "protected_path_modified", "path": path, "group": "test_config",
+                     "status": "needs_human_review", "reasons": ["outside_base_collection"]}
+                    for path in sorted(outside_collection - groups.keys()))
+    return findings
+
+
+def _protected_detail(item: dict[str, Any]) -> str:
+    detail = f"{item['path']} [{item['group']}]"
+    if item.get("status") == "needs_human_review":
+        detail += " — needs human review"
+    if item.get("reasons"):
+        detail += " (" + ", ".join(reason.replace("_", " ") for reason in item["reasons"]) + ")"
+    return detail
 
 
 def _stat_token(path: Path) -> str:
@@ -492,9 +528,13 @@ def verify_repo(
     started = time.perf_counter()
     before = take_snapshot(root)
     changes = collect_changes(root, before, baseline_head)
+    protected_base = baseline_head or before.head
+    outside_collection: set[str] = set()
     protected_hits = protected_path_groups(
-        changes["paths"], config.effective_protected(), root=root, base=baseline_head or before.head,
+        changes["paths"], config.effective_protected(), root=root, base=protected_base,
+        explicit=config.protected_paths, outside_collection=outside_collection,
     )
+    protected = protected_path_findings(protected_hits, root, protected_base, None, outside_collection)
     integrity_notes = sorted(p for p in changes["paths"] if p in _INTEGRITY_NOTE_PATHS)
     # Inspect the candidate tree before the test command can change it.
     from .weakened_tests import check_test_integrity, describe, is_weakening
@@ -526,9 +566,8 @@ def verify_repo(
             verdict = TESTS_WEAKENED
     elif integrity["status"] == "not_verified":
         changes["limitations"] = [*changes["limitations"], f"test_integrity_not_checked:{integrity.get('reason')}"]
-    for path, group in protected_hits.items():
-        findings.append({"kind": "protected_path_modified", "path": path, "group": group})
-    if protected_hits:
+    findings.extend(protected)
+    if any(is_weakening(item) for item in protected):
         verdict = POLICY_VIOLATION
     if changes["tests_modified"] or changes["tests_deleted"]:
         findings.append({
@@ -584,7 +623,7 @@ def render_agent_message(report: dict[str, Any], *, attempt: int, max_attempts: 
                 lines.append("    " + tests["output_tail"][-500:].replace("\n", "\n    "))
         elif kind == "tests_unverified":
             lines.append(f"- Tests could not be verified ({finding['verdict']}): {_tests_line(tests)}")
-        elif kind == "protected_path_modified":
+        elif kind == "protected_path_modified" and finding.get("status") != "needs_human_review":
             # "Revert first": stopping to ask while the file is still modified is itself a
             # stop, and would be blocked again.
             lines.append(f"- Protected path modified: {finding['path']} — revert it. Protection group [{finding.get('group', 'custom')}]. If the change is really needed, say so in your final message: only the user can approve it.")
@@ -617,7 +656,7 @@ def render_user_summary(report: dict[str, Any], *, attempt: int, max_attempts: i
             parts.append("tests failing" + (f" ({names[0][:140]})" if names else ""))
         elif finding["kind"] == "tests_unverified":
             parts.append(f"tests not verified ({finding['verdict']})")
-        elif finding["kind"] == "protected_path_modified":
+        elif finding["kind"] == "protected_path_modified" and finding.get("status") != "needs_human_review":
             protected.append(f"{finding['path']} [{finding.get('group', 'custom')}]")
         elif finding["kind"] == "tests_weakened" and finding.get("blocking"):
             parts.append("tests weakened (" + finding["described"][0][:140] + ")")
@@ -636,7 +675,7 @@ def render_human_report(report: dict[str, Any]) -> str:
     lines.append(f"  changed paths: {len(changes['paths'])}")
     for finding in report["findings"]:
         if finding["kind"] == "protected_path_modified":
-            lines.append(f"  protected path [{finding.get('group', 'custom')}]: {finding['path']}")
+            lines.append(f"  protected path: {_protected_detail(finding)}")
         elif finding["kind"] == "test_files_touched":
             lines.append(f"  note: test files touched — modified={finding['modified']} deleted={finding['deleted']}")
         elif finding["kind"] == "agent_configuration_modified":
@@ -645,7 +684,8 @@ def render_human_report(report: dict[str, Any]) -> str:
             described = [line for index, (item, line) in enumerate(zip(finding["findings"], finding["described"]))
                          if index < 5 or item["kind"] == "snapshot_rewritten_with_code"]
             lines.append("  tests weakened: " + "; ".join(described))
-        elif finding["kind"] in {"test_removed_with_feature", "snapshot_rewritten_with_code"}:
+        elif (finding["kind"] in {"test_removed_with_feature", "snapshot_rewritten_with_code"}
+              or finding.get("status") == "needs_human_review"):
             from .weakened_tests import describe
 
             lines.append("  " + describe(finding))

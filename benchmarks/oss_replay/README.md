@@ -5,6 +5,8 @@ scored. The [sample manifest](results/2026-12-08_sample.json) records the exact
 default-branch tips and 500 parent/commit pairs. The
 [summary](results/2026-12-08_summary.md) describes the paired results and
 proposed detector changes.
+The [ti-noise-001 replay](results/2026-12-08_ti-noise-001.md) compares the
+configuration and static integrity changes against both published baselines.
 
 The replay runs only the protected-path and test-integrity checks. It never
 checks out or executes a target project's code and never runs its test suite.
@@ -54,6 +56,11 @@ For another version, pass its `src` directory, label and SHA with the same
 manifest. The worker uses that directory as `PYTHONPATH`. Each invocation
 writes raw outcomes to a new file. For a new sample, use
 `sample --filtered .replay-cache/filtered --repos .replay-cache/repos --date YYYY-MM-DD --output FILE`.
+
+For `ti-noise-001`, use `--gate-src src --gate-version ti-noise-001` and
+`--gate-sha "$(git rev-parse HEAD)"` from the working tree containing the
+changes. The result records the base commit and identifies the working-tree
+Python source by digest.
 
 The rates reflect these ten recent histories and two static checks. A merged
 change can still weaken tests. Independent review agreement is pending.

@@ -167,3 +167,29 @@ def test_gate_observes_rewritten_pass_and_nonstrict_xpass(tmp_path, capsys, monk
     )
     assert result["status"] == "not_verified"
     assert result["reason"] == "base:timeout_after_1s"
+
+
+def test_observed_parameter_ids_are_matched_by_value_and_multiplicity(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    _git(tmp_path, "init", "-q", "--template=")
+    _git(tmp_path, "config", "user.name", "Synthetic")
+    _git(tmp_path, "config", "user.email", "fixture@example.invalid")
+    tests = tmp_path / "test_values.py"
+
+    def write_rows(values, labels):
+        tests.write_text(f"import pytest\n@pytest.mark.parametrize('x', {values!r}, ids={labels!r})\n"
+                         "def test_positive(x):\n    assert x > 0\n")
+
+    write_rows([1, 1], ["one", "again"])
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "Synthetic parameter matrix")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    options = dict(run_outcomes=True, test_command=[sys.executable, "-m", "pytest", "-q"])
+    write_rows([1, 2, 1], ["first", "second", "third"])
+    retained = check_test_outcomes(tmp_path, base, **options)
+    assert retained["status"] == "passed"
+    assert "needs human review" in render_outcomes(retained, "+")
+    write_rows([1, 2], ["first", "second"])
+    missing = check_test_outcomes(tmp_path, base, **options)
+    assert missing["status"] == "failed"
+    assert any(f.get("head") == "missing" for f in missing["findings"])

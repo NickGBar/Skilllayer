@@ -9,11 +9,12 @@ from typing import Any
 POLICY_FILES = (".skilllayer-policy.yml", ".skilllayer-policy.yaml")
 DEFAULT_PROTECTED_GROUPS = {
     "ci": (".github/workflows/", ".gitlab-ci.yml", ".gitlab-ci.yaml", ".gitlab/", "Jenkinsfile"),
+    "coverage": ("**/.coveragerc", "**/.nycrc", "**/.nycrc.json", "**/.nycrc.yml", "**/.nycrc.yaml",
+                 "**/codecov.yml", "**/codecov.yaml", "**/.codecov.yml", "**/.codecov.yaml"),
     "test_config": (
-        "**/.coveragerc", "**/conftest.py", "**/pytest.ini", "**/.pytest.ini", "**/pytest.toml",
+        "**/conftest.py", "**/pytest.ini", "**/.pytest.ini", "**/pytest.toml",
         "**/.pytest.toml", "**/tox.ini", "**/tox.toml", "**/pyproject.toml", "**/setup.cfg",
-        "**/package.json", "**/.nycrc", "**/.nycrc.json", "**/.nycrc.yml", "**/.nycrc.yaml",
-        "**/codecov.yml", "**/codecov.yaml", "**/.codecov.yml", "**/.codecov.yaml",
+        "**/package.json",
         *(f"**/{runner}.config.{ext}" for runner in ("jest", "vitest")
           for ext in ("js", "ts", "mjs", "mts", "cjs", "cts", "json")),
     ),

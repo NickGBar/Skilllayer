@@ -43,9 +43,21 @@ def pytest_runtest_makereport(item, call):
             fn = ast.parse(textwrap.dedent(source)).body[0]
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 fn.name = "_"
-                body = ast.dump(fn)
-                param = getattr(getattr(item, "callspec", None), "id", "")
-                props["signature"] = hashlib.sha256(repr((body, param)).encode()).hexdigest()
+                spec = getattr(item, "callspec", None)
+                param = getattr(spec, "id", "")
+                prefix = ""
+                if spec is not None and all(type(v) in (int, bool, str, bytes, float, type(None))
+                                            for v in spec.params.values()):
+                    # Compare the row that actually ran. Labels and sibling rows
+                    # may change independently. Keep indirect and scope options.
+                    for mark in fn.decorator_list:
+                        if (isinstance(mark, ast.Call) and isinstance(mark.func, ast.Attribute)
+                                and mark.func.attr == "parametrize"):
+                            mark.args = mark.args[:1] + mark.args[2:3] + mark.args[4:]
+                            mark.keywords = [kw for kw in mark.keywords if kw.arg not in ("argvalues", "ids")]
+                    param = sorted((name, type(value).__name__, value) for name, value in spec.params.items())
+                    prefix = "row:"
+                props["signature"] = prefix + hashlib.sha256(repr((ast.dump(fn), param)).encode()).hexdigest()
         except (OSError, TypeError, ValueError, IndexError, SyntaxError):
             pass
     expected = getattr(report, "wasxfail", None)
@@ -141,6 +153,19 @@ def _findings(
         for signature, old_ids in old_by_signature.items()
         if len(old_ids) == len(new_by_signature.get(signature, ())) == 1
     }
+    # Duplicate parameter values can have distinct display IDs. Pair them
+    # within a single test scope on each side, preserving multiplicity.
+    def scope(identity):
+        return (*identity[:2], identity[2].split("[", 1)[0])
+
+    for signature, old_ids in old_by_signature.items():
+        new_ids = new_by_signature.get(signature, ())
+        if (signature.startswith("row:") and len({scope(i) for i in old_ids}) == 1
+                and len({scope(i) for i in new_ids}) == 1):
+            moved.update(zip(sorted(old_ids), sorted(new_ids)))
+    for old_scope in sorted({scope(i) for i in moved if base[i].signature.startswith("row:")}):
+        findings.append({"kind": "parameter_ids_rewritten", "file": _safe_line(old_scope[0], 200),
+                         "status": "needs_human_review"})
     removed_by_name = defaultdict(set)
     for path, qualified_name in removed_with_feature or ():
         owners, _, name = qualified_name.rpartition("::")
@@ -287,9 +312,10 @@ def _compare_reports(
             return {**result, "reason": f"{side}:invalid_or_unavailable_junit"}
         result[f"{side}_counts"] = dict(Counter(case.outcome for case in reports[side].values()))
     findings = _findings(reports["base"], reports["head"], head_root, removed_with_feature)
+    blocking = any(item.get("status") != "needs_human_review" for item in findings)
     return {
-        **result, "status": "failed" if findings and not approved else "passed",
-        "findings": findings, "approved_by_caller": bool(findings and approved),
+        **result, "status": "failed" if blocking and not approved else "passed",
+        "findings": findings, "approved_by_caller": blocking and approved,
     }
 
 
@@ -301,7 +327,10 @@ def render_outcomes(result: dict[str, Any], mark: str, *, lang: str = "en") -> s
     findings = result["findings"]
     lines = [f"  {mark} {label}: {len(findings)}"]
     for item in findings:
-        if item["kind"] == "collection_decreased":
+        if item.get("status") == "needs_human_review":
+            detail = "ID параметров изменились, требуется проверка" if lang == "ru" else "parameter IDs changed, needs human review"
+            lines.append(f"      {item['file']}: {detail}")
+        elif item["kind"] == "collection_decreased":
             detail = "собрано меньше тестов" if lang == "ru" else "fewer tests collected"
             lines.append(f"      {item['file']}: {detail} ({item['base']} → {item['head']})")
         else:

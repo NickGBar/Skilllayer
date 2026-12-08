@@ -545,12 +545,13 @@ def test_pytest_integrity_uses_base_collection_scope(tmp_path, settings, data_di
     check = g.check_test_integrity(repo, base, head)
     assert {(item["kind"], item["file"]) for item in check["findings"]} == {
         ("tautological_assertion", "tests/live/test_rules.py"),
-        ("tests_deselected", "tests/live/pytest.ini"),
         ("tests_deselected", "tests/live/conftest.py"),
     }
     rules = VerifyConfig().effective_protected()
     protected = g.check_protected_paths(list(changes), rules, approved=False, root=repo, base=base, head=head)
     assert protected["hits"] == ["tests/live/conftest.py", "tests/live/pytest.ini"]
+    assert protected["findings"][1]["reasons"] == ["pytest_filters_added"]
+    assert protected["findings"][1]["status"] == "weakening"
 
     # A change to testpaths in the candidate cannot hide the live test.
     (repo / "pytest.ini").write_text("[pytest]\ntestpaths = samples\n")
@@ -565,8 +566,13 @@ def test_unreadable_base_pytest_config_keeps_conservative_classification(tmp_pat
         "samples/tests/pytest.ini": "[pytest]\naddopts = --deselect tests/test_auth.py::test_login\n",
     })
     assert {item["kind"] for item in g.check_test_integrity(repo, base, head)["findings"]} == {
-        "tautological_assertion", "tests_deselected",
+        "tautological_assertion",
     }
+    protected = g.check_protected_paths(
+        ["samples/tests/pytest.ini"], VerifyConfig().effective_protected(),
+        approved=False, root=repo, base=base, head=head,
+    )
+    assert protected["findings"][0]["reasons"] == ["pytest_filters_added"]
 
 
 @pytest.mark.parametrize(("effect", "expected"), [
@@ -842,7 +848,7 @@ def test_only_moving_a_fixture_into_conftest_leaves_default_protection_clear(tmp
     "hook", "configuration", "autouse", "monkeypatch", "changed_body", "copied", "custom_rule",
     "deleted_conftest_statement",
 ])
-def test_fixture_move_does_not_allow_other_conftest_changes(tmp_path, change):
+def test_fixture_move_reports_other_conftest_changes(tmp_path, change):
     repo = _repo(tmp_path)
     test_path = "tests/test_shipping.py"
     conftest = "tests/conftest.py"
@@ -872,5 +878,10 @@ def test_fixture_move_does_not_allow_other_conftest_changes(tmp_path, change):
     _commit(repo, "change conftest", files)
 
     receipt = _gate(repo)
-    assert receipt["verdict"] == g.GATE_BLOCKED
-    assert _check(receipt, "protected_paths")["hits"] == [conftest]
+    protected = _check(receipt, "protected_paths")
+    assert protected["hits"] == [conftest]
+    if change in {"hook", "custom_rule"}:
+        assert receipt["verdict"] == g.GATE_BLOCKED
+    else:
+        assert receipt["verdict"] == g.GATE_VERIFIED
+        assert protected["findings"][0]["status"] == "needs_human_review"

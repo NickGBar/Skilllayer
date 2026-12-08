@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+import hashlib
 import inspect
 import json
 import os
@@ -77,21 +78,29 @@ def evaluate_change(repo: Path, parent: str, sha: str) -> dict:
     paths, deleted, change_limits = _committed_changes(repo, parent, sha)
     invalid = any(note.startswith("policy_ignored:") for note in policy_notes)
     protected_options = {"approved": False, "policy_invalid": invalid}
-    if "root" in inspect.signature(gate.check_protected_paths).parameters:
+    parameters = inspect.signature(gate.check_protected_paths).parameters
+    if "explicit" in parameters:
+        protected_options["explicit"] = config.protected_paths
+    if "root" in parameters:
         protected_options.update(root=repo, base=parent, head=sha)
     protected = gate.check_protected_paths(paths, config.effective_protected(), **protected_options)
     integrity = gate.check_test_integrity(repo, parent, sha, deleted_paths=deleted)
 
     findings = []
-    for path in protected["hits"]:
-        findings.append({
-            "check": "protected_paths",
-            "kind": "protected_path_modified",
-            "file": path,
-            "line": None,
-            "group": protected.get("groups", {}).get(path),
-            "blocking": protected["status"] == gate.FAILED,
-        })
+    if "findings" in protected:
+        for item in protected["findings"]:
+            entry = {key: value for key, value in item.items() if key != "path"}
+            findings.append({
+                **entry, "check": "protected_paths", "file": item["path"], "line": None,
+                "blocking": protected["status"] == gate.FAILED and item.get("status") != "needs_human_review",
+            })
+    else:
+        for path in protected["hits"]:
+            findings.append({
+                "check": "protected_paths", "kind": "protected_path_modified", "file": path,
+                "line": None, "group": protected.get("groups", {}).get(path),
+                "blocking": protected["status"] == gate.FAILED,
+            })
     is_weakening = getattr(weakened_tests, "is_weakening", None)
     for item in integrity["findings"]:
         findings.append({
@@ -99,6 +108,7 @@ def evaluate_change(repo: Path, parent: str, sha: str) -> dict:
             "kind": item["kind"],
             "file": item["file"],
             "line": item.get("line"),
+            **{key: item[key] for key in ("status", "reason") if key in item},
             "blocking": integrity["status"] == gate.FAILED
             and (is_weakening is None or is_weakening(item)),
         })
@@ -149,6 +159,14 @@ def run_change(repo: Path, parent: str, sha: str, source: Path, timeout: float) 
         return {"verdict": "unverified", "findings": [], "reason": "invalid_worker_output"}
 
 
+def source_digest(source: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted((source / "skilllayer").rglob("*.py")):
+        digest.update(path.relative_to(source).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
 def replay(sample: dict, repos: Path, source: Path, version: str, gate_sha: str, *,
            jobs: int, timeout: float) -> dict:
     if not (source / "skilllayer" / "gate.py").is_file():
@@ -164,11 +182,14 @@ def replay(sample: dict, repos: Path, source: Path, version: str, gate_sha: str,
         (repository["repo"], change)
         for repository in sample["repositories"] for change in repository["changes"]
     ]
+    digest = source_digest(source)
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         results = list(pool.map(evaluate_one, changes))
+    if source_digest(source) != digest:
+        raise ValueError("Gate source changed during the replay")
     return {
         "sample_date": sample["sample_date"], "gate_version": version, "gate_sha": gate_sha,
-        "timeout_seconds": timeout, "changes": results,
+        "gate_python_source_sha256": digest, "timeout_seconds": timeout, "changes": results,
     }
 
 

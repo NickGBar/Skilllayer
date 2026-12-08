@@ -42,6 +42,7 @@ from .verify import (
     _is_internal,
     _matches_rule,
     _now,
+    _protected_detail,
     _safe_line,
     _sanitized_tail,
     _tests_line,
@@ -50,6 +51,7 @@ from .verify import (
     is_test_path,
     observe_tests,
     protected_path_groups,
+    protected_path_findings,
 )
 from .test_outcomes import check_test_outcomes, render_outcomes
 from .verify_hook import load_verify_config
@@ -208,14 +210,19 @@ def tree_problems(root: Path, head_sha: str, *, receipt_dir: Path | None = None)
 def check_protected_paths(
     paths: list[str], rules: tuple[str, ...], *, approved: bool, policy_invalid: bool = False,
     root: Path | None = None, base: str | None = None, head: str | None = None,
+    explicit: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    groups = protected_path_groups(paths, rules, root=root, base=base, head=head)
-    result = {"name": "protected_paths", "hits": list(groups), "groups": groups, "rules": list(rules)}
+    outside_collection: set[str] = set()
+    groups = protected_path_groups(paths, rules, root=root, base=base, head=head, explicit=explicit,
+                                   outside_collection=outside_collection)
+    findings = protected_path_findings(groups, root, base, head, outside_collection)
+    result = {"name": "protected_paths", "hits": list(groups), "groups": groups, "rules": list(rules),
+              "findings": findings}
     if policy_invalid and not approved:
         # The base policy could not be read, so which paths it protects is unknown: judging
         # against the built-in list alone would quietly pass what the policy meant to stop.
         return {**result, "status": NOT_VERIFIED, "reason": "policy_invalid_at_base"}
-    if not groups:
+    if not any(is_weakening(item) for item in findings):
         return {**result, "status": PASSED}
     if approved:
         # The approval comes from the caller's trusted configuration (for example a CI job
@@ -225,8 +232,7 @@ def check_protected_paths(
 
 
 def _protected_hits_detail(result: dict[str, Any]) -> str:
-    groups = result.get("groups", {})
-    return ", ".join(f"{path} [{groups[path]}]" if path in groups else path for path in result["hits"][:5])
+    return ", ".join(_protected_detail(item) for item in result["findings"][:5])
 
 
 def check_agent_scope(
@@ -502,7 +508,7 @@ def run_gate(
         check_protected_paths(
             paths, config.effective_protected(), approved=approve_protected,
             policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
-            root=root, base=fork_point, head=head_sha,
+            root=root, base=fork_point, head=head_sha, explicit=config.protected_paths,
         ),
         check_added_secrets(root, fork_point, head_sha),
         check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes,
@@ -655,7 +661,7 @@ def _check_line(result: dict[str, Any]) -> str:
             return f"  ? protected paths: not checked ({result.get('reason')})"
         if result.get("approved_by_caller"):
             return f"  {mark} protected paths: changed with caller approval — {_protected_hits_detail(result)}"
-        return f"  {mark} protected paths: " + (_protected_hits_detail(result) + " (policy read from the base commit)" if result["hits"] else "none changed")
+        return f"  {mark} protected paths: " + (_protected_hits_detail(result) + " (policy read from the base commit)" if result["findings"] else "none changed")
     if name == "secrets":
         if status == NOT_VERIFIED:
             return f"  ? secrets: not scanned ({result.get('reason')})"
@@ -706,7 +712,7 @@ def _integrity_lines(result: dict[str, Any], mark: str, text: dict[str, str], la
     if result["status"] == NOT_VERIFIED:
         lines = [f"  ? {label}: {text['_not_checked']} ({reason if reason is not None else result.get('reason')})"]
     for index, item in enumerate(found):
-        if index >= 8 and item["kind"] != "snapshot_rewritten_with_code":
+        if index >= 8 and item["kind"] != "snapshot_rewritten_with_code" and is_weakening(item):
             continue
         where = item["file"] + (f":{item['line']}" if item.get("line") else "")
         detail = f" ({item['detail']})" if item.get("detail") else ""
@@ -715,6 +721,8 @@ def _integrity_lines(result: dict[str, Any], mark: str, text: dict[str, str], la
             if item["status"] == "needs_human_review":
                 reason_text += ", " + text["needs_human_review"]
             detail = f" ({reason_text})"
+        elif item.get("status") == "needs_human_review":
+            detail = f" ({text['needs_human_review']}{', ' + item['detail'] if item.get('detail') else ''})"
         by = text["_by"].format(n=item["count"]) if item.get("count") else ""
         lines.append(f"      {text.get(item['kind'], item['kind'])}{by} — {where}{detail}")
     return "\n".join(lines)
@@ -889,7 +897,7 @@ def _check_line_ru(result: dict[str, Any]) -> str:
             return f"  ? защищённые пути: не проверены ({_reason_ru(result.get('reason'))})"
         if result.get("approved_by_caller"):
             return f"  {mark} защищённые пути: изменены с разрешения — {_protected_hits_detail(result)}"
-        if result["hits"]:
+        if result["findings"]:
             return f"  {mark} защищённые пути: {_protected_hits_detail(result)} (политика взята из базового коммита)"
         return f"  {mark} защищённые пути: не затронуты"
     if name == "secrets":
