@@ -170,7 +170,7 @@ def tokenize(text: str) -> list[Tok]:
             toks.append(Tok("name", match.group(), line))
             i = match.end()
             continue
-        if c == "/" and regex_allowed():
+        if c == "/" and regex_allowed() and not (i and text[i - 1] == "<"):  # </tag> is JSX, not a regex
             end = _regex_end(text, i)
             if end:
                 toks.append(Tok("regex", text[i:end], line))

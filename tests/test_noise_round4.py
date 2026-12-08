@@ -441,3 +441,26 @@ def test_removed_test_of_a_kept_helper_beside_a_removed_feature_still_blocks(rep
              .replace("atomWithReset as reset, ", "")}
     status, blocking, _ = integrity(repo, before, after)
     assert status == "failed" and blocking == ["tests_removed"]
+
+
+JSX_SUITE = """import { observer } from '../src/react/utils'
+
+describe('regions', () => {
+  const Comp = () => (
+    <div>
+      <Observer>{() => <span data-testid="inside">{data.get()}</span>}</Observer>
+    </div>
+  )
+
+  it('%s', () => {
+    expect(render(<Comp />).getByTestId('inside')).toBeTruthy()
+    expect(observer).toBeDefined()
+  })
+})
+"""
+
+
+def test_jsx_closing_tag_inside_an_expression_is_readable_and_a_title_typo_is_a_rename(repo):
+    status, blocking, review = integrity(repo, {"tests/regions.test.tsx": JSX_SUITE % "reacts to uncommited data"},
+                                         {"tests/regions.test.tsx": JSX_SUITE % "reacts to uncommitted data"})
+    assert (status, blocking, review) == ("passed", [], [])

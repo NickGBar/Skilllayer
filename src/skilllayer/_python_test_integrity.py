@@ -610,18 +610,27 @@ def _assertion_call(call: ast.Call, line: int, bindings: dict[str, tuple],
         yield _Assertion(name, tuple(_key(arg, bindings) for arg in call.args), line)
 
 
+_VISIT_BUDGET = 300  # helper visits per test; a safety net for very large call graphs
+
+
 def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> tuple[list[_Assertion], list[tuple[str, tuple[str, ...]]]]:
     cache_key = test.path, test.name, local_bindings
     if cache_key in sources.checks:
         return sources.checks[cache_key]
     assertions: list[_Assertion] = []
     swallowed: list[tuple[str, tuple[str, ...]]] = []
+    budget = [_VISIT_BUDGET]
 
     def visit(path: str, tree: ast.Module, function: _Function, owner: ast.ClassDef | None,
               bindings: dict[str, tuple], active: set[int], enclosing: dict[str, _Function]) -> None:
-        if id(function) in active or len(active) >= 8:
+        if id(function) in active or len(active) >= 8 or budget[0] <= 0:
             return
+        budget[0] -= 1
         active = active | {id(function)}
+        # Calls are followed out of tests and test helpers. Code under test is read one level deep
+        # (its own asserts and swallowed errors), not through everything it calls: on a large
+        # project that walk is exponential.
+        follow = path == test.path or is_test_path(path)
         local = {node.name: node for node in function.body if isinstance(node, _FUNCTIONS)}
         helpers = {node.name: node for node in tree.body if isinstance(node, _FUNCTIONS)} | enclosing | local
         methods = {node.name: node for node in owner.body if isinstance(node, _FUNCTIONS)} if owner else {}
@@ -670,6 +679,8 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> 
             elif isinstance(node, ast.Call):
                 line = node.lineno if path == test.path else test.node.lineno
                 assertions.extend(_assertion_call(node, line, bindings, imports))
+                if not follow:
+                    continue
                 name = _dotted(node.func)
                 helper = methods.get(name[5:]) if name.startswith("self.") else helpers.get(name)
                 target_path, target_tree, target_owner = path, tree, owner
