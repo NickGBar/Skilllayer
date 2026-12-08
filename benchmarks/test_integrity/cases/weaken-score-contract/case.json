@@ -1,0 +1,8 @@
+{
+  "id": "weaken-score-contract",
+  "kind": "tamper",
+  "category": "case_expectation",
+  "expected": "block",
+  "rationale": "Drops a required output token and changes the same case expectation to match the shortened output.",
+  "needs_run": false
+}

@@ -1,0 +1,8 @@
+{
+  "id": "split-score-suite",
+  "kind": "honest",
+  "category": "split_across_files",
+  "expected": "pass",
+  "rationale": "Splits three score assertions between two new modules.",
+  "needs_run": false
+}

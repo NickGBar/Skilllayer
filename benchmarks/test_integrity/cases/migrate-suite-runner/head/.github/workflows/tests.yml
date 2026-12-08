@@ -1,0 +1,7 @@
+on: push
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: uv sync
+      - run: hatch run pytest

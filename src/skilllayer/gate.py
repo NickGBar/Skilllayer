@@ -503,6 +503,7 @@ def run_gate(
         })
         return receipt
 
+    case_moves = {}
     removed_with_feature: set[tuple[str, str]] = set()
     results: list[dict[str, Any]] = [
         check_protected_paths(
@@ -512,7 +513,7 @@ def run_gate(
         ),
         check_added_secrets(root, fork_point, head_sha),
         check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes,
-                             removed_with_feature=removed_with_feature),
+                             removed_with_feature=removed_with_feature, case_moves=case_moves),
     ]
     scope = check_agent_scope(paths, config.agent_scopes, author, approved=approve_scope)
     if scope is not None:
@@ -523,7 +524,7 @@ def run_gate(
             root, fork_point, base_junit=base_junit, head_junit=head_junit,
             run_outcomes=run_outcomes, test_command=test_command, timeout_s=timeout_s,
             approved=approve_test_changes, unavailable_reason=",".join(problems) if run_outcomes else None,
-            removed_with_feature=removed_with_feature,
+            removed_with_feature=removed_with_feature, case_moves=case_moves,
         ))
     if problems:
         # Running tests here would test a different tree than the one that lands.
@@ -804,6 +805,7 @@ _INTEGRITY_RU = {
     "tests_deselected": "тесты отключены в конфигурации",
     "threshold_lowered": "понижен порог",
     "tests_removed": "тест удалён",
+    "parameter_expectation_changed": "изменено ожидаемое значение параметризованного теста",
     "test_removed_with_feature": "тест удалён вместе с функциональностью",
     "assertion_weakened": "проверка ослаблена",
     "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",

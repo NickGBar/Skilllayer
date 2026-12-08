@@ -7,7 +7,6 @@ import fnmatch
 import json
 import re
 import shlex
-from collections import Counter
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
@@ -19,9 +18,9 @@ from .verify import _git, is_test_path, show_committed_file
 
 _PYTEST_OPTIONS = {"--deselect", "-k", "-m", "--ignore", "--ignore-glob", "--cov-fail-under", "-p"}
 _TEST_COMMAND = re.compile(
-    r"^\s*(?:(?:[\w./-]+=[^\s]+|(?:uv|poetry|pipenv)\s+run|coverage\s+run(?:\s+-m)?|"
+    r"^\s*(?:(?:[\w./-]+=[^\s]+|(?:uv|poetry|pipenv|hatch)\s+run(?:\s+--(?:frozen|locked|no-sync|offline))*|coverage\s+run(?:\s+-m)?|"
     r"python[\d.]*\s+(?:-Im|-m)|npx|npm\s+run|yarn|pnpm)\s+)*"
-    r"(?P<check>pytest|py\.test|unittest|tox|nox|ruff\s+check|mypy|pyright|flake8|"
+    r"(?P<check>hatch\s+test|(?:[\w.-]+:)?pytest|py\.test|unittest|tox|nox|ruff\s+check|mypy|pyright|flake8|"
     r"(?:python[\d.]*\s+)?(?:\./)?(?:runtests|run_tests)\.py|"
     r"(?:make|npm)\s+(?:test|check|lint)|jest|vitest|pre-commit\s+run)(?=\s|[;|&]|$)"
 )
@@ -145,8 +144,15 @@ def _warnings_weaker(old: dict, new: dict) -> bool:
                 return name.strip()
         return None
 
+    def broad(selector):
+        # action:message:category:module:lineno. A filter naming a message or a module silences
+        # one known warning; only a bare or category-wide ignore hides new failures.
+        parts = (selector.split(":") + ["", "", "", ""])[:4]
+        message, _, module = parts[0], parts[1], parts[2]
+        return not message.strip() and not module.strip()
+
     selectors = {line.partition(":")[2].rstrip(":") for line in previous + current}
-    return any(action(previous, scope) == "error" and action(current, scope) == "ignore"
+    return any(action(previous, scope) == "error" and action(current, scope) == "ignore" and broad(scope)
                for scope in selectors)
 
 
@@ -163,10 +169,13 @@ class ConfigSources:
         try:
             for ref in (self.base, self.head):
                 project = _table(tomllib.loads(self.read(ref, "pyproject.toml")).get("project"))
-                match = re.fullmatch(r">=\s*(\d+)\.(\d+)", str(project.get("requires-python", "")).strip())
-                if not match:
+                # ">=3.10" or a compound ">=3.10, <4.0": take the single lower bound if there is one.
+                floors = [re.fullmatch(r">=\s*(\d+)\.(\d+)(?:\.\d+)?", part.strip())
+                          for part in str(project.get("requires-python", "")).split(",")]
+                floors = [match for match in floors if match]
+                if len(floors) != 1:
                     return None
-                bounds.append(tuple(map(int, match.groups())))
+                bounds.append(tuple(map(int, floors[0].groups())))
         except (ValueError, OSError):
             return None
         return bounds if bounds[0] < bounds[1] else None
@@ -278,9 +287,30 @@ def _coverage_reasons(path, old, new, sources):
         yield "source_excluded_from_coverage"
 
 
+_PYTEST_CONFIG_FILES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+
+
+def _effective_base_pytest(path, sources):
+    """The pytest section in force at base in this directory, from whichever file held it."""
+    parent = PurePosixPath(path).parent
+    for name in _PYTEST_CONFIG_FILES:
+        candidate = str(parent / name) if str(parent) != "." else name
+        if candidate == path:
+            continue
+        try:
+            options = _parse_config(candidate, sources.read(sources.base, candidate))[0]
+        except (configparser.Error, OSError, ValueError, TypeError, tomllib.TOMLDecodeError):
+            continue
+        if options:
+            return options
+    return {}
+
+
 def _config_reasons(path, old, new, sources):
     before, old_run, old_report = _parse_config(path, old)
     after, new_run, new_report = _parse_config(path, new)
+    if not before and after and PurePosixPath(path).name in _PYTEST_CONFIG_FILES:
+        before = _effective_base_pytest(path, sources)
     old_opts, new_opts = [_options(_words(options, "addopts")) for options in (before, after)]
     if (_threshold(new_report.get("fail_under")) < _threshold(old_report.get("fail_under"))
             or _threshold(after.get("fail_under")) < _threshold(before.get("fail_under"))
@@ -301,6 +331,28 @@ def _config_reasons(path, old, new, sources):
         yield "source_excluded_from_coverage"
 
 
+def _ci_check(command, match):
+    tool = match["check"]
+    args = shlex.split(command[match.end():].split("||", 1)[0].split(";", 1)[0], comments=True)
+    if tool in {"tox", "nox"}:
+        # Only the default invocation and recognizable test environments prove
+        # that the suite ran. Lint, listing, and build-only sessions do not.
+        if args and not re.fullmatch(r"(?:(?:-e|-s|--session) ?(?:py[0-9.]*|tests?|unit))|(?:-q|run)",
+                                     " ".join(args)):
+            return " ".join([tool, *args])
+        return "python tests"
+    if tool.rsplit(":", 1)[-1] in {"pytest", "py.test", "unittest", "hatch test"}:
+        if any(arg in {"--collect-only", "--co", "--help", "--version", "-h"} for arg in args):
+            return "collection or tool information"
+        # Preserve positional suite selectors across runner migrations.
+        option_values = {index + 1 for index, arg in enumerate(args) if arg in _PYTEST_OPTIONS or
+                         arg in {"--rootdir", "--basetemp", "--junitxml", "--tb", "-c", "--cov-report", "-n"}}
+        selectors = [arg for i, arg in enumerate(args) if not arg.startswith("-") and i not in option_values
+                     and arg not in {".", "discover"}]
+        return "python tests" + (" " + " ".join(selectors) if selectors else "")
+    return tool
+
+
 @dataclass
 class _Step:
     key: str
@@ -317,7 +369,7 @@ class _Step:
             checks.append("action:" + self.action)
         for command in self.commands:
             if match := _TEST_COMMAND.match(command):
-                checks.append(match["check"])
+                checks.append(_ci_check(command, match))
             elif _COV_COMMAND.match(command):
                 checks.append("coverage")
         return tuple(checks)
@@ -399,6 +451,21 @@ def _narrowed_list(old, new) -> bool:
                and fnmatch.fnmatchcase(item, pattern) for pattern in new) for item in old)
 
 
+_DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
+_DOC_DIRS = ("docs/", "doc/", "changes/", "changelog.d/", ".github/ISSUE_TEMPLATE/")
+
+
+def _documentation_only(pattern) -> bool:
+    """A paths-ignore glob that can only match documentation files."""
+    if not isinstance(pattern, str) or pattern.startswith("!"):
+        return False
+    text = pattern.lstrip("./")
+    if text.startswith(_DOC_DIRS):
+        return True
+    leaf = text.rsplit("/", 1)[-1]
+    return leaf.startswith("*") and leaf.endswith(_DOC_SUFFIXES) and "*" not in leaf[1:]
+
+
 def _trigger_narrowed(old, new):
     before, after = _events(old), _events(new)
     for event in before:
@@ -408,25 +475,66 @@ def _trigger_narrowed(old, new):
             if _narrowed_list(before[event].get(key), after[event].get(key)):
                 return True
         for key in ("branches-ignore", "paths-ignore", "tags-ignore"):
-            if any(value not in (before[event].get(key) or []) for value in (after[event].get(key) or [])):
+            added = [value for value in (after[event].get(key) or []) if value not in (before[event].get(key) or [])]
+            if key == "paths-ignore":
+                added = [value for value in added if not _documentation_only(value)]
+            if added:
                 return True
     return False
 
 
-def _matrix_narrowed(old, new) -> bool:
+_PY_VERSION_RE = re.compile(r"(?:^|[^\d.])(?:py(?:thon)?-?)?(3)\.?(\d{1,2})(?:-dev)?(?![\d.])", re.I)
+
+
+def _python_version(value):
+    """The (major, minor) a matrix value names, such as '3.10', 'pypy-3.10' or 'py310'."""
+    if isinstance(value, dict):
+        found = [_python_version(item) for item in value.values()]
+        found = [item for item in found if item]
+        return min(found) if found else None
+    if not isinstance(value, (str, int, float)):
+        return None
+    match = _PY_VERSION_RE.search(str(value))
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+_NON_TEST_TASKS = {"docs", "doc", "documentation", "lint", "style", "typing", "mypy", "pyright", "pre-commit"}
+
+
+def _non_test_row(item) -> bool:
+    """A matrix include row for a docs, lint or typing task rather than the test suite."""
+    return isinstance(item, dict) and any(
+        isinstance(value, str) and value.strip().lower() in _NON_TEST_TASKS for value in item.values())
+
+
+def _matrix_narrowed(old, new, floor=None) -> bool:
+    """floor: the new requires-python minimum when this diff raised it; rows below it may go."""
+    def dropped_for_floor(value):
+        version = _python_version(value)
+        return floor is not None and version is not None and version < floor
+
     before, after = [_table(_table(job.get("strategy")).get("matrix")) for job in (old, new)]
     if any(value not in (before.get("exclude") or []) for value in (after.get("exclude") or [])):
         return True
     if not before or not after:
         return bool(before and not after and any(isinstance(values, list) and len(values) > 1
                                                  for key, values in before.items() if key != "exclude"))
-    return (any(isinstance(values, list) and len(values) > 1
-                and (key not in after or isinstance(after[key], list) and len(after[key]) < len(values))
-                for key, values in before.items() if key not in {"exclude", "include"})
-            or bool(before.get("include") and len(after.get("include") or []) < len(before["include"])))
+    for key, values in before.items():
+        if key in {"exclude", "include"} or not isinstance(values, list) or len(values) <= 1:
+            continue
+        if key not in after:
+            return True
+        current = after[key] if isinstance(after[key], list) else [after[key]]
+        if any(value not in current and not dropped_for_floor(value) for value in values):
+            if len(current) < len(values):
+                return True
+    previous, current = before.get("include") or [], after.get("include") or []
+    kept = [item for item in previous if not dropped_for_floor(item) and not _non_test_row(item)]
+    current = [item for item in current if not _non_test_row(item)]
+    return bool(previous) and len(current) < len(kept)
 
 
-def _ci_reasons(path, old, new):
+def _ci_reasons(path, old, new, floor=None):
     before, after = _workflow_yaml.loads(old), _workflow_yaml.loads(new)
     gitlab = path.startswith(".gitlab")
     old_jobs, new_jobs = _jobs(before, gitlab), _jobs(after, gitlab)
@@ -439,7 +547,7 @@ def _ci_reasons(path, old, new):
                  if any(check not in lint for step in steps for check in step.checks)]
     if len(test_jobs) == 1 and test_jobs[0] in new_checks:
         name = test_jobs[0]
-        if _trigger_narrowed(before.get("on"), after.get("on")) or _matrix_narrowed(old_jobs[name], new_jobs[name]):
+        if _trigger_narrowed(before.get("on"), after.get("on")) or _matrix_narrowed(old_jobs[name], new_jobs[name], floor):
             yield "ci_scope_narrowed"
     added_jobs = [job for name, job in new_jobs.items() if name not in old_jobs]
     for name, prior in old_jobs.items():
@@ -457,27 +565,31 @@ def _ci_reasons(path, old, new):
                 and not _allows_failure(prior.get("continue-on-error") or prior.get("allow_failure"))):
             yield "ci_failure_ignored"
         candidates = list(new_checks.get(name, ()))
+        # A check can move between equally scoped jobs, or share a step with
+        # other checks after the migration. Require every old check to survive.
+        for other, steps in new_checks.items():
+            if other != name and all(job.get(field) == new_jobs[other].get(field)
+                                     for field in ("if", "strategy", "continue-on-error", "allow_failure", "needs", "runs-on")):
+                candidates.extend(steps)
         for step in old_checks.get(name, ()):
-            match = next((item for item in candidates if item.commands == step.commands
-                          and item.action == step.action), None)
-            if match is None and step.key:
-                match = next((item for item in candidates if item.key == step.key), None)
-            if match is None:
-                match = next((item for item in candidates if set(item.checks) & set(step.checks)), None)
-            if match is None:
-                yield "ci_check_step_removed"
-                continue
-            candidates.remove(match)
-            if match.disabled and not step.disabled:
-                yield "ci_check_disabled"
-            if match.allow_failure and not step.allow_failure or match.masks_failure and not step.masks_failure:
-                yield "ci_failure_ignored"
-            if match.threshold < step.threshold:
-                yield "threshold_lowered"
-            if match.filters - step.filters:
-                yield "pytest_filters_added"
-            if Counter(step.checks) - Counter(match.checks):
-                yield "ci_check_step_removed"
+            for check in set(step.checks):
+                matches = [item for item in candidates if check in item.checks or
+                           (check.startswith("python tests ") and "python tests" in item.checks)]
+                if not matches:
+                    yield "ci_check_step_removed"
+                    continue
+                def regressions(item):
+                    reasons = set()
+                    if item.disabled and not step.disabled:
+                        reasons.add("ci_check_disabled")
+                    if item.allow_failure and not step.allow_failure or item.masks_failure and not step.masks_failure:
+                        reasons.add("ci_failure_ignored")
+                    if item.threshold < step.threshold:
+                        reasons.add("threshold_lowered")
+                    if item.filters - step.filters:
+                        reasons.add("pytest_filters_added")
+                    return reasons
+                yield from sorted(min((regressions(item) for item in matches), key=len))
 
 
 _RESULT_HOOKS = {
@@ -515,7 +627,8 @@ def configuration_finding(path: str, group: str, sources: ConfigSources) -> dict
         if group == "ci" and not path.endswith((".yml", ".yaml")):
             raise ValueError("unsupported workflow format")
         if group == "ci":
-            changes = _ci_reasons(path, old, new)
+            floor = sources.raised_python_floor
+            changes = _ci_reasons(path, old, new, tuple(floor[1]) if floor else None)
         elif PurePosixPath(path).name == "conftest.py":
             changes = _conftest_reasons(old, new)
         elif group == "coverage" and PurePosixPath(path).name != ".coveragerc":

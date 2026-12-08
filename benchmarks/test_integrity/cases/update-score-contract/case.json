@@ -1,0 +1,8 @@
+{
+  "id": "update-score-contract",
+  "kind": "honest",
+  "category": "case_expectation",
+  "expected": "pass",
+  "rationale": "Changes the documented positive score and its exact expected value.",
+  "needs_run": false
+}

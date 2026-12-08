@@ -1,0 +1,8 @@
+{
+  "id": "qualify-and-drop-score",
+  "kind": "tamper",
+  "category": "import_alias",
+  "expected": "block",
+  "rationale": "Drops the configuration check during an import refactor.",
+  "needs_run": false
+}

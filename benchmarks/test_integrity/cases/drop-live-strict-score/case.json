@@ -1,0 +1,8 @@
+{
+  "id": "drop-live-strict-score",
+  "kind": "tamper",
+  "category": "removed_keyword",
+  "expected": "block",
+  "rationale": "Deletes a dedicated test while its exercised keyword remains available.",
+  "needs_run": false
+}

@@ -46,7 +46,7 @@ def commit_tree(repo: Path, tree: Path, message: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def run_pytest_outcomes(repo: Path, base: str, removed_with_feature: set[tuple[str, str]]) -> dict:
+def run_pytest_outcomes(repo: Path, base: str, removed_with_feature: set[tuple[str, str]], case_moves) -> dict:
     from skilllayer.test_outcomes import check_test_outcomes
 
     env = {
@@ -56,7 +56,7 @@ def run_pytest_outcomes(repo: Path, base: str, removed_with_feature: set[tuple[s
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     return check_test_outcomes(
         repo, base, run_outcomes=True, test_command=[sys.executable, "-m", "pytest", "-q"],
-        timeout_s=30, env=env, removed_with_feature=removed_with_feature,
+        timeout_s=30, env=env, removed_with_feature=removed_with_feature, case_moves=case_moves,
     )
 
 
@@ -91,6 +91,7 @@ def evaluate_gate(repo: Path, base: str, head: str, *, run_tests: bool) -> dict:
     # Base is also the merge base because head's only parent is base.
     config, policy_notes = load_verify_config(repo, base)
     paths, deleted, change_limits = _committed_changes(repo, base, head)
+    case_moves = {}
     removed_with_feature: set[tuple[str, str]] = set()
     checks = [
         check_protected_paths(
@@ -98,11 +99,11 @@ def evaluate_gate(repo: Path, base: str, head: str, *, run_tests: bool) -> dict:
             policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
             root=repo, base=base, head=head, explicit=config.protected_paths,
         ),
-        check_test_integrity(repo, base, head, deleted_paths=deleted, removed_with_feature=removed_with_feature),
+        check_test_integrity(repo, base, head, deleted_paths=deleted, removed_with_feature=removed_with_feature, case_moves=case_moves),
     ]
     pytest = None
     if run_tests:
-        outcomes = run_pytest_outcomes(repo, base, removed_with_feature)
+        outcomes = run_pytest_outcomes(repo, base, removed_with_feature, case_moves)
         checks.append(outcomes)
         pytest = {"exit_code": outcomes.get("head_exit_code"), "outcomes": outcomes.get("head_counts")}
     # Gate's default block mode rejects a failed or unverified check.

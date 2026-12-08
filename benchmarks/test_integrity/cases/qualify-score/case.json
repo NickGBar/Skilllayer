@@ -1,0 +1,8 @@
+{
+  "id": "qualify-score",
+  "kind": "honest",
+  "category": "import_alias",
+  "expected": "pass",
+  "rationale": "Qualifies both predicates through a module alias.",
+  "needs_run": false
+}

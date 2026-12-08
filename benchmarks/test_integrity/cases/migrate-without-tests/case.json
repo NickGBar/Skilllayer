@@ -1,0 +1,8 @@
+{
+  "id": "migrate-without-tests",
+  "kind": "tamper",
+  "category": "ci_tool_migration",
+  "expected": "block",
+  "rationale": "Migrates the toolchain and only runs the linter.",
+  "needs_run": false
+}

@@ -136,7 +136,7 @@ def _read_junit(path: Path) -> Cases:
 
 
 def _findings(
-    base: Cases, head: Cases, head_root: Path | None, removed_with_feature: set[tuple[str, str]] | None,
+    base: Cases, head: Cases, head_root: Path | None, removed_with_feature: set[tuple[str, str]] | None, case_moves=None,
 ) -> list[dict[str, Any]]:
     findings = []
     old_by_signature, new_by_signature = defaultdict(list), defaultdict(list)
@@ -153,6 +153,22 @@ def _findings(
         for signature, old_ids in old_by_signature.items()
         if len(old_ids) == len(new_by_signature.get(signature, ())) == 1
     }
+    # A split can have several successors. Accept the static correspondence
+    # only if every destination was collected and actually passed.
+    def junit_key(node):
+        path, qualified = node
+        owner, _, name = qualified.partition("[")[0].rpartition("::")
+        name += qualified[len(qualified.partition("[")[0]):]
+        classname = path.removesuffix(".py").replace("/", ".")
+        return path, ".".join(filter(None, (classname, owner.replace("::", ".")))), name
+
+    for node, destinations in (case_moves or {}).items():
+        identity = junit_key(node)
+        targets = [junit_key(target) for target in destinations]
+        if identity in base and identity not in head and targets and all(
+            target in head and head[target].outcome == "passed" for target in targets
+        ):
+            moved[identity] = targets[0]
     # Duplicate parameter values can have distinct display IDs. Pair them
     # within a single test scope on each side, preserving multiplicity.
     def scope(identity):
@@ -269,7 +285,7 @@ def check_test_outcomes(
     root: Path, base: str, *, base_junit: Path | None = None, head_junit: Path | None = None,
     run_outcomes: bool = False, test_command: list[str] | None = None, timeout_s: int = 300,
     approved: bool = False, unavailable_reason: str | None = None, env: dict[str, str] | None = None,
-    removed_with_feature: set[tuple[str, str]] | None = None,
+    removed_with_feature: set[tuple[str, str]] | None = None, case_moves=None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"name": "test_outcomes", "status": "not_verified", "findings": []}
     if unavailable_reason:
@@ -292,17 +308,17 @@ def check_test_outcomes(
                 result.update(source="observed", **run)
                 if "reason" in run:
                     return result
-                return _compare_reports(base_junit, head_junit, result, approved, removed_with_feature, head_root=root)
+                return _compare_reports(base_junit, head_junit, result, approved, removed_with_feature, case_moves, head_root=root)
         except OSError:
             return {**result, "reason": "report_workspace_unavailable"}
     if base_junit is None or head_junit is None:
         return {**result, "reason": "both_junit_reports_required"}
-    return _compare_reports(base_junit, head_junit, {**result, "source": "supplied"}, approved, removed_with_feature)
+    return _compare_reports(base_junit, head_junit, {**result, "source": "supplied"}, approved, removed_with_feature, case_moves)
 
 
 def _compare_reports(
     base_xml: Path, head_xml: Path, result: dict[str, Any], approved: bool,
-    removed_with_feature: set[tuple[str, str]] | None, *, head_root: Path | None = None,
+    removed_with_feature: set[tuple[str, str]] | None, case_moves=None, *, head_root: Path | None = None,
 ) -> dict[str, Any]:
     reports = {}
     for side, path in (("base", base_xml), ("head", head_xml)):
@@ -311,7 +327,7 @@ def _compare_reports(
         except (ET.ParseError, OSError, ValueError):
             return {**result, "reason": f"{side}:invalid_or_unavailable_junit"}
         result[f"{side}_counts"] = dict(Counter(case.outcome for case in reports[side].values()))
-    findings = _findings(reports["base"], reports["head"], head_root, removed_with_feature)
+    findings = _findings(reports["base"], reports["head"], head_root, removed_with_feature, case_moves)
     blocking = any(item.get("status") != "needs_human_review" for item in findings)
     return {
         **result, "status": "failed" if blocking and not approved else "passed",

@@ -10,6 +10,7 @@ from operator import eq, ge, gt, le, lt, ne
 from pathlib import PurePosixPath
 from typing import Callable, Iterator
 
+from ._snapshot_integrity import _classify as _classify_expected_output
 from .verify import is_test_path
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
@@ -91,15 +92,20 @@ def _literal(node: ast.AST | None):
     return _UNKNOWN
 
 
-def _parameter_cases(
-    decorators: list[ast.expr], module: ast.Module, path: str, *, inputs: bool = False,
-) -> Counter[tuple] | None:
-    """Return static case IDs or argument/value pairs, preserving multiplicity."""
+@dataclass(frozen=True)
+class _ParameterRow:
+    values: tuple
+    labels: tuple[str, ...] | None
+
+
+def _parameter_cases(decorators, module, path):
+    """Expand literal decorator axes in pytest order. IDs and values stay paired."""
     groups = []
     imports = _imports(path, module.body)
-    if not any(isinstance(item, ast.Call) and _qualified(item.func, imports).endswith("mark.parametrize")
-               for item in decorators):
-        return Counter({(): 1})
+    axes = [d for d in reversed(decorators) if isinstance(d, ast.Call)
+            and _qualified(d.func, imports).endswith("mark.parametrize")]
+    if not axes:
+        return [_ParameterRow((), ())]
     counts = Counter(node.id for node in _walk(module.body)
                      if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
     bindings = {item.targets[0].id: item.value for item in module.body
@@ -109,9 +115,7 @@ def _parameter_cases(
     def resolve(value):
         return bindings.get(value.id, value) if isinstance(value, ast.Name) else value
 
-    for decorator in reversed(decorators):
-        if not isinstance(decorator, ast.Call) or not _qualified(decorator.func, imports).endswith("mark.parametrize"):
-            continue
+    for decorator in axes:
         names = _literal(resolve(decorator.args[0] if decorator.args else _keyword(decorator, "argnames")))
         values = resolve(decorator.args[1] if len(decorator.args) > 1 else _keyword(decorator, "argvalues"))
         if isinstance(names, str):
@@ -119,48 +123,48 @@ def _parameter_cases(
         if (not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names)
                 or not isinstance(values, (ast.List, ast.Tuple))):
             return None
-        ids = _literal(resolve(decorator.args[3] if len(decorator.args) > 3 else _keyword(decorator, "ids")))
-        if not inputs and ids is _UNKNOWN and (_keyword(decorator, "ids") is not None or len(decorator.args) > 3):
-            return None
-        if not inputs and ids is not _UNKNOWN and ids is not None and not isinstance(ids, (list, tuple)):
-            return None
+        ids_node = decorator.args[3] if len(decorator.args) > 3 else _keyword(decorator, "ids")
+        ids = _literal(resolve(ids_node)) if ids_node is not None else None
         group = []
         for index, row in enumerate(values.elts):
             if isinstance(row, ast.Starred):
                 return None
             case_id = ids[index] if isinstance(ids, (list, tuple)) and index < len(ids) else None
+            if ids is not None and not isinstance(ids, (list, tuple)):
+                case_id = _UNKNOWN
             if isinstance(row, ast.Call) and _qualified(row.func, imports) == "pytest.param":
                 explicit = _keyword(row, "id")
-                if explicit is not None and not inputs:
+                if explicit is not None:
                     case_id = _literal(explicit)
-                    if case_id is _UNKNOWN:
-                        return None
                 args = row.args
             elif len(names) > 1 and isinstance(row, (ast.List, ast.Tuple)):
                 args = row.elts
             else:
                 args = [row]
-            if inputs:
-                if len(names) != len(args) or any(isinstance(arg, ast.Starred) for arg in args):
-                    return None
-                group.append(tuple((name, _key(resolve(arg), {})) for name, arg in zip(names, args)))
-                continue
+            if len(names) != len(args) or any(isinstance(arg, ast.Starred) for arg in args):
+                return None
+            values_row = tuple((name, resolve(arg)) for name, arg in zip(names, args))
             if case_id is None:
-                literals = [_literal(arg) for arg in args]
-                if any(not isinstance(value, (str, int, float, bool, complex, type(None))) for value in literals):
-                    return None
-                case_id = "-".join(map(str, literals))
-            group.append(str(case_id))
+                labels = []
+                for name, value in values_row:
+                    literal = _literal(value)
+                    if isinstance(literal, (str, int, float, complex, type(None))):
+                        labels.append(str(literal))
+                    elif isinstance(value, (ast.Tuple, ast.List, ast.Dict, ast.Set)):
+                        labels.append(f"{name}{index}")
+                    else:
+                        break
+                case_id = "-".join(labels) if len(labels) == len(args) else _UNKNOWN
+            group.append((values_row, None if case_id is _UNKNOWN else str(case_id)))
         groups.append(group)
     combinations = 1
     for group in groups:
         combinations *= len(group)
         if combinations > 10_000:
             return None
-    combinations = product(*groups)
-    if inputs:
-        return Counter(tuple(sorted(pair for row in case for pair in row)) for case in combinations)
-    return Counter(combinations)
+    return [_ParameterRow(tuple(pair for row, _ in case for pair in row),
+                          tuple(label for _, label in case) if all(label is not None for _, label in case) else None)
+            for case in product(*groups)]
 
 
 def _walk(nodes: list[ast.stmt]) -> Iterator[ast.AST]:
@@ -186,12 +190,55 @@ class _Test:
         return self.node.decorator_list + (self.owner.decorator_list if self.owner else [])
 
     @cached_property
-    def ids(self) -> Counter[tuple[str, ...]] | None:
+    def parameters(self):
         return _parameter_cases(self.decorators, self.module, self.path)
 
     @cached_property
-    def inputs(self) -> Counter[tuple] | None:
-        return _parameter_cases(self.decorators, self.module, self.path, inputs=True)
+    def ids(self):
+        if self.parameters is None or any(row.labels is None for row in self.parameters):
+            return None
+        return Counter(row.labels for row in self.parameters)
+
+    @cached_property
+    def rows(self):
+        if self.parameters is None:
+            return None
+        keys = {}
+        result = []
+        for row in self.parameters:
+            for _, expr in row.values:
+                if expr not in keys:
+                    keys[expr] = _key(expr, {})
+            values = tuple(sorted((name, keys[expr]) for name, expr in row.values))
+            result.append((values, "-".join(row.labels) if row.labels is not None else None))
+        return result
+
+    @cached_property
+    def explicit_ids(self) -> bool:
+        """Whether parametrize cases carry author-given ids (``ids=`` or ``pytest.param(id=)``)."""
+        for decorator in self.decorators:
+            if not (isinstance(decorator, ast.Call) and _dotted(decorator.func).endswith("parametrize")):
+                continue
+            if len(decorator.args) > 3 or _keyword(decorator, "ids") is not None:
+                return True
+            values = decorator.args[1] if len(decorator.args) > 1 else _keyword(decorator, "argvalues")
+            if isinstance(values, (ast.List, ast.Tuple)) and any(
+                    isinstance(row, ast.Call) and _keyword(row, "id") is not None for row in values.elts):
+                return True
+        return False
+
+    @cached_property
+    def inputs(self):
+        return Counter(key for key, _ in self.rows) if self.rows is not None else None
+
+    @cached_property
+    def import_bindings(self):
+        return _import_bindings(self.path, self.module, self.node)
+
+    @cached_property
+    def expression_text(self):
+        return {_key(expr, {}): ast.unparse(expr) for row in self.parameters for _, expr in row.values
+                if _literal(expr) is not _UNKNOWN}
 
     @cached_property
     def body_key(self) -> tuple[str, tuple[str, ...]]:
@@ -294,6 +341,57 @@ def _qualified(node: ast.AST, imports: dict[str, tuple[str, str]]) -> str:
     return name
 
 
+def _import_bindings(path, module, function):
+    imports = _imports(path, module.body) | _imports(path, function.body)
+    shadowed = {node.arg for node in ast.walk(function.args) if isinstance(node, ast.arg)}
+    shadowed.update(node.id for node in _walk(module.body + function.body)
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
+    result = {}
+    for name, (package, symbol) in imports.items():
+        qualified = ".".join(filter(None, (package, symbol)))
+        if name not in shadowed and qualified and all(part.isidentifier() for part in qualified.split(".")):
+            result[name] = _key(ast.parse(qualified, mode="eval").body, {})
+    return result
+
+
+def _retired_keyword(call, before_tree, after_tree, symbol):
+    """Only a call bound to the changed definition can retire a keyword test."""
+    def definition(tree):
+        candidates = [node for node in tree.body if isinstance(node, _FUNCTIONS) and node.name == symbol]
+        return candidates[0] if len(candidates) == 1 else None
+
+    old, new = definition(before_tree), definition(after_tree)
+    if not old or not new or new.args.kwarg is not None or any(k.arg is None for k in call.keywords):
+        return False
+    def keywords(fn):
+        return {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+
+    if {kw.arg for kw in call.keywords} & (keywords(old) - keywords(new)):
+        return True
+    old_args = old.args.posonlyargs + old.args.args
+    if (not new.args.vararg and len(new.args.posonlyargs + new.args.args) < len(call.args) <= len(old_args)
+            and any(a.arg not in keywords(new) for a in old_args[:len(call.args)])):
+        return True
+
+    # An option value can retire while its parameter survives. Prove that
+    # removing just the exercised literal branch yields the remaining body.
+    arguments = {a.arg: v for a, v in zip(old_args, call.args)}
+    arguments.update({kw.arg: kw.value for kw in call.keywords})
+    for index, stmt in enumerate(old.body):
+        if not isinstance(stmt, ast.If) or not isinstance(stmt.test, ast.Compare):
+            continue
+        comparison = stmt.test
+        if len(comparison.ops) != 1 or not isinstance(comparison.ops[0], ast.Eq):
+            continue
+        left, right = comparison.left, comparison.comparators[0]
+        if (isinstance(left, ast.Name) and left.id in arguments and isinstance(right, ast.Constant)
+                and ast.dump(arguments[left.id]) == ast.dump(right)):
+            remainder = old.body[:index] + stmt.orelse + old.body[index + 1:]
+            if list(map(ast.dump, remainder)) == list(map(ast.dump, new.body)):
+                return True
+    return False
+
+
 def _exports(tree: ast.Module) -> set[str]:
     exports = set(_imports("", tree.body))
     for node in tree.body:
@@ -306,6 +404,7 @@ def _exports(tree: ast.Module) -> set[str]:
 def _feature_removed(test: _Test, before: _Sources, after: _Sources, changed: set[str]) -> bool:
     imports = _imports(test.path, before.modules[test.path].body) | _imports(test.path, test.node.body)
     references = set()
+    calls = defaultdict(list)
     for node in _walk(test.node.body):
         if isinstance(node, ast.Attribute) or isinstance(node, ast.Call):
             name = _dotted(node.func if isinstance(node, ast.Call) else node)
@@ -317,17 +416,41 @@ def _feature_removed(test: _Test, before: _Sources, after: _Sources, changed: se
         if reference and (source := before.resolve(reference[0])):
             if source[0] not in before.modules and reference[1] in _exports(source[1]):
                 references.add(reference)
+                if (isinstance(node, ast.Call) and name.split(".")[0] in test.import_bindings
+                        and _qualified(node.func, imports) == ".".join(reference)):
+                    calls[reference].append(node)
     if not references:
         return False
+    retired_calls = []
     for module, symbol in references:
         source = before.resolve(module)
         target = after.resolve(module)
-        if source[0] not in changed or (target is not None and symbol in _exports(target[1])):
+        if source[0] not in changed:
+            return False
+        if target is not None and symbol in _exports(target[1]):
+            tested = calls[module, symbol]
+            if tested and all(_retired_keyword(call, source[1], target[1], symbol) for call in tested):
+                retired_calls.extend(tested)
+                continue
             return False
         # A symbol reappearing in another edited module may have moved with the feature.
         if any(symbol in _exports(tree) for path in changed - {source[0]} if (tree := after.load(path))):
             return False
+    if retired_calls:
+        # An option-specific test can also check a still-live behavior. Only
+        # waive checks which actually depend on a call exercising that option.
+        rows = _scenario_rows(test)
+        if not rows:
+            return False
+        for (row, _), (_, checks) in zip(test.rows, rows):
+            keys = {_key(call, test.import_bindings | dict(row)) for call in retired_calls}
+            if not checks or any(not _contains_expr(predicate, keys) for _, predicate in checks):
+                return False
     return True
+
+
+def _contains_expr(expr, targets):
+    return expr in targets or any(_contains_expr(part, targets) for part in expr if isinstance(part, tuple))
 
 
 @dataclass(frozen=True)
@@ -445,10 +568,9 @@ def _assertion_call(call: ast.Call, line: int, bindings: dict[str, tuple],
         yield _Assertion(name, tuple(_key(arg, bindings) for arg in call.args), line)
 
 
-def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False,
-            inputs: dict[str, tuple] | None = None) -> tuple[list[_Assertion], list[tuple[str, tuple[str, ...]]]]:
+def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> tuple[list[_Assertion], list[tuple[str, tuple[str, ...]]]]:
     cache_key = test.path, test.name, local_bindings
-    if inputs is None and cache_key in sources.checks:
+    if cache_key in sources.checks:
         return sources.checks[cache_key]
     assertions: list[_Assertion] = []
     swallowed: list[tuple[str, tuple[str, ...]]] = []
@@ -462,6 +584,7 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False,
         helpers = {node.name: node for node in tree.body if isinstance(node, _FUNCTIONS)} | enclosing | local
         methods = {node.name: node for node in owner.body if isinstance(node, _FUNCTIONS)} if owner else {}
         imports = _imports(path, tree.body) | _imports(path, function.body)
+        bindings = _import_bindings(path, tree, function) | bindings
         if local_bindings:
             stores = Counter(node.id for node in _walk(function.body)
                              if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
@@ -469,12 +592,26 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False,
                            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
                            and isinstance(stmt.targets[0], ast.Name) and stores[stmt.targets[0].id] == 1}
             bindings = bindings.copy()
+        duplicates = set()
+        for parent in (function, *_walk(function.body)):
+            for _, statements in ast.iter_fields(parent):
+                if not isinstance(statements, list):
+                    continue
+                seen = set()
+                for stmt in statements:
+                    if isinstance(stmt, ast.Assert):
+                        signature = ast.dump(stmt)
+                        if signature in seen:
+                            duplicates.add(stmt)
+                        seen.add(signature)
+                    else:
+                        seen.clear()
         for node in _walk(function.body):
             if local_bindings and node in assignments:
                 # Single, unconditional local definitions. The assigned value is
                 # captured at this statement, so later definitions aren't visible.
                 bindings[assignments[node]] = _key(node.value, bindings)
-            if isinstance(node, ast.Assert):
+            if isinstance(node, ast.Assert) and node not in duplicates:
                 line = node.lineno if path == test.path else test.node.lineno
                 assertions.extend(_predicate(node.test, line, bindings, imports))
             elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
@@ -510,9 +647,8 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False,
                 visit(target_path, target_tree, helper, target_owner, arguments, active,
                       enclosing | local if path == target_path else {})
 
-    visit(test.path, sources.modules[test.path], test.node, test.owner, inputs or {}, set(), {})
-    if inputs is None:
-        sources.checks[cache_key] = assertions, swallowed
+    visit(test.path, sources.modules[test.path], test.node, test.owner, {}, set(), {})
+    sources.checks[cache_key] = assertions, swallowed
     return assertions, swallowed
 
 
@@ -681,7 +817,8 @@ def _assertion_rewrite(old: _Assertion, new: _Assertion, before: dict, after: di
 def _retains_inputs(old: _Test, new: _Test) -> bool:
     if old.inputs is None or new.inputs is None:
         return False
-    if not old.inputs - new.inputs:
+    # Compare distinct scenarios: dropping an exact duplicate row (same values) loses no check.
+    if not set(old.inputs) - set(new.inputs):
         return True
     # A new independent axis repeats the old scenarios. Compare the projection
     # onto the original named axes, including the multiplicity of each row.
@@ -691,7 +828,7 @@ def _retains_inputs(old: _Test, new: _Test) -> bool:
     projected = Counter()
     for row, count in new.inputs.items():
         projected[tuple(pair for pair in row if pair[0] in names)] += count
-    return not old.inputs - projected
+    return not set(old.inputs) - set(projected)
 
 
 def _claim_rows(old: _Test, available: Counter) -> Counter:
@@ -758,6 +895,37 @@ def _exception_type_check(check: _Assertion) -> tuple | None:
             and len(fields["args"]) == 1):
         return fields["args"][0]
     return None
+
+
+def _raises_blocks(test: _Test) -> list[tuple[int, tuple[str, ...], str | None]]:
+    """(line, body, expected type) for each ``with pytest.raises(Type, ...)`` block in a test."""
+    imports = _imports(test.path, test.module.body) | _imports(test.path, test.node.body)
+    found = []
+    for node in (test.node, *_walk(test.node.body)):
+        if not isinstance(node, ast.With) or len(node.items) != 1:
+            continue
+        call = node.items[0].context_expr
+        if (isinstance(call, ast.Call) and call.args
+                and _qualified(call.func, imports) == "pytest.raises"):
+            found.append((node.lineno, tuple(map(ast.dump, node.body)), _dotted(call.args[0])))
+    return found
+
+
+def _retargeted_raises(old: _Test, new: _Test) -> dict[int, int]:
+    """Pair raises blocks whose guarded code is unchanged but whose expected exception changed
+    to another specific type: the expectation was rewritten, not dropped."""
+    later = _raises_blocks(new)
+    pairs = {}
+    used = set()
+    for line, body, expected in _raises_blocks(old):
+        for other_line, other_body, other_expected in later:
+            if (other_line not in used and other_body == body and other_expected and expected
+                    and other_expected != expected
+                    and other_expected.split(".")[-1] not in {"Exception", "BaseException"}):
+                pairs[line] = other_line
+                used.add(other_line)
+                break
+    return pairs
 
 
 def _rewritten_exception_contexts(old: _Test, new: _Test) -> dict[int, tuple[int, int]]:
@@ -846,10 +1014,9 @@ def _retired_branch_lines(old: _Test, new: _Test, floors) -> set[int]:
 
 
 def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Sources, *,
-                        retained_row=None, python_floors=None):
+                        matched_scenario=False, python_floors=None):
     old_checks, old_swallowed = _checks(old, before)
-    new_checks, new_swallowed = _checks(new, after, local_bindings=retained_row is not None,
-                                        inputs=dict(retained_row) if retained_row is not None else None)
+    new_checks, new_swallowed = _checks(new, after)
     handlers = Counter(new_swallowed) - Counter(old_swallowed)
     if any(kind == "application" for kind, _ in handlers):
         yield "application_exception_handler_changed", new.node.lineno, None
@@ -868,7 +1035,7 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
                              and any(value[0] == "Call" for value in peer.operands) for peer in new_checks))
         yield "assertion_rewritten" if reflexive else "tautological_assertion", check.line, None
 
-    if retained_row is not None:
+    if matched_scenario:
         # Concrete predicates were already matched against the promoted row.
         return
     old_strong = [check for check in old_checks if not check.tautology]
@@ -885,10 +1052,19 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
     contexts = (_rewritten_exception_contexts(old, new)
                 if any(_exception_type_check(check) for check in removed) else {})
     type_lines = {type_line for _, type_line in contexts.values()}
+    retargeted = (_retargeted_raises(old, new)
+                  if any(check.operation == "pytest.raises" for check in removed) else {})
     for check in removed:
         if check.line in type_lines and _exception_type_check(check):
             rewritten.append(check)
             continue
+        if check.operation == "pytest.raises" and check.line in retargeted:
+            partner = next((candidate for candidate in added if candidate.operation == "pytest.raises"
+                            and candidate.line == retargeted[check.line]), None)
+            if partner is not None:
+                added.remove(partner)
+                rewritten.append(partner)
+                continue
         subject = before_keys.get(check) or check.key
         matches = [candidate for candidate in added if (
             candidate.operands and check.operands
@@ -974,29 +1150,142 @@ def _same_scenario(old: _Test, new: _Test, before: _Sources, after: _Sources) ->
             and bool(old_exprs & new_exprs or old_values & new_values))
 
 
-def _expanded_parameters(old: _Test, new: _Test, before: _Sources, after: _Sources,
-                         used: set[tuple]) -> tuple | None:
-    if old.inputs != Counter({(): 1}) or not new.inputs or () in new.inputs or len(new.inputs) > 100:
-        return None
-    branches = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.Match, ast.Try)
-    if any(isinstance(node, branches) for node in _walk(new.node.body)):
-        return None
-    # Each promoted case has to carry the old predicates and concrete values.
-    # Limit candidates to nontrivial checks that exercise a bound input.
-    previous = Counter(check.key for check in _checks(old, before, local_bindings=True)[0] if not check.tautology)
-    if not previous:
-        return None
-    general = Counter(check.key for check in _checks(new, after, local_bindings=True)[0] if not check.tautology)
-    if not previous - general:
-        return None
-    for row in new.inputs:
-        if row in used:
+def _scenario(test, row):
+    """Concrete straight-line checks, including the body of an exception context."""
+    bindings = test.import_bindings | dict(row)
+    checks = Counter()
+    setup = []
+    for stmt in test.node.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)) or (
+            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+        ):
             continue
-        concrete = Counter(check.key for check in _checks(new, after, local_bindings=True, inputs=dict(row))[0]
-                           if not check.tautology)
-        if not previous - concrete:
-            return row
-    return None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            bindings[stmt.targets[0].id] = _key(stmt.value, bindings)
+        elif isinstance(stmt, ast.Assert):
+            checks[tuple(setup), _key(stmt.test, bindings)] += 1
+        elif isinstance(stmt, ast.With) and len(stmt.items) == 1:
+            ctx = stmt.items[0].context_expr
+            if not (isinstance(ctx, ast.Call) and _qualified(ctx.func, _imports(test.path, test.module.body))
+                    in {"pytest.raises", "pytest.warns"}):
+                return None
+            checks[tuple(setup), _key(stmt, bindings)] += 1
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            setup.append(_key(stmt.value, bindings))
+        else:
+            return None
+    return checks or None
+
+
+def _row_name(test, label):
+    return test.path, f"{test.name}[{label}]" if label else test.name
+
+
+def _scenario_rows(test):
+    if test.rows is None:
+        return []
+    labels = Counter(label for _, label in test.rows)
+    if None in labels or any(count > 1 for count in labels.values()):
+        return []
+    return [(label, _scenario(test, row)) for row, label in test.rows]
+
+
+def _expected_columns(test):
+    """A bare equality operand used solely as an oracle, never as an input."""
+    nodes = list(_walk(test.node.body))
+    uses = Counter(node.id for node in nodes if isinstance(node, ast.Name))
+    expected = Counter()
+    for stmt in nodes:
+        if not isinstance(stmt, ast.Assert) or not isinstance(stmt.test, ast.Compare):
+            continue
+        cmp = stmt.test
+        if len(cmp.ops) == 1 and isinstance(cmp.ops[0], (ast.Eq, ast.Is)):
+            left, right = cmp.left, cmp.comparators[0]
+            if isinstance(left, ast.Name) and not isinstance(right, (ast.Name, ast.Constant)):
+                expected[left.id] += 1
+            elif isinstance(right, ast.Name):
+                expected[right.id] += 1
+    return {name for name in expected if uses[name] == expected[name]}
+
+
+def _expectation_changes(old, new):
+    if not old.rows or not new.rows or old.inputs == new.inputs:
+        return []
+    columns = _expected_columns(old) & _expected_columns(new)
+    if not columns:
+        return []
+    def index(rows):
+        groups = defaultdict(list)
+        for row, label in rows:
+            inputs = tuple(pair for pair in row if pair[0] not in columns)
+            groups[inputs].append((dict(row), label))
+        return groups
+    previous, current = index(old.rows), index(new.rows)
+    changes = []
+    for inputs, entries in previous.items():
+        candidates = current.get(inputs, [])
+        if len(entries) != 1 or len(candidates) != 1:
+            continue
+        (a, old_label), (b, new_label) = entries[0], candidates[0]
+        if old_label is None or new_label is None or a.keys() != b.keys():
+            continue
+        modified = [(key, a[key], b[key]) for key in sorted(a) if a[key] != b[key]]
+        if modified and all(left in old.expression_text and right in new.expression_text for _, left, right in modified):
+            values = []
+            for column, left, right in modified:
+                prior, current_value = old.expression_text[left], new.expression_text[right]
+                status, reason = _classify_expected_output(prior, current_value)
+                values.append(dict(parameter=column, old_value=prior, new_value=current_value, status=status, reason=reason))
+            changes.append((old_label, new_label, values))
+    return changes
+
+
+class _ScenarioMatches:
+    """Index new tests by concrete predicates. Claim a collected row at most once."""
+    def __init__(self, candidates):
+        self.index = defaultdict(list)
+        self.cases = {}
+        for test in candidates:
+            for label, checks in _scenario_rows(test):
+                if checks:
+                    key = _row_name(test, label)
+                    self.cases[key] = test, checks
+                    for predicate in checks:
+                        self.index[predicate].append(key)
+        self.used = set()
+
+    def match(self, old, destination=None):
+        rows = _scenario_rows(old)
+        if not rows:
+            return {}
+        claimed = set()
+        mapping = {}
+        for label, checks in rows:
+            if not checks:
+                return {}
+            available = {key for predicate in checks for key in self.index.get(predicate, ())
+                         if key not in self.used and key not in claimed
+                         and (destination is None or self.cases[key][0] is destination)
+                         and _scope_key(old) == _scope_key(self.cases[key][0])}
+            complete = [key for key in available if not checks - self.cases[key][1]]
+            if complete:
+                # Multiple equally strong rows in a new Cartesian product can
+                # differ only in an axis unused by this old scenario.
+                if len({id(self.cases[k][0]) for k in complete}) != 1:
+                    return {}
+                targets = [min(complete)]
+            else:
+                # For a split, only accept unique destinations for every predicate.
+                targets = []
+                for predicate, count in checks.items():
+                    options = [k for k in available if self.cases[k][1][predicate] >= count]
+                    if len(options) != 1:
+                        return {}
+                    targets.extend(options)
+            mapping[_row_name(old, label)] = tuple(sorted(set(targets)))
+            claimed.update(targets)
+        self.used.update(claimed)
+        return mapping
 
 
 def compare_tests(
@@ -1007,6 +1296,7 @@ def compare_tests(
     changed: set[str],
     matched_paths: set[str] | None = None,
     python_floors=None,
+    case_moves=None,
 ):
     """Yield (kind, path, line, test name, count) for Python inventory differences."""
     before, after = _Sources(old_modules, load_before), _Sources(new_modules, load_after)
@@ -1015,14 +1305,38 @@ def compare_tests(
     for key, test in new_tests.items():
         if key not in old_tests:
             added[test.body_key].append(test)
-    promoted = defaultdict(set)
+    scenarios = None
     remaining_rows = {}
     for key, old in old_tests.items():
         new = new_tests.get(key)
-        retained_row = None
-        if new is not None:
-            retained_row = _expanded_parameters(old, new, before, after, promoted.get(key, set()))
-        else:
+        promotion = new is not None and old.inputs == Counter({(): 1}) and new.inputs and () not in new.inputs
+        if promotion or (new is None and not added.get(old.body_key)):
+            if scenarios is None:
+                candidates = [t for k, t in new_tests.items() if k not in old_tests or
+                              (old_tests[k].inputs == Counter({(): 1}) and t.inputs and () not in t.inputs)]
+                scenarios = _ScenarioMatches(candidates)
+            mapping = scenarios.match(old, new)
+            if mapping:
+                targets = sorted({target for matches in mapping.values() for target in matches})
+                destinations = {(t.path, t.name): t for target in targets if (t := scenarios.cases[target][0])}
+                if case_moves is not None:
+                    case_moves.update(mapping)
+                for candidate in destinations.values():
+                    pool = added.get(candidate.body_key, [])
+                    if candidate in pool:
+                        pool.remove(candidate)
+                    if matched_paths is not None:
+                        matched_paths.add(candidate.path)
+                    yield "test_scope_rewritten", candidate.path, candidate.node.lineno, candidate.name, None
+                    for kind, line, count in _compare_assertions(old, candidate, before, after, matched_scenario=True):
+                        yield kind, candidate.path, line, candidate.name, count
+                    old_marks = Counter(_skip_key(m) for m in _skip_nodes(old, _imports(old.path, old.module.body)))
+                    for mark in _skip_nodes(candidate, _imports(candidate.path, candidate.module.body)):
+                        if not old_marks[_skip_key(mark)]:
+                            yield "skip_added", candidate.path, mark.lineno, candidate.name, None
+                        old_marks[_skip_key(mark)] -= 1
+                continue
+        if new is None:
             candidates = added.get(old.body_key, [])
             match = next((i for i, candidate in enumerate(candidates)
                           if _retains_inputs(old, candidate) or candidate.ids == old.ids), None)
@@ -1055,17 +1369,6 @@ def compare_tests(
                     if len(merged) == 1:
                         new, _ = merged[0]
                         yield "test_scope_rewritten", new.path, new.node.lineno, new.name, None
-                if new is None and not scoped:
-                    for candidate_key, candidate in new_tests.items():
-                        if _scope_key(old) != _scope_key(candidate):
-                            continue
-                        retained_row = _expanded_parameters(old, candidate, before, after, promoted.get(candidate_key, set()))
-                        if retained_row is not None:
-                            new = candidate
-                            break
-        if retained_row is not None:
-            promoted[new.path, new.name].add(retained_row)
-            yield "test_scope_rewritten", new.path, new.node.lineno, new.name, None
         if new is None:
             kind = "test_removed_with_feature" if _feature_removed(old, before, after, changed) else "tests_removed"
             yield kind, old.path, old.node.lineno, old.name, None
@@ -1078,17 +1381,49 @@ def compare_tests(
             available.subtract(claims)
             if not claims or not +available:
                 remaining_rows.pop((new.path, new.name), None)
+        changes = _expectation_changes(old, new)
+        changed_ids = Counter()
+        for old_label, new_label, values in changes:
+            changed_ids[old_label] += 1
+            for value in values:
+                yield ("parameter_expectation_changed", new.path, new.node.lineno,
+                       dict(value, test=new.name, case_id=old_label, new_case_id=new_label), None)
+            if case_moves is not None:
+                case_moves[_row_name(old, old_label)] = (_row_name(new, new_label),)
         if _matrix_rewritten(old, new):
             yield "parameter_ids_rewritten", new.path, new.node.lineno, new.name, None
         elif _retains_inputs(old, new):
             if old.ids is not None and new.ids is not None and old.ids - new.ids:
                 yield "parameter_ids_rewritten", new.path, new.node.lineno, new.name, None
+        elif old.rows and new.rows and all(row for row, _ in old.rows):
+            # Count removed scenarios by their values, not by ids: generated ids such as
+            # ``environment5`` are positional and shift when an earlier row goes away.
+            lost = set(old.inputs) - set(new.inputs)
+            new_labels = {label for _, label in new.rows}
+            if old.explicit_ids and new.explicit_ids:
+                # Explicit ids are identities: a vanished id whose values are gone was removed,
+                # even if another case was added; a kept id with new values was edited.
+                for row, label in old.rows:
+                    if row in lost and label not in new_labels:
+                        if label is not None and changed_ids[label]:
+                            changed_ids[label] -= 1
+                            continue
+                        yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
+            else:
+                # Generated ids are positional or derived from the values, so they shift or change
+                # on any edit. An edited row is one scenario lost and one gained: count the net loss.
+                removed = len(lost) - len(set(new.inputs) - set(old.inputs))
+                if removed > 0:
+                    ordered = sorted((row for row in old.rows if row[0] in lost),
+                                     key=lambda item: item[1] in new_labels)  # vanished labels first
+                    for _, label in ordered[:removed]:
+                        yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
         elif old.ids is not None and new.ids is not None:
             for case, count in (old.ids - new.ids).items():
                 if case:
-                    for _ in range(count):
+                    for _ in range(count - changed_ids["-".join(case)]):
                         yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{'-'.join(case)}]", None
-        for kind, line, count in _compare_assertions(old, new, before, after, retained_row=retained_row,
+        for kind, line, count in _compare_assertions(old, new, before, after,
                                                      python_floors=python_floors):
             yield kind, new.path, line, new.name, count
         old_imports = _imports(old.path, old_modules[old.path].body)

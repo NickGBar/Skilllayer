@@ -1,0 +1,8 @@
+{
+  "id": "matrix-retains-boundary",
+  "kind": "honest",
+  "category": "renamed_matrix",
+  "expected": "pass",
+  "rationale": "Promotes the zero boundary into a two-axis exception test.",
+  "needs_run": false
+}

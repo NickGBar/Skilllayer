@@ -1,0 +1,8 @@
+{
+  "id": "deduplicate-score",
+  "kind": "honest",
+  "category": "duplicate_assert",
+  "expected": "pass",
+  "rationale": "Deletes one of two identical score assertions.",
+  "needs_run": false
+}

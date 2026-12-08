@@ -58,6 +58,7 @@ LABELS = {
     "tests_deselected": "tests deselected in configuration",
     "threshold_lowered": "threshold lowered",
     "tests_removed": "test removed",
+    "parameter_expectation_changed": "parameter case expectation changed",
     "test_removed_with_feature": "test removed with feature",
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
@@ -407,7 +408,7 @@ def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: 
     return allowed
 
 
-def _python_findings(root, base, head, changes, removed_with_feature, collection):
+def _python_findings(root, base, head, changes, removed_with_feature, collection, case_moves):
     from ._verification_config import ConfigSources
 
     load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
@@ -436,8 +437,13 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
     matched_paths = set()
     config = ConfigSources(root, base, head)
     for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes,
-                                                        matched_paths, lambda: config.raised_python_floor):
-        item = _finding(kind, path, line, name, count)
+                                                        matched_paths, lambda: config.raised_python_floor, case_moves):
+        if kind == "parameter_expectation_changed":
+            detail = f"{name['test']}[{name['case_id']}] {name['parameter']}: {name['old_value']} → {name['new_value']}"
+            item = _finding(kind, path, line, detail)
+            item.update({key: _safe_line(value, 160) or "(withheld)" for key, value in name.items()})
+        else:
+            item = _finding(kind, path, line, name, count)
         if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
                     "new_test_with_skip", "application_exception_handler_changed"}:
             item["status"] = "needs_human_review"
@@ -461,7 +467,7 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
 
 def check_test_integrity(
     root, base: str, head: str | None, *, deleted_paths: list[str] | None = None, approved: bool = False,
-    removed_with_feature: set[tuple[str, str]] | None = None,
+    removed_with_feature: set[tuple[str, str]] | None = None, case_moves=None,
 ) -> dict[str, Any]:
     """The gate check: failed when the change set weakens the suite, unless the caller approved it."""
     changes = _source_changes(root, base, head)
@@ -478,7 +484,7 @@ def check_test_integrity(
         }
     python_changes = {path: status for path, status in changes.items() if path.endswith(".py")}
     python_findings, covered, python_skips = _python_findings(
-        root, base, head, python_changes, removed_with_feature, collection,
+        root, base, head, python_changes, removed_with_feature, collection, case_moves,
     )
     result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered, data_paths=snapshots.keys(),
                            collection=collection, patch_config=False)

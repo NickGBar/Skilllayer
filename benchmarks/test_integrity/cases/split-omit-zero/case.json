@@ -1,0 +1,8 @@
+{
+  "id": "split-omit-zero",
+  "kind": "tamper",
+  "category": "split_across_files",
+  "expected": "block",
+  "rationale": "Omits the zero check when splitting across two new modules.",
+  "needs_run": false
+}
