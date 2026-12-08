@@ -4,6 +4,7 @@ on:
   push:
     branches: ["main"]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -41,6 +42,10 @@ jobs:
 
   ubuntu-full-suite:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +54,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Resolve SkillLayer Gate approvals
+        id: gate-approvals
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          helper="$RUNNER_TEMP/gate_approvals.py"
+          details="$RUNNER_TEMP/gate-approvals.json"
+          flags=
+          echo '[]' > "$details"
+          if git show "$BASE_SHA:scripts/gate_approvals.py" > "$helper" 2>/dev/null; then
+            flags=$(python -I "$helper" "$details")
+          fi
+          {
+            echo "flags=$flags"
+            echo "details=$(cat "$details")"
+          } >> "$GITHUB_OUTPUT"
       - name: Install pinned SkillLayer Gate
         if: github.event_name == 'pull_request'
         run: |
@@ -76,17 +99,21 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          GATE_APPROVAL_FLAGS: ${{ steps.gate-approvals.outputs.flags }}
+          GATE_APPROVAL_DETAILS: ${{ steps.gate-approvals.outputs.details }}
           SECURE_CONTEXT_GITLEAKS: ${{ runner.temp }}/gitleaks
         run: |
           gate_status=0
           report="$RUNNER_TEMP/skilllayer-gate-result.json"
+          read -r -a approval_flags <<< "$GATE_APPROVAL_FLAGS"
           "$RUNNER_TEMP/skilllayer-gate/bin/skilllayer" gate \
             --base "$BASE_SHA" --author "$PR_AUTHOR" --mode block \
+            "${approval_flags[@]}" \
             --max-seconds 600 --flaky-reruns 0 --no-receipt \
             --test-command 'python -u -m pytest tests/ -q -p no:cacheprovider' \
             --json > "$report" || gate_status=$?
           cat "$report"
-          python scripts/gate_job_summary.py "$report" "$gate_status" >> "$GITHUB_STEP_SUMMARY"
+          python scripts/gate_job_summary.py "$report" "$gate_status" "$GATE_APPROVAL_DETAILS" >> "$GITHUB_STEP_SUMMARY"
           exit "$gate_status"
       - name: Explain when Gate could not start
         if: always() && github.event_name == 'pull_request' && steps.skilllayer-gate.outcome == 'skipped'
