@@ -47,6 +47,18 @@ To remove a default, copy its exact rule from the Gate receipt's `policy.protect
 `protected_paths_remove`. Quote rules that start with `**/`, such as `"**/conftest.py"`, which
 matches that filename at any depth. The policy files themselves are always protected.
 
+The integrity check uses the base revision's pytest collection scope for Python
+test files and pytest configuration. It assumes pytest starts at the repository
+root with its normal configuration discovery. Collection starts at the base
+`testpaths`, or at the root if none resolve, and follows `norecursedirs`
+(including pytest's defaults) and `python_files`. Conftests on the way to the
+collection roots can also affect the suite. Pytest configs and conftests outside
+this scope are treated as data. Explicit protected paths still apply to them.
+If base configuration cannot be read, the gate retains filename-based
+classification. Python skip, xfail and deselection checks require syntax in the
+AST. Non-Python files are checked from the patch. See
+[pytest configuration discovery](https://docs.pytest.org/en/stable/reference/customize.html).
+
 The default conftest protection permits a pure move of a top-level pytest fixture
 from a test file into `conftest.py`. The signature, decorator and body must match
 after Python AST normalization, and each added fixture must have a corresponding
@@ -76,7 +88,8 @@ written in Python or JavaScript/TypeScript must explicitly reference the
 candidate by path or filename in a string literal.
 This is static evidence of an expectation, including tests that construct paths
 from literal components. Dynamically generated names and implicit framework
-lookups are outside this check. Code and test configuration are excluded.
+lookups are outside this check. Code and active test configuration are excluded.
+An inactive config file can be a snapshot when a collected test references it.
 
 Every detected snapshot edit alongside a non-test source change receives a
 finding. A text snapshot blocks if its non-whitespace tokens strictly decrease

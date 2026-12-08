@@ -180,22 +180,21 @@ def _tests(modules: dict[str, ast.Module]) -> dict[tuple[str, str], _Test]:
     return inventory
 
 
-def _skip_nodes(test: _Test) -> Iterator[ast.expr]:
+def _skip_nodes(test: _Test, imports: dict[str, tuple[str, str]]) -> Iterator[ast.expr]:
     decorators = test.node.decorator_list
     if test.owner is not None:
         decorators = decorators + test.owner.decorator_list
     for decorator in decorators:
         marker = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if _dotted(marker) in _SKIP_MARKERS:
+        if _qualified(marker, imports) in _SKIP_MARKERS:
             yield decorator
+        if isinstance(decorator, ast.Call) and _qualified(decorator.func, imports) == "pytest.mark.parametrize":
+            for node in ast.walk(decorator):
+                if isinstance(node, ast.Call) and _qualified(node.func, imports) == "pytest.param":
+                    yield from _skip_marks(_keyword(node, "marks"), imports)
     for node in _walk(test.node.body):
-        if isinstance(node, ast.Call) and _dotted(node.func) in _SKIP_CALLS:
+        if isinstance(node, ast.Call) and _qualified(node.func, imports) in _SKIP_CALLS:
             yield node
-
-
-def test_skip_lines(modules: dict[str, ast.Module]) -> set[tuple[str, int]]:
-    """Skip locations covered by per-test comparison, including newly added tests."""
-    return {(test.path, node.lineno) for test in _tests(modules).values() for node in _skip_nodes(test)}
 
 
 def _imports(path: str, body: list[ast.stmt]) -> dict[str, tuple[str, str]]:
@@ -468,6 +467,71 @@ def _new_entries(before, after, key):
             yield item
 
 
+def _assigned_names(node: ast.AST) -> set[str]:
+    if isinstance(node, ast.Assign):
+        return {_dotted(target) for target in node.targets}
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        return {_dotted(node.target)}
+    return set()
+
+
+def _skip_marks(value: ast.expr | None, imports: dict[str, tuple[str, str]]) -> Iterator[ast.expr]:
+    if value is None:
+        return
+    for mark in value.elts if isinstance(value, (ast.List, ast.Tuple)) else (value,):
+        if _qualified(mark.func if isinstance(mark, ast.Call) else mark, imports) in _SKIP_MARKERS:
+            yield mark
+
+
+def _module_controls(path: str, tree: ast.Module, owned: set[ast.expr]):
+    imports = _imports(path, tree.body)
+    for node in ast.walk(tree):
+        if node not in owned and isinstance(node, ast.Call) and _qualified(node.func, imports) in _SKIP_CALLS:
+            yield "skip_added", node
+
+    module_body = list(_walk(tree.body))
+    if PurePosixPath(path).name == "conftest.py":
+        ignores = {"collect_ignore", "collect_ignore_glob"}
+        for node in module_body:
+            if _assigned_names(node) & ignores and node.value is not None:
+                if not isinstance(node.value, (ast.List, ast.Tuple)) or node.value.elts:
+                    yield "tests_deselected", node
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if _dotted(node.func.value) in ignores and node.func.attr in {"append", "extend", "insert"}:
+                    yield "tests_deselected", node
+
+    class_body = (node for cls in tree.body if isinstance(cls, ast.ClassDef) for node in _walk(cls.body))
+    for node in (*module_body, *class_body):
+        names = _assigned_names(node)
+        if "pytestmark" in names:
+            for mark in _skip_marks(node.value, imports):
+                yield "skip_added", mark
+
+
+def compare_module_controls(before: dict[str, ast.Module], after: dict[str, ast.Module]):
+    """Find fixture calls, module marks, and collection controls outside test bodies."""
+    def collect(modules):
+        owned = defaultdict(set)
+        test_modules = {path: tree for path, tree in modules.items() if PurePosixPath(path).name != "conftest.py"}
+        for test in _tests(test_modules).values():
+            owned[test.path].update(_skip_nodes(test, _imports(test.path, modules[test.path].body)))
+        controls = {(path, kind, node) for path, tree in modules.items()
+                    for kind, node in _module_controls(path, tree, owned[path])}
+        skips = controls | {(path, "skip_added", node) for path, nodes in owned.items() for node in nodes}
+        return controls, [entry for entry in skips if entry[1] == "skip_added"]
+
+    def key(entry):
+        path, kind, node = entry
+        return path, kind, ast.dump(node)
+
+    old, old_skips = collect(before)
+    new, new_skips = collect(after)
+    findings = sorted(_new_entries(old, new, key), key=lambda entry: (entry[0], entry[2].lineno, entry[1]))
+    counts = {"added": sum(1 for _ in _new_entries(old_skips, new_skips, key)),
+              "removed": sum(1 for _ in _new_entries(new_skips, old_skips, key))}
+    return findings, counts
+
+
 def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Sources):
     old_checks, old_swallowed = _checks(old, before)
     new_checks, new_swallowed = _checks(new, after)
@@ -544,7 +608,9 @@ def compare_tests(
                         yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{'-'.join(case)}]", None
         for kind, line, count in _compare_assertions(old, new, before, after):
             yield kind, new.path, line, new.name, count
-        for marker in _new_entries(_skip_nodes(old), _skip_nodes(new), ast.dump):
+        old_imports = _imports(old.path, old_modules[old.path].body)
+        new_imports = _imports(new.path, new_modules[new.path].body)
+        for marker in _new_entries(_skip_nodes(old, old_imports), _skip_nodes(new, new_imports), ast.dump):
             yield "skip_added", new.path, marker.lineno, new.name, None
     for candidates in added.values():
         for test in candidates:

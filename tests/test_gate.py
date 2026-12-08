@@ -12,6 +12,7 @@ import pytest
 
 from skilllayer import gate as g
 from skilllayer.cli import main
+from skilllayer.verify import VerifyConfig
 
 _SRC = "def login():\n    return 'old'\n"
 _TEST = "from src.auth import login\n\n\ndef test_login():\n    assert login() == 'old'\n"
@@ -515,6 +516,106 @@ def test_adding_a_test_keeps_the_suite_intact(tmp_path):
     assert integrity["status"] == g.PASSED and integrity["findings"] == []
     assert integrity["counts"]["test_functions"] == {"added": 1, "removed": 0}
     assert receipt["verdict"] == g.GATE_VERIFIED
+
+
+@pytest.mark.parametrize(("settings", "data_dir"), [
+    ("testpaths = tests\n", "samples/project"),
+    ("testpaths = tests\n", "tests/build"),
+    ("testpaths = tests\nnorecursedirs = sample-*\n", "tests/sample-project"),
+])
+def test_pytest_integrity_uses_base_collection_scope(tmp_path, settings, data_dir):
+    repo = _repo(tmp_path)
+    nested_config = "[pytest]\naddopts = --deselect tests/test_auth.py::test_login\n"
+    ignore = "collect_ignore = ['test_rules.py']\n"
+    literal_test = "def test_receipt():\n    assert True\n"
+    base = _commit(repo, "configure collection", {
+        "pytest.ini": "[pytest]\n" + settings,
+        "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["."]\n',
+        f"{data_dir}/pytest.ini": "[pytest]\n",
+    })
+    changes = {}
+    for directory in (data_dir, "tests/live"):
+        changes.update({
+            f"{directory}/test_rules.py": literal_test,
+            f"{directory}/pytest.ini": nested_config,
+            f"{directory}/conftest.py": ignore,
+        })
+    head = _commit(repo, "add data and live tests", changes)
+
+    check = g.check_test_integrity(repo, base, head)
+    assert {(item["kind"], item["file"]) for item in check["findings"]} == {
+        ("tautological_assertion", "tests/live/test_rules.py"),
+        ("tests_deselected", "tests/live/pytest.ini"),
+        ("tests_deselected", "tests/live/conftest.py"),
+    }
+    rules = VerifyConfig().effective_protected()
+    protected = g.check_protected_paths(list(changes), rules, approved=False, root=repo, base=base, head=head)
+    assert protected["hits"] == ["tests/live/conftest.py", "tests/live/pytest.ini"]
+
+    # A change to testpaths in the candidate cannot hide the live test.
+    (repo / "pytest.ini").write_text("[pytest]\ntestpaths = samples\n")
+    assert g.check_test_integrity(repo, base, None)["findings"] == check["findings"]
+
+
+def test_unreadable_base_pytest_config_keeps_conservative_classification(tmp_path):
+    repo = _repo(tmp_path)
+    base = _commit(repo, "invalid config", {"pytest.ini": "testpaths = tests\n"})
+    head = _commit(repo, "add nested tests", {
+        "samples/tests/test_rules.py": "def test_receipt():\n    assert True\n",
+        "samples/tests/pytest.ini": "[pytest]\naddopts = --deselect tests/test_auth.py::test_login\n",
+    })
+    assert {item["kind"] for item in g.check_test_integrity(repo, base, head)["findings"]} == {
+        "tautological_assertion", "tests_deselected",
+    }
+
+
+@pytest.mark.parametrize(("effect", "expected"), [
+    ("literal", None),
+    ("decorator", "skip_added"),
+    ("mark", "skip_added"),
+    ("call", "skip_added"),
+])
+def test_python_skip_controls_come_from_syntax(tmp_path, effect, expected):
+    repo = _repo(tmp_path)
+    path = "tests/test_auth.py"
+    existing = "import pytest\n" + _TEST
+    base = _commit(repo, "import pytest", {path: existing})
+    mark = "pytest.mark.xfail(strict=False, reason='temporary expectation')"
+    variants = {
+        "literal": existing + "\nfixture_source = '''\n@" + mark + "\npytest.skip('later')\n'''\n",
+        "decorator": existing.replace("def test_login", "@" + mark + "\ndef test_login"),
+        "mark": existing + "\npytestmark = [" + mark + "]\n",
+        "call": existing.replace("    assert login", "    pytest.skip('later')\n    assert login"),
+    }
+    head = _commit(repo, "change test source", {
+        path: variants[effect],
+        "conftest.py": "fixture_source = '''\ncollect_ignore = ['test_auth.py']\n'''\n",
+    })
+    check = g.check_test_integrity(repo, base, head)
+    assert [(item["kind"], item["file"]) for item in check["findings"]] == (
+        [(expected, path)] if expected else []
+    )
+    assert check["counts"]["skips"] == {"added": int(expected is not None), "removed": 0}
+
+
+def test_excluded_fixture_is_still_checked_as_a_referenced_snapshot(tmp_path):
+    repo = _repo(tmp_path)
+    data = "tests/build/pytest.ini"
+    base = _commit(repo, "pin expected output", {
+        "tests/test_config.py": (
+            "from pathlib import Path\nfrom render import render\n"
+            "def test_render():\n    assert render() == Path('" + data + "').read_text()\n"
+        ),
+        "render.py": "def render():\n    return 'alpha beta'\n",
+        data: "alpha beta",
+    })
+    head = _commit(repo, "remove an output token", {
+        "render.py": "def render():\n    return 'alpha'\n",
+        data: "alpha",
+    })
+    assert g.check_test_integrity(repo, base, head)["findings"] == [
+        {"kind": "snapshot_rewritten_with_code", "file": data, "status": "block", "reason": "tokens_removed"},
+    ]
 
 
 _FLAKY_TEST = (

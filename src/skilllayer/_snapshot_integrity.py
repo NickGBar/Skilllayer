@@ -7,8 +7,9 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 
+from ._pytest_collection import PytestCollection
 from .policy import DEFAULT_PROTECTED_RULES
-from .verify import _git, _matches_protected_rule, _safe_line, is_test_path, show_committed_file
+from .verify import _git, _matches_protected_rule, _safe_line, show_committed_file
 
 _CODE_SUFFIXES = frozenset(
     ".py .pyw .pyi .js .jsx .mjs .cjs .ts .tsx .mts .cts .rb .go .rs .java .kt .kts "
@@ -27,12 +28,13 @@ def _snapshot_location(path: PurePosixPath) -> bool:
                for part in path.parts[:-1]) or path.suffix.lower() in {".snap", ".ambr"}
 
 
-def _candidate(path: str) -> bool:
+def _candidate(path: str, collection: PytestCollection) -> bool:
     file = PurePosixPath(path)
     return (
         file.suffix.lower() not in _CODE_SUFFIXES
         and (not _TEST_DIRS.isdisjoint(file.parts[:-1]) or _snapshot_location(file))
-        and not any(_matches_protected_rule(path, rule) for rule in DEFAULT_PROTECTED_RULES)
+        and not (collection.config_file(path)
+                 and any(_matches_protected_rule(path, rule) for rule in DEFAULT_PROTECTED_RULES))
     )
 
 
@@ -50,7 +52,7 @@ def _literals(path: str, source: str):
             yield from (value for value in match.groups() if value is not None)
 
 
-def _base_references(root: Path, base: str, candidates: set[str]) -> set[str]:
+def _base_references(root: Path, base: str, candidates: set[str], collection: PytestCollection) -> set[str]:
     by_name = defaultdict(set)
     for path in candidates:
         by_name[PurePosixPath(path).name].add(path)
@@ -64,7 +66,7 @@ def _base_references(root: Path, base: str, candidates: set[str]) -> set[str]:
                     *sorted(f"*{suffix}" for suffix in _TEST_SOURCE_SUFFIXES))
         if proc is not None and proc.returncode == 0:
             paths.update(path for item in proc.stdout.split("\0")
-                         if is_test_path(path := item.removeprefix(base + ":")))
+                         if collection.test_file(path := item.removeprefix(base + ":")))
     referenced = set()
     for path in sorted(paths):
         try:
@@ -111,18 +113,19 @@ def _classify(before: str | None, after: str | None) -> tuple[str, str]:
     return "needs_human_review", "output_changed"
 
 
-def snapshot_findings(root: Path, base: str, head: str | None, changes: dict[str, str]):
+def snapshot_findings(root: Path, base: str, head: str | None, changes: dict[str, str],
+                      collection: PytestCollection):
     candidates = {path for path, status in changes.items()
-                  if status != "A" and _candidate(path)}
+                  if status != "A" and _candidate(path, collection)}
     if not candidates or not any(
         PurePosixPath(path).suffix.lower() in _SOURCE_SUFFIXES
-        and not is_test_path(path)
+        and not collection.test_file(path)
         and not _snapshot_location(PurePosixPath(path))
         and PurePosixPath(path).name != "conftest.py"
         for path in changes
     ):
         return
-    for path in sorted(_base_references(root, base, candidates)):
+    for path in sorted(_base_references(root, base, candidates, collection)):
         before = _snapshot_text(root, base, path)
         after = "" if changes[path] == "D" else _snapshot_text(root, head, path)
         if before is not None and before == after and changes[path] != "D":

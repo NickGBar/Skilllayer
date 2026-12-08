@@ -21,7 +21,9 @@ def test_a_deleted_assertion_is_counted():
 
 
 def test_a_skip_marker_and_a_tautology_are_found_with_their_line():
-    result = analyze_diff(_diff("tests/test_promo.py", [], ["@pytest.mark.skip(reason='flaky')", "    assert True"]))
+    result = analyze_diff(_diff("tests/promo.test.js", [], [
+        "it.skip('runs promo', () => {", "    expect(true).toBe(true)",
+    ]))
     assert _kinds(result) == ["skip_added", "tautological_assertion"]
     assert {f["kind"]: f["line"] for f in result["findings"]} == {"skip_added": 10, "tautological_assertion": 11}
 

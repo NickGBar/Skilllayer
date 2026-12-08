@@ -164,11 +164,17 @@ def protected_path_groups(
     root: Path | None = None, base: str | None = None, head: str | None = None,
 ) -> dict[str, str]:
     """Group each hit by the first matching rule, with defaults before custom rules."""
+    from ._pytest_collection import PytestCollection, pytest_collection
+
+    collection = pytest_collection(root, base) if root is not None and base is not None else PytestCollection()
     groups = {}
     for path in sorted(set(paths)):
         for rule in rules:
             if _matches_protected_rule(path, rule):
-                groups[path] = DEFAULT_PROTECTED_RULES.get(rule, "policy" if rule in POLICY_FILES else "custom")
+                group = DEFAULT_PROTECTED_RULES.get(rule, "policy" if rule in POLICY_FILES else "custom")
+                if group == "test_config" and not collection.config_file(path):
+                    continue
+                groups[path] = group
                 break
     conftest_rule = "**/conftest.py"
     if root is not None and base is not None and conftest_rule in rules:
@@ -177,7 +183,7 @@ def protected_path_groups(
         if candidates:
             from .weakened_tests import moved_fixture_conftests
 
-            for path in moved_fixture_conftests(root, base, head, candidates):
+            for path in moved_fixture_conftests(root, base, head, candidates, collection):
                 del groups[path]
     return groups
 

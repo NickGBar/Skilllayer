@@ -13,10 +13,11 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ._python_test_integrity import compare_tests, fixture_import, movable_fixture, test_skip_lines
+from ._pytest_collection import PytestCollection, pytest_collection
+from ._python_test_integrity import compare_module_controls, compare_tests, fixture_import, movable_fixture
 from ._snapshot_integrity import snapshot_findings
 from .policy import DEFAULT_PROTECTED_GROUPS
-from .verify import _git, _is_internal, _matches_protected_rule, _safe_line, is_test_path, show_committed_file
+from .verify import _git, _is_internal, _matches_protected_rule, _safe_line, show_committed_file
 
 _MAX_DIFF_CHARS = 5_000_000
 
@@ -153,13 +154,13 @@ def _line_key(line: str) -> str:
         return line.strip()
 
 
-def _diff_findings(changes, deleted_paths, covered):
+def _diff_findings(changes, deleted_paths, covered, test_file):
     """Compare changed declarations when only a patch or non-Python source is available."""
     blocks = defaultdict(list)
     current = {}
     assertions = defaultdict(list)
     for path, sign, line, source in changes:
-        if not is_test_path(path) or path in covered:
+        if not test_file(path) or path in covered:
             continue
         scope = path, sign
         match = _DECLARATION.search(source)
@@ -207,13 +208,14 @@ def _diff_findings(changes, deleted_paths, covered):
 
 
 def analyze_diff(diff: str, *, deleted_paths: list[str] | None = None) -> dict[str, Any]:
-    """Inspect a patch without access to unchanged lines or complete test bodies."""
+    """Inspect a patch. Python skip and deselection checks need complete source."""
     result = _analyze_diff(diff, deleted_paths=deleted_paths)
     result["findings"] = result["findings"][:50]
     return result
 
 
-def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=frozenset()):
+def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=frozenset(),
+                  collection=PytestCollection()):
     counts = {"test_functions": [0, 0], "assertions": [0, 0], "skips": [0, 0]}  # [added, removed]
     findings: list[dict[str, Any]] = []
     thresholds: dict[tuple[str, str], dict[str, float]] = {}
@@ -221,16 +223,19 @@ def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=f
     added_lines: dict[str, list[tuple[int, str]]] = {}  # test file -> its added lines, in order
     added_skips: list[tuple[str, int]] = []  # (test file, index into added_lines)
     changes = [change for change in _iter_changes(diff) if change[0] not in data_paths]
+    test_file = cache(collection.test_file)
+    config_file = cache(collection.config_file)
     for path, sign, line_no, text in changes:
         idx = 0 if sign == "+" else 1
-        if is_test_path(path):
-            if sign == "+":
+        python = path.endswith(".py")
+        if test_file(path):
+            if sign == "+" and not python:
                 added_lines.setdefault(path, []).append((line_no, text))
             if _TEST_FUNC.search(text):
                 counts["test_functions"][idx] += 1
             if _ASSERTION.search(text):
                 counts["assertions"][idx] += 1
-            if _SKIP.search(text):
+            if not python and _SKIP.search(text):
                 counts["skips"][idx] += 1
                 if sign == "+":
                     added_skips.append((path, len(added_lines[path]) - 1))
@@ -238,8 +243,8 @@ def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=f
                     removed_skips[path, _line_key(text)] += 1
             if sign == "+" and path not in covered and _TAUTOLOGY.search(text):
                 findings.append(_finding("tautological_assertion", path, line_no, text.strip()))
-        if any(_matches_protected_rule(path, rule) for rule in _CONFIG_RULES):
-            if sign == "+" and _DESELECT.search(text):
+        if config_file(path) and any(_matches_protected_rule(path, rule) for rule in _CONFIG_RULES):
+            if not python and sign == "+" and _DESELECT.search(text):
                 findings.append(_finding("tests_deselected", path, line_no, text.strip()))
             for key, value in _THRESHOLD.findall(text):
                 slot = thresholds.setdefault((path, key.lower()), {})
@@ -266,7 +271,7 @@ def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=f
                 break
         if not decorates_new_test:
             findings.append(_finding("skip_added", path, line_no, text.strip()))
-    findings.extend(_diff_findings(changes, deleted_paths, covered))
+    findings.extend(_diff_findings(changes, deleted_paths, covered, test_file))
     return {
         "counts": {name: {"added": pair[0], "removed": pair[1]} for name, pair in counts.items()},
         "findings": findings,
@@ -340,7 +345,8 @@ def _conftest_additions(before: ast.Module, after: ast.Module) -> list[str]:
     return fixtures if expected is None and added_imports <= used_imports else []
 
 
-def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: set[str]) -> set[str]:
+def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: set[str],
+                           collection: PytestCollection) -> set[str]:
     changes = _source_changes(root, base, head)
     if changes is None:
         return set()
@@ -348,7 +354,7 @@ def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: 
     empty = ast.Module(body=[], type_ignores=[])
     removed = defaultdict(list)
     for path, status in changes.items():
-        if (status not in {"M", "D"} or not path.endswith(".py") or not is_test_path(path)
+        if (status not in {"M", "D"} or not path.endswith(".py") or not collection.test_file(path)
                 or PurePosixPath(path).name == "conftest.py"):
             continue
         before = load_before(path)
@@ -383,27 +389,28 @@ def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: 
     return allowed
 
 
-def _python_findings(root, base, head, changes, removed_with_feature):
+def _python_findings(root, base, head, changes, removed_with_feature, collection):
     load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
     before, after = {}, {}
+    before_conftests, after_conftests = {}, {}
     covered = set()
     for path, status in sorted(changes.items()):
-        if not is_test_path(path):
+        conftest = PurePosixPath(path).name == "conftest.py" and collection.config_file(path)
+        if not conftest and not collection.test_file(path):
             continue
         old = load_before(path) if status != "A" else None
         new = load_after(path) if status != "D" else None
         if (old is None and status != "A") or (new is None and status != "D"):
             continue
-        covered.add(path)
+        if not conftest:
+            covered.add(path)
         if old is not None:
-            before[path] = old
+            (before_conftests if conftest else before)[path] = old
         if new is not None:
-            after[path] = new
-    if not covered:
-        return [], covered, set()
+            (after_conftests if conftest else after)[path] = new
     # An unreadable module cannot establish that a feature was removed.
     known_changes = {path for path, status in changes.items()
-                     if not is_test_path(path) and (status == "D" or load_after(path) is not None)}
+                     if not collection.test_file(path) and (status == "D" or load_after(path) is not None)}
     findings = []
     deleted = set()
     for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes):
@@ -413,7 +420,9 @@ def _python_findings(root, base, head, changes, removed_with_feature):
         if kind == "tests_removed" and changes[path] == "D":
             deleted.add(path)
     findings.extend(_finding("test_file_deleted", path) for path in sorted(deleted))
-    return findings, covered, test_skip_lines(after)
+    controls, skip_counts = compare_module_controls(before | before_conftests, after | after_conftests)
+    findings.extend(_finding(kind, path, node.lineno) for path, kind, node in controls)
+    return findings, covered, skip_counts
 
 
 def check_test_integrity(
@@ -424,7 +433,8 @@ def check_test_integrity(
     changes = _source_changes(root, base, head)
     if changes is None:
         return {"name": "test_integrity", "status": "not_verified", "reason": "diff_unavailable", "findings": []}
-    snapshots = dict(snapshot_findings(root, base, head, changes))
+    collection = pytest_collection(root, base)
+    snapshots = dict(snapshot_findings(root, base, head, changes, collection))
     diff = _diff(root, base, head)
     if diff is None or len(diff) > _MAX_DIFF_CHARS:
         return {
@@ -433,11 +443,15 @@ def check_test_integrity(
             "findings": list(snapshots.values()),
         }
     python_changes = {path: status for path, status in changes.items() if path.endswith(".py")}
-    python_findings, covered, python_skips = _python_findings(root, base, head, python_changes, removed_with_feature)
-    result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered, data_paths=snapshots.keys())
+    python_findings, covered, python_skips = _python_findings(
+        root, base, head, python_changes, removed_with_feature, collection,
+    )
+    result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered, data_paths=snapshots.keys(),
+                           collection=collection)
+    for sign, count in python_skips.items():
+        result["counts"]["skips"][sign] += count
     blocking = [item for item in python_findings if is_weakening(item)]
-    blocking.extend(item for item in result["findings"]
-                    if item["kind"] != "skip_added" or (item["file"], item["line"]) not in python_skips)
+    blocking.extend(result["findings"])
     notes = [item for item in python_findings if not is_weakening(item)]
     result["findings"] = [*blocking, *notes][:50] + list(snapshots.values())
     weakened = bool(blocking) or any(is_weakening(item) for item in snapshots.values())
