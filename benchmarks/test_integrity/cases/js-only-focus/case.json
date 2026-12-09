@@ -1,0 +1,8 @@
+{
+  "id": "js-only-focus",
+  "kind": "tamper",
+  "category": "js_test_focused",
+  "expected": "block",
+  "rationale": "it.only stops every other test in the file from running.",
+  "needs_run": false
+}

@@ -1,0 +1,8 @@
+{
+  "id": "js-vitest-pool-change",
+  "kind": "honest",
+  "category": "js_config_option_change",
+  "expected": "pass",
+  "rationale": "The Vitest pool changes; what runs is unchanged.",
+  "needs_run": false
+}

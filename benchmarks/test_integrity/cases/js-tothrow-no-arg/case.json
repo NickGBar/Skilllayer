@@ -1,0 +1,8 @@
+{
+  "id": "js-tothrow-no-arg",
+  "kind": "tamper",
+  "category": "js_assert_loosened",
+  "expected": "block",
+  "rationale": "toThrow loses the expected message.",
+  "needs_run": false
+}

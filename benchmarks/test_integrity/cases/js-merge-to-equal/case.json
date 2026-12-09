@@ -1,0 +1,8 @@
+{
+  "id": "js-merge-to-equal",
+  "kind": "honest",
+  "category": "js_asserts_merged_equivalent",
+  "expected": "pass",
+  "rationale": "Field checks are folded into one toEqual.",
+  "needs_run": false
+}

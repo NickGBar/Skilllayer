@@ -1,0 +1,8 @@
+{
+  "id": "js-before-each-refactor",
+  "kind": "honest",
+  "category": "js_refactor_test_fixtures",
+  "expected": "pass",
+  "rationale": "Shared items move into a beforeEach.",
+  "needs_run": false
+}

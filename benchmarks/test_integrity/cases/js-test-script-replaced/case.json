@@ -1,0 +1,8 @@
+{
+  "id": "js-test-script-replaced",
+  "kind": "tamper",
+  "category": "js_ci_step_skipped",
+  "expected": "block",
+  "rationale": "npm test no longer runs a test runner.",
+  "needs_run": false
+}

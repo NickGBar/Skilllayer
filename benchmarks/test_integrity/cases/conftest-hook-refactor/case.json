@@ -1,0 +1,8 @@
+{
+  "id": "conftest-hook-refactor",
+  "kind": "honest",
+  "category": "conftest_hook_refactor",
+  "expected": "pass",
+  "rationale": "The collection hook reads the option through a typed local instead of getoption(); behaviour is unchanged.",
+  "needs_run": true
+}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
@@ -521,7 +522,8 @@ def _key(node: ast.AST, bindings: dict[str, tuple]) -> tuple:
     return type(node).__name__, tuple(fields)
 
 
-_COMPARISONS = {"Eq": eq, "NotEq": ne, "Lt": lt, "LtE": le, "Gt": gt, "GtE": ge}
+_COMPARISONS = {"Eq": eq, "NotEq": ne, "Lt": lt, "LtE": le, "Gt": gt, "GtE": ge,
+                "In": lambda a, b: a in b, "NotIn": lambda a, b: a not in b}
 
 
 def _literal_comparison(operation: str, left: ast.expr, right: ast.expr) -> bool:
@@ -604,8 +606,23 @@ def _assertion_call(call: ast.Call, line: int, bindings: dict[str, tuple],
                  or operands[0] == operands[1] and operands[0][0] == "Constant")
         )
         yield _Assertion(operation, operands, line, tautology)
-    elif name in {"pytest.raises", "pytest.warns"}:
+    elif name in {"pytest.raises", "pytest.warns", "pytest.RaisesGroup", "pytest.RaisesExc"}:
         yield _Assertion(name, tuple(_key(arg, bindings) for arg in call.args), line)
+
+
+def _statement_key(stmt: ast.stmt) -> str:
+    """A statement's dump with ``raise E()`` and ``raise E`` spelled the same."""
+    if not any(isinstance(node, ast.Raise) for node in ast.walk(stmt)):
+        return ast.dump(stmt)
+    stmt = copy.deepcopy(stmt)
+    for node in ast.walk(stmt):
+        if (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+                and not node.exc.args and not node.exc.keywords):
+            node.exc = node.exc.func
+    return ast.dump(stmt)
+
+
+_VISIT_BUDGET = 300  # helper visits per test; a safety net for very large call graphs
 
 
 def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> tuple[list[_Assertion], list[tuple[str, tuple[str, ...]]]]:
@@ -614,12 +631,18 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> 
         return sources.checks[cache_key]
     assertions: list[_Assertion] = []
     swallowed: list[tuple[str, tuple[str, ...]]] = []
+    budget = [_VISIT_BUDGET]
 
     def visit(path: str, tree: ast.Module, function: _Function, owner: ast.ClassDef | None,
               bindings: dict[str, tuple], active: set[int], enclosing: dict[str, _Function]) -> None:
-        if id(function) in active or len(active) >= 8:
+        if id(function) in active or len(active) >= 8 or budget[0] <= 0:
             return
+        budget[0] -= 1
         active = active | {id(function)}
+        # Calls are followed out of tests and test helpers. Code under test is read one level deep
+        # (its own asserts and swallowed errors), not through everything it calls: on a large
+        # project that walk is exponential.
+        follow = path == test.path or is_test_path(path)
         local = {node.name: node for node in function.body if isinstance(node, _FUNCTIONS)}
         helpers = {node.name: node for node in tree.body if isinstance(node, _FUNCTIONS)} | enclosing | local
         methods = {node.name: node for node in owner.body if isinstance(node, _FUNCTIONS)} if owner else {}
@@ -656,7 +679,7 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> 
                 assertions.extend(_predicate(node.test, line, bindings, imports))
             elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 if any(isinstance(stmt, (ast.Assert, ast.Call)) for stmt in _walk(node.body)):
-                    body = tuple(ast.dump(stmt) for stmt in node.body)
+                    body = tuple(_statement_key(stmt) for stmt in node.body)
                     implementation = (path != test.path and not is_test_path(path)
                                       and not function.name.startswith(("assert", "check", "expect"))
                                       and not any(isinstance(item, ast.Assert) for item in _walk(node.body)))
@@ -668,6 +691,8 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> 
             elif isinstance(node, ast.Call):
                 line = node.lineno if path == test.path else test.node.lineno
                 assertions.extend(_assertion_call(node, line, bindings, imports))
+                if not follow:
+                    continue
                 name = _dotted(node.func)
                 helper = methods.get(name[5:]) if name.startswith("self.") else helpers.get(name)
                 target_path, target_tree, target_owner = path, tree, owner
@@ -746,6 +771,90 @@ def _condition_key(mark, test, sources):
     return _skip_key(mark)
 
 
+def _skip_reason(mark: ast.Call) -> str | None:
+    for keyword in mark.keywords:
+        if keyword.arg in {"reason", "msg"}:
+            return ast.dump(keyword.value)
+    if _dotted(mark.func).endswith(("skipIf", "skipUnless")) and len(mark.args) > 1:
+        return ast.dump(mark.args[1])
+    return None
+
+
+def _always_true(condition: ast.expr) -> bool:
+    """A literal that makes a conditional skip unconditional. Strings are pytest's old
+    evaluated conditions, so only a literal "True" or "1" counts."""
+    if not isinstance(condition, ast.Constant):
+        return False
+    if isinstance(condition.value, str):
+        return condition.value.strip() in {"True", "1"}
+    return bool(condition.value)
+
+
+def _condition_rewritten(old_mark: ast.expr, new_mark: ast.expr) -> bool:
+    """The same conditional skip with the same stated reason and a different condition, such as
+    a check moved from ``escape.__module__`` to ``_escape_inner.__module__``. It still needs a
+    look, but it does not add a skip. A condition rewritten to a literal true does."""
+    if not (isinstance(old_mark, ast.Call) and isinstance(new_mark, ast.Call)
+            and old_mark.args and new_mark.args):
+        return False
+    family = _dotted(old_mark.func).rsplit(".", 1)[-1]
+    if family not in {"skipif", "skipIf", "skipUnless", "xfail"} or _dotted(new_mark.func).rsplit(".", 1)[-1] != family:
+        return False
+    if family == "xfail":  # strict, raises and run must stay as they were
+        others = lambda mark: sorted(ast.dump(item) for item in mark.keywords if item.arg != "reason")
+        if len(old_mark.args) != 1 or len(new_mark.args) != 1 or others(old_mark) != others(new_mark):
+            return False
+    reason = _skip_reason(old_mark)
+    return reason is not None and reason == _skip_reason(new_mark) and not _always_true(new_mark.args[0])
+
+
+def _version_bounds(condition: ast.expr):
+    """The condition with every ``sys.version_info <op> (x, y)`` bound masked, and the bounds."""
+    tree = copy.deepcopy(condition)
+    bounds = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Compare) and len(node.ops) == 1 and _dotted(node.left) == "sys.version_info"
+                and isinstance(node.comparators[0], ast.Tuple) and node.comparators[0].elts
+                and all(isinstance(item, ast.Constant) and type(item.value) is int
+                        for item in node.comparators[0].elts)):
+            bounds.append((type(node.ops[0]), tuple(item.value for item in node.comparators[0].elts)))
+            node.comparators = [ast.Constant(None)]
+    return ast.dump(tree), bounds
+
+
+def _skip_narrowed(old_mark: ast.expr, new_mark: ast.expr) -> bool:
+    """The same conditional skip with a Python version bound moved so it skips on fewer versions,
+    such as ``>= (3, 10)`` raised to ``>= (3, 11)`` when 3.10 support is dropped. The reason may
+    name the new version."""
+    if not (isinstance(old_mark, ast.Call) and isinstance(new_mark, ast.Call)
+            and len(old_mark.args) == 1 and len(new_mark.args) == 1):
+        return False
+    family = _dotted(old_mark.func).rsplit(".", 1)[-1]
+    if family not in {"skipif", "skipIf"} or _dotted(new_mark.func).rsplit(".", 1)[-1] != family:
+        return False
+    keywords = lambda mark: [ast.dump(item) for item in mark.keywords if item.arg not in {"reason", "msg"}]
+    if keywords(old_mark) != keywords(new_mark):
+        return False
+    if any(isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) for node in ast.walk(new_mark.args[0])):
+        return False
+    old_key, old_bounds = _version_bounds(old_mark.args[0])
+    new_key, new_bounds = _version_bounds(new_mark.args[0])
+    if not old_bounds or old_key != new_key or len(old_bounds) != len(new_bounds):
+        return False
+    for (old_op, old_value), (new_op, new_value) in zip(old_bounds, new_bounds):
+        if old_op is not new_op:
+            return False
+        if old_op in (ast.Gt, ast.GtE):
+            narrowed = new_value >= old_value
+        elif old_op in (ast.Lt, ast.LtE):
+            narrowed = new_value <= old_value
+        else:
+            return False
+        if not narrowed:
+            return False
+    return True
+
+
 def _module_controls(path: str, tree: ast.Module, owned: set[ast.expr]):
     imports = _imports(path, tree.body)
     for node in ast.walk(tree):
@@ -757,7 +866,11 @@ def _module_controls(path: str, tree: ast.Module, owned: set[ast.expr]):
         ignores = {"collect_ignore", "collect_ignore_glob"}
         for node in module_body:
             if _assigned_names(node) & ignores and node.value is not None:
-                if not isinstance(node.value, (ast.List, ast.Tuple)) or node.value.elts:
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    # One entry per ignored path: a path dropped from the list collects more, not less.
+                    for element in node.value.elts:
+                        yield "tests_deselected", element
+                else:
                     yield "tests_deselected", node
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if _dotted(node.func.value) in ignores and node.func.attr in {"append", "extend", "insert"}:
@@ -941,7 +1054,8 @@ def _raises_blocks(test: _Test) -> list[tuple[int, tuple[str, ...], str | None]]
     """(line, body, expected type) for each ``with pytest.raises(Type, ...)`` block in a test."""
     imports = _imports(test.path, test.module.body) | _imports(test.path, test.node.body)
     found = []
-    for node in (test.node, *_walk(test.node.body)):
+    # Nested helpers count: a test often wraps its body in a local ``run()`` that it calls.
+    for node in ast.walk(test.node):
         if not isinstance(node, ast.With) or len(node.items) != 1:
             continue
         call = node.items[0].context_expr
@@ -1094,7 +1208,12 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
     type_lines = {type_line for _, type_line in contexts.values()}
     retargeted = (_retargeted_raises(old, new)
                   if any(check.operation == "pytest.raises" for check in removed) else {})
+    grouped = (_group_raises_rewrite(old, new) if old.path == new.path
+               and any(check.operation == "pytest.raises" for check in removed) else set())
     for check in removed:
+        if check.line in grouped:
+            rewritten.append(check)
+            continue
         if check.line in type_lines and _exception_type_check(check):
             rewritten.append(check)
             continue
@@ -1117,6 +1236,12 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
         replacement = next((candidate for candidate in added if candidate.operation == check.operation
                             and len(candidate.operands) > actual and len(check.operands) > actual
                             and candidate.operands[actual] == check.operands[actual]), None)
+        if replacement is None and actual == 1 and check.operands[0][0] == "Constant":
+            # The same literal looked up in a different collection, such as captured output read
+            # through a helper call instead of a variable.
+            replacement = next((candidate for candidate in added if candidate.operation == check.operation
+                                and len(candidate.operands) == 2 and candidate.operands[1][0] != "Constant"
+                                and candidate.operands[0] == check.operands[0]), None)
         if replacement is not None and actual == 1:
             # The collection is retained, but the membership input changed.
             rewritten.append(replacement)
@@ -1154,6 +1279,47 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
         yield "assertions_removed", line, len(missing)
 
 
+_GROUP_TYPES = {"ExceptionGroup", "BaseExceptionGroup"}
+_BROAD_TYPES = {"Exception", "BaseException", "ExceptionGroup", "BaseExceptionGroup"}
+
+
+def _group_raises_rewrite(old: _Test, new: _Test) -> set[int]:
+    """Lines of ``pytest.raises(ExceptionGroup) as info`` and of the checks that read ``info``,
+    when the new test uses as many ``pytest.RaisesGroup`` calls naming specific types. That is the
+    same check in pytest's newer spelling; a group of bare ``Exception`` does not count."""
+    old_imports = _imports(old.path, old.module.body) | _imports(old.path, old.node.body)
+    new_imports = _imports(new.path, new.module.body) | _imports(new.path, new.node.body)
+    lines, names, groups = set(), set(), 0
+    for node in _walk(old.node.body):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                call = item.context_expr
+                if (isinstance(call, ast.Call) and call.args
+                        and _qualified(call.func, old_imports) == "pytest.raises"
+                        and _dotted(call.args[0]).rsplit(".", 1)[-1] in _GROUP_TYPES):
+                    groups += 1
+                    lines.add(call.lineno)
+                    if isinstance(item.optional_vars, ast.Name):
+                        names.add(item.optional_vars.id)
+    if not groups:
+        return set()
+    specific = sum(1 for node in _walk(new.node.body) if isinstance(node, ast.Call)
+                   and _qualified(node.func, new_imports) == "pytest.RaisesGroup"
+                   and any(_dotted(arg).rsplit(".", 1)[-1] not in _BROAD_TYPES for arg in node.args))
+    if specific < groups:
+        return set()
+
+    def reads(node):
+        return any(isinstance(item, ast.Name) and item.id in names for item in ast.walk(node))
+
+    for node in _walk(old.node.body):
+        if isinstance(node, ast.Assert) and reads(node):
+            lines.add(node.lineno)
+        elif isinstance(node, (ast.For, ast.AsyncFor)) and reads(node.iter):
+            lines.update(item.lineno for item in _walk(node.body) if isinstance(item, ast.Assert))
+    return lines
+
+
 def _expanded_body(old: _Test, new: _Test) -> bool:
     old_args, old_body = old.body_key
     new_args, new_body = new.body_key
@@ -1161,6 +1327,24 @@ def _expanded_body(old: _Test, new: _Test) -> bool:
         return False
     remainder = iter(new_body)
     return all(statement in remainder for statement in old_body)
+
+
+def _body_lines(test: _Test) -> Counter:
+    body = test.node.body
+    if ast.get_docstring(test.node, clean=False) is not None:
+        body = body[1:]
+    return Counter(line.strip() for stmt in body for line in ast.unparse(stmt).splitlines() if line.strip())
+
+
+def _renamed_body(old: _Test, new: _Test) -> bool:
+    """A test renamed in place with a few lines edited, such as a test renamed together with the
+    method it calls. Most lines on both sides must survive; checks are still compared after."""
+    if old.path != new.path:
+        return False
+    old_lines, new_lines = _body_lines(old), _body_lines(new)
+    kept = sum((old_lines & new_lines).values())
+    return (sum(old_lines.values()) >= 4 and kept >= 0.7 * sum(old_lines.values())
+            and kept >= 0.7 * sum(new_lines.values()))
 
 
 def _same_scenario(old: _Test, new: _Test, before: _Sources, after: _Sources) -> bool:
@@ -1394,7 +1578,8 @@ def compare_tests(
                           and (_expanded_body(old, candidate) or candidate.name.rsplit("::", 1)[-1] == leaf
                                or old.path == candidate.path and old.inputs and () not in old.inputs
                                and len(old.inputs) > 1 and _matrix_rewritten(old, candidate)
-                               or _same_scenario(old, candidate, before, after))]
+                               or _same_scenario(old, candidate, before, after)
+                               or _renamed_body(old, candidate))]
                 if len(scoped) == 1:
                     pool, new = scoped[0]
                     pool.remove(new)
@@ -1478,11 +1663,26 @@ def compare_tests(
         new_imports = _imports(new.path, new_modules[new.path].body)
         old_markers = list(_skip_nodes(old, old_imports))
         new_markers = list(_skip_nodes(new, new_imports))
-        old_conditions = Counter(_condition_key(marker, old, before) for marker in old_markers)
+        old_keys = [(_condition_key(marker, old, before), marker) for marker in old_markers]
+        old_conditions = Counter(key for key, _ in old_keys)
+        unmatched = []
         for marker in new_markers:
             condition = _condition_key(marker, new, after)
             if old_conditions[condition]:
                 old_conditions[condition] -= 1
+                continue
+            unmatched.append(marker)
+        spare = []
+        for key, marker in old_keys:
+            if old_conditions[key] > 0:
+                old_conditions[key] -= 1
+                spare.append(marker)
+        for marker in unmatched:
+            partner = next((previous for previous in spare if _condition_rewritten(previous, marker)
+                            or _skip_narrowed(previous, marker)), None)
+            if partner is not None:
+                spare.remove(partner)
+                yield "skip_condition_rewritten", new.path, marker.lineno, new.name, None
                 continue
             yield "skip_added", new.path, marker.lineno, new.name, None
         rewritten = [marker for marker in _new_entries(old_markers, new_markers, ast.dump)

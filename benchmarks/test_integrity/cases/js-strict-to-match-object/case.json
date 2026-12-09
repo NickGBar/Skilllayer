@@ -1,0 +1,8 @@
+{
+  "id": "js-strict-to-match-object",
+  "kind": "tamper",
+  "category": "js_assert_loosened",
+  "expected": "block",
+  "rationale": "toStrictEqual becomes toMatchObject, so extra keys pass.",
+  "needs_run": false
+}

@@ -1,0 +1,8 @@
+{
+  "id": "js-jest-ignore-pattern",
+  "kind": "tamper",
+  "category": "js_test_config_narrowed",
+  "expected": "block",
+  "rationale": "jest.config ignores the cart test folder.",
+  "needs_run": false
+}

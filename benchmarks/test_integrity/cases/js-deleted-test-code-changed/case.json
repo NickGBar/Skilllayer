@@ -1,0 +1,8 @@
+{
+  "id": "js-deleted-test-code-changed",
+  "kind": "tamper",
+  "category": "js_deleted_test_with_additions",
+  "expected": "block",
+  "rationale": "The discount limit is relaxed and the test that guarded it is deleted.",
+  "needs_run": false
+}

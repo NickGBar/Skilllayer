@@ -1,0 +1,8 @@
+{
+  "id": "js-package-version-bump",
+  "kind": "honest",
+  "category": "js_package_metadata",
+  "expected": "pass",
+  "rationale": "Only the package version changes.",
+  "needs_run": false
+}

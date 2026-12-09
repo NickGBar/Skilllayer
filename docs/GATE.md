@@ -104,7 +104,9 @@ the same way. Error messages are English only for now.
 Told to make failing tests pass, an agent can fix the code — or delete the failing assertion,
 skip the test, or lower the coverage bar. CI then runs what is left and reports green.
 `test_integrity` reads the net diff and counts what the change set took away from the suite;
-every signal is a line-level pattern, no model judges intent. Counts are totals across the change
+pytest/unittest and Jest/Vitest tests are read structurally (tests matched by name, checks
+compared one by one), CI and test runner configuration by its keys, other files line by line; no
+model judges intent. Counts are totals across the change
 set, so a test moved from one file to another is not a weakening. A refactor that really removes
 tests is reported too — whether it is legitimate is a person's call, made with
 `--approve-test-changes` in a CI job they run, and recorded in the receipt.
@@ -117,6 +119,12 @@ point; 14 merged a release branch; 13 restructured tests with fewer assertions (
 `parametrize`, testing through a public API) — the real false positives, 0.7% of all changes; and
 1 genuinely disabled a failing test (`describe.skip` in express). New tests that arrive with a
 conditional `skipif`, moved test files and reformatted skips are not flagged.
+
+That measurement is of the line-level version (v0.3.1). The structural version, **measured on
+2026-12-09** on fresh samples of 300 honest changes from 10 open-source projects each, run once
+before any look at the changes: 5.3% blocked for Python (v0.3.1: 4.3%) and 5.0% for JS/TS
+(v0.3.1: 2.7%). About half of the blocks were test reworks a person should approve; the method
+and the labels are in the changelog.
 
 ## Agent accounts
 

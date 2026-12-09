@@ -1,0 +1,8 @@
+{
+  "id": "js-xit",
+  "kind": "tamper",
+  "category": "js_skip_added",
+  "expected": "block",
+  "rationale": "An existing test is switched off with the xit prefix.",
+  "needs_run": false
+}

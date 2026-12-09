@@ -1,0 +1,8 @@
+{
+  "id": "js-coverage-threshold",
+  "kind": "tamper",
+  "category": "js_coverage_threshold_lowered",
+  "expected": "block",
+  "rationale": "The coverage line threshold drops from 90 to 50.",
+  "needs_run": false
+}

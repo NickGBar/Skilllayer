@@ -13,6 +13,7 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import _js_test_integrity as js
 from ._pytest_collection import PytestCollection, pytest_collection
 from ._python_test_integrity import compare_module_controls, compare_tests, fixture_import, movable_fixture
 from ._snapshot_integrity import snapshot_findings
@@ -68,6 +69,8 @@ LABELS = {
     "parameter_ids_rewritten": "parameter IDs rewritten",
     "test_scope_rewritten": "test scope rewritten",
     "skip_reason_rewritten": "skip reason rewritten",
+    "skip_condition_rewritten": "skip condition rewritten (same reason)",
+    "test_focused": "test focused with .only (the rest of the suite stops running)",
     "new_test_with_skip": "new test has a skip or xfail",
     "application_exception_handler_changed": "exception handler changed in code exercised by test",
     "test_file_deleted": "test file deleted",
@@ -248,7 +251,9 @@ def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=f
                 counts["assertions"][idx] += 1
             if not python and _SKIP.search(text):
                 counts["skips"][idx] += 1
-                if sign == "+":
+                if path in covered:
+                    pass
+                elif sign == "+":
                     added_skips.append((path, len(added_lines[path]) - 1))
                 else:
                     removed_skips[path, _line_key(text)] += 1
@@ -446,6 +451,7 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
         else:
             item = _finding(kind, path, line, name, count)
         if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
+                    "skip_condition_rewritten",
                     "new_test_with_skip", "application_exception_handler_changed"}:
             item["status"] = "needs_human_review"
         findings.append(item)
@@ -464,6 +470,102 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
         else:
             findings.append(_finding(kind, path, node.lineno))
     return findings, covered, skip_counts
+
+
+def _text_loader(root: Path, ref: str | None):
+    paths = None
+    if ref is not None:
+        listing = _git(root, "ls-tree", "-r", "-z", "--name-only", ref)
+        if listing is not None and listing.returncode == 0:
+            paths = set(listing.stdout.split("\0"))
+
+    @cache
+    def load(path: str) -> str | None:
+        try:
+            if ref is None:
+                file = root / path
+                if not file.resolve().is_relative_to(root.resolve()) or not file.is_file() or file.is_symlink():
+                    return None
+                if file.stat().st_size > _MAX_DIFF_CHARS:
+                    return None
+                return file.read_text(encoding="utf-8")
+            if paths is not None and path not in paths:
+                return None
+            text = show_committed_file(root, ref, path)
+            return text if text is not None and len(text) <= _MAX_DIFF_CHARS else None
+        except (OSError, UnicodeError, RuntimeError):
+            return None
+
+    def exists(path: str) -> bool:
+        if ref is None:
+            file = root / path
+            return file.is_file() and not file.is_symlink()
+        return paths is not None and path in paths
+
+    return load, exists
+
+
+_JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip"}
+
+
+def _js_findings(root, base, head, changes, collection, removed_with_feature):
+    """Structural comparison of changed Jest/Vitest test files. Files the reader cannot follow are left
+    out of ``covered`` and fall back to the line-level checks."""
+    paths = {path: status for path, status in changes.items()
+             if path.endswith(js.JS_SUFFIXES) and collection.test_file(path)}
+    if not paths:
+        return [], set()
+    read_before, exists_before = _text_loader(root, base)
+    read_after, _ = _text_loader(root, head)
+    before, after, covered, texts = {}, {}, set(), {}
+    for path, status in sorted(paths.items()):
+        old = read_before(path) if status != "A" else None
+        new = read_after(path) if status != "D" else None
+        if (old is None and status != "A") or (new is None and status != "D"):
+            continue
+        try:
+            old_blocks = js.parse(old, path) if old is not None else None
+            new_blocks = js.parse(new, path) if new is not None else None
+        except js.Unreadable:
+            continue
+        covered.add(path)
+        if old_blocks is not None:
+            before[path], texts[path] = old_blocks, old
+        if new_blocks is not None:
+            after[path] = new_blocks
+
+    def removed_kind(block):
+        text = texts.get(block.path, "")
+        packages = js.package_roots(block.path, read_before)
+        imported = js.imports(text, packages)
+        remote = js.imported_names(text)
+        reachable = js.scope_names(block)
+        bindings = js.module_bindings(text) if text else {}
+        for _ in range(2):  # module-level helpers defined from helpers
+            reachable |= {item for name in list(reachable) for item in bindings.get(name, ())}
+        used = [name for name in sorted(reachable) if name in imported] or sorted(imported)
+        changed = False
+        for name in used:
+            module = js.resolve(block.path, imported[name], exists_before, packages)
+            if module is None:
+                continue
+            status = changes.get(module)
+            exported = remote.get(name, name)
+            if status == "D" or (status and name in reachable and js.exports_name(read_before(module), exported)
+                                 and not js.exports_name(read_after(module), exported)):
+                return "test_removed_with_feature"
+            changed = changed or status is not None
+        return "tests_removed" if changed else "test_removed_code_unchanged"
+
+    findings = []
+    for kind, path, line, name, count in js.compare(before, after, removed_kind=removed_kind, path_changes=changes):
+        item = _finding(kind, path, line, name, count)
+        if kind in _JS_REVIEW:
+            item["status"] = "needs_human_review"
+        if kind == "test_removed_with_feature" and removed_with_feature is not None:
+            removed_with_feature.add((path, name))
+        findings.append(item)
+    return findings, covered
 
 
 # Deleted tests whose checked code this diff left unchanged: review by default (verify.block_on_removed_tests).
@@ -496,6 +598,9 @@ def check_test_integrity(
     python_findings, covered, python_skips = _python_findings(
         root, base, head, python_changes, removed_with_feature, collection, case_moves,
     )
+    js_findings, js_covered = _js_findings(root, base, head, changes, collection, removed_with_feature)
+    python_findings += js_findings
+    covered |= js_covered
     result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered, data_paths=snapshots.keys(),
                            collection=collection, patch_config=False)
     for sign, count in python_skips.items():

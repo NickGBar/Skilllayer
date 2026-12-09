@@ -1,0 +1,8 @@
+{
+  "id": "js-fails-flag",
+  "kind": "tamper",
+  "category": "js_xfail_non_strict_masking",
+  "expected": "block",
+  "rationale": "it.fails turns a failing check into a passing test.",
+  "needs_run": false
+}

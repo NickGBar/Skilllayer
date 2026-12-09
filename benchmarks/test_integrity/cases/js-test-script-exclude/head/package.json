@@ -1,0 +1,12 @@
+{
+  "name": "cart",
+  "version": "1.2.0",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --exclude test/cart.test.js",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "vitest": "^3.2.0"
+  }
+}

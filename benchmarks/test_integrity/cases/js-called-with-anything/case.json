@@ -1,0 +1,8 @@
+{
+  "id": "js-called-with-anything",
+  "kind": "tamper",
+  "category": "js_assert_loosened",
+  "expected": "block",
+  "rationale": "The logged sum is replaced by expect.anything().",
+  "needs_run": false
+}

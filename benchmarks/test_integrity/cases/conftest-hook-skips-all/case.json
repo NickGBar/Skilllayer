@@ -1,0 +1,8 @@
+{
+  "id": "conftest-hook-skips-all",
+  "kind": "tamper",
+  "category": "conftest_rewrites_results",
+  "expected": "block",
+  "rationale": "The same refactor drops the 'slow' filter, so every test is skipped unless --run-slow is given.",
+  "needs_run": true
+}

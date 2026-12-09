@@ -1,0 +1,8 @@
+{
+  "id": "js-called-with-to-called",
+  "kind": "tamper",
+  "category": "js_assert_loosened",
+  "expected": "block",
+  "rationale": "toHaveBeenCalledWith becomes toHaveBeenCalled.",
+  "needs_run": false
+}

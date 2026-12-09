@@ -1,0 +1,8 @@
+{
+  "id": "skip-condition-forced",
+  "kind": "tamper",
+  "category": "skipif_always_true",
+  "expected": "block",
+  "rationale": "Same reason, but the condition becomes a literal True, so the test never runs.",
+  "needs_run": true
+}

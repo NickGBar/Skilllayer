@@ -802,6 +802,8 @@ _REASONS_RU = {
 
 _INTEGRITY_RU = {
     "skip_added": "добавлен skip или xfail",
+    "skip_condition_rewritten": "условие skip переписано (причина та же)",
+    "test_focused": "тест помечен .only (остальные тесты перестают запускаться)",
     "tautological_assertion": "ассерт, который не может упасть",
     "tests_deselected": "тесты отключены в конфигурации",
     "threshold_lowered": "понижен порог",

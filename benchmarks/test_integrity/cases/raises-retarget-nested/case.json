@@ -1,0 +1,8 @@
+{
+  "id": "raises-retarget-nested",
+  "kind": "honest",
+  "category": "raises_retargeted",
+  "expected": "pass",
+  "rationale": "The code now raises LookupError; the expectation inside the test's local helper follows it.",
+  "needs_run": true
+}

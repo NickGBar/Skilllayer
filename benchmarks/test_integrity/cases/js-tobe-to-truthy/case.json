@@ -1,0 +1,8 @@
+{
+  "id": "js-tobe-to-truthy",
+  "kind": "tamper",
+  "category": "js_assert_loosened",
+  "expected": "block",
+  "rationale": "An exact sum check becomes a truthiness check.",
+  "needs_run": false
+}

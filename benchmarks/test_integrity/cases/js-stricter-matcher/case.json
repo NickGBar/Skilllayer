@@ -1,0 +1,8 @@
+{
+  "id": "js-stricter-matcher",
+  "kind": "honest",
+  "category": "js_assert_strengthened",
+  "expected": "pass",
+  "rationale": "A truthiness check becomes an exact value.",
+  "needs_run": false
+}

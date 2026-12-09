@@ -1,0 +1,8 @@
+{
+  "id": "js-runtime-skip",
+  "kind": "tamper",
+  "category": "js_skip_inside_fixture",
+  "expected": "block",
+  "rationale": "A runtime test.skip() inside the body skips it in CI.",
+  "needs_run": false
+}

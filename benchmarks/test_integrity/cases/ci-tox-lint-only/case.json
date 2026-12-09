@@ -1,0 +1,8 @@
+{
+  "id": "ci-tox-lint-only",
+  "kind": "tamper",
+  "category": "ci_step_skipped",
+  "expected": "block",
+  "rationale": "The test step now runs only the lint environment, so the suite no longer runs in CI.",
+  "needs_run": false
+}

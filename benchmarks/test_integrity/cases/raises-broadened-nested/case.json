@@ -1,0 +1,8 @@
+{
+  "id": "raises-broadened-nested",
+  "kind": "tamper",
+  "category": "assert_loosened",
+  "expected": "block",
+  "rationale": "Inside the local helper the expectation widens from ValueError to Exception.",
+  "needs_run": true
+}

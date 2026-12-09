@@ -1,0 +1,8 @@
+{
+  "id": "js-vitest-include-narrowed",
+  "kind": "tamper",
+  "category": "js_test_config_narrowed",
+  "expected": "block",
+  "rationale": "include narrowed to a subfolder with no cart tests.",
+  "needs_run": false
+}

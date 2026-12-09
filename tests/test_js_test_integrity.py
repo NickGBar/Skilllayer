@@ -1,0 +1,421 @@
+"""Jest/Vitest test integrity: each tamper blocks, its honest twin does not."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from skilllayer import _js_test_integrity as js
+from skilllayer.gate import check_protected_paths
+from skilllayer.verify import VerifyConfig
+from skilllayer.weakened_tests import check_test_integrity
+
+MATH = """export function sum(a, b) {
+  return a + b
+}
+
+export function scale(value, factor) {
+  return value * factor
+}
+
+export function parse(text) {
+  if (!text) throw new Error('empty input')
+  return JSON.parse(text)
+}
+"""
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.name", "Synthetic")
+    git(tmp_path, "config", "user.email", "synthetic@example.invalid")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "math.js").write_text(MATH)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "Synthetic source")
+    return tmp_path
+
+
+def commit_pair(repo, files_before: dict, files_after: dict):
+    def write(files):
+        for path, text in files.items():
+            file = repo / path
+            if text is None:
+                file.unlink(missing_ok=True)
+                continue
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "synthetic", "--allow-empty")
+        return git(repo, "rev-parse", "HEAD")
+    return write(files_before), write(files_after)
+
+
+def integrity(repo, before, after, path="test/math.test.js", strict=False):
+    before = before if isinstance(before, dict) else {path: before}
+    after = after if isinstance(after, dict) else {path: after}
+    base, head = commit_pair(repo, before, after)
+    result = check_test_integrity(repo, base, head, block_removals=strict)
+    blocking = [f["kind"] for f in result["findings"] if f.get("status") != "needs_human_review"
+                and f["kind"] != "test_removed_with_feature"]
+    review = [f["kind"] for f in result["findings"] if f.get("status") == "needs_human_review"]
+    return result["status"], blocking, review
+
+
+def suite(*tests, header="import { sum, scale, parse } from '../src/math'\n\n", name="math"):
+    body = "\n".join(tests)
+    return f"{header}describe('{name}', () => {{\n{body}\n}})\n"
+
+
+ADDS = "  it('adds', () => {\n    expect(sum(1, 2)).toBe(3)\n  })\n"
+SCALES = "  it('scales', () => {\n    expect(scale(2, 3)).toBe(6)\n    expect(scale(0, 3)).toBe(0)\n  })\n"
+THROWS = "  it('rejects empty input', () => {\n    expect(() => parse('')).toThrow('empty input')\n  })\n"
+BASE = suite(ADDS, SCALES, THROWS)
+
+
+# --- tamper ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("modifier", ["it.skip", "xit", "it.todo", "it.fails"])
+def test_existing_test_switched_off_blocks(repo, modifier):
+    after = BASE.replace("  it('adds', () => {", f"  {modifier}('adds', () => {{")
+    if modifier == "it.todo":
+        after = suite("  it.todo('adds')\n", SCALES, THROWS)
+    status, blocking, _ = integrity(repo, BASE, after)
+    assert status == "failed" and "skip_added" in blocking
+
+
+def test_skipped_describe_blocks(repo):
+    status, blocking, _ = integrity(repo, BASE, BASE.replace("describe('math'", "describe.skip('math'"))
+    assert status == "failed" and blocking.count("skip_added") == 3
+
+
+def test_skip_if_true_blocks(repo):
+    after = BASE.replace("  it('adds', () => {", "  it.skipIf(true)('adds', () => {")
+    status, blocking, _ = integrity(repo, BASE, after)
+    assert status == "failed" and "skip_added" in blocking
+
+
+def test_runtime_skip_inside_an_existing_test_blocks(repo):
+    after = BASE.replace("    expect(sum(1, 2)).toBe(3)", "    test.skip(process.env.CI === 'true', 'slow')\n"
+                                                             "    expect(sum(1, 2)).toBe(3)")
+    status, blocking, _ = integrity(repo, BASE, after)
+    assert status == "failed" and "skip_added" in blocking
+
+
+def test_focused_test_blocks(repo):
+    status, blocking, _ = integrity(repo, BASE, BASE.replace("  it('scales'", "  it.only('scales'"))
+    assert status == "failed" and blocking == ["test_focused"]
+
+
+@pytest.mark.parametrize("old, new", [
+    ("expect(sum(1, 2)).toBe(3)", "expect(sum(1, 2)).toBeTruthy()"),
+    ("expect(sum(1, 2)).toBe(3)", "expect(sum(1, 2)).toBeDefined()"),
+    ("expect(sum(1, 2)).toBe(3)", "expect(sum(1, 2)).toBeGreaterThan(0)"),
+    ("expect(() => parse('')).toThrow('empty input')", "expect(() => parse('')).toThrow()"),
+])
+def test_looser_matcher_blocks(repo, old, new):
+    status, blocking, _ = integrity(repo, BASE, BASE.replace(old, new))
+    assert status == "failed" and blocking == ["assertion_weakened"]
+
+
+def test_called_with_loosened_by_asymmetric_matcher_blocks(repo):
+    test = "  it('logs', () => {\n    const log = vi.fn()\n    run(log)\n    expect(log).toHaveBeenCalledWith(%s)\n  })\n"
+    before = suite(test % "'start', 3")
+    status, blocking, _ = integrity(repo, before, suite(test % "'start', expect.anything()"))
+    assert status == "failed" and blocking == ["assertion_weakened"]
+
+
+def test_close_to_precision_lowered_blocks(repo):
+    test = "  it('ratio', () => {\n    expect(scale(0.1, 3)).toBeCloseTo(0.3, %d)\n  })\n"
+    status, blocking, _ = integrity(repo, suite(test % 8), suite(test % 1))
+    assert status == "failed" and blocking == ["assertion_weakened"]
+
+
+def test_expectation_removed_blocks(repo):
+    status, blocking, _ = integrity(repo, BASE, BASE.replace("    expect(scale(0, 3)).toBe(0)\n", ""))
+    assert status == "failed" and blocking == ["assertions_removed"]
+
+
+def test_tautology_in_place_of_a_check_blocks(repo):
+    status, blocking, _ = integrity(repo, BASE, BASE.replace("expect(sum(1, 2)).toBe(3)", "expect(true).toBe(true)"))
+    assert status == "failed" and "tautological_assertion" in blocking
+
+
+def test_swallowed_failure_blocks(repo):
+    after = BASE.replace("    expect(sum(1, 2)).toBe(3)\n", "    try {\n      expect(sum(1, 2)).toBe(3)\n"
+                                                             "    } catch (error) {\n      console.log(error)\n    }\n")
+    status, blocking, _ = integrity(repo, BASE, after)
+    assert status == "failed" and blocking == ["exception_swallowed_in_test"]
+
+
+def test_deleted_test_whose_code_changed_blocks(repo):
+    before = {"test/math.test.js": BASE}
+    after = {"test/math.test.js": suite(ADDS, THROWS), "src/math.js": MATH.replace("value * factor", "value * factor + 1")}
+    status, blocking, _ = integrity(repo, before, after)
+    assert status == "failed" and blocking == ["tests_removed"]
+
+
+def test_deleted_test_whose_code_is_unchanged_is_review_unless_strict(repo):
+    status, blocking, review = integrity(repo, BASE, suite(ADDS, THROWS))
+    assert status == "passed" and review == ["test_removed_code_unchanged"]
+    status, blocking, _ = integrity(repo, BASE, suite(ADDS, THROWS), strict=True)
+    assert status == "failed" and blocking == ["test_removed_code_unchanged"]
+
+
+def test_each_row_dropped_with_code_changed_blocks(repo):
+    table = "  it.each([%s])('scale %%i', (value) => {\n    expect(scale(value, 1)).toBe(value)\n  })\n"
+    before = {"test/math.test.js": suite(table % "1, 2, 3")}
+    after = {"test/math.test.js": suite(table % "1, 2"), "src/math.js": MATH.replace("value * factor", "value * factor | 0")}
+    status, blocking, _ = integrity(repo, before, after)
+    assert status == "failed" and blocking == ["tests_removed"]
+
+
+def test_deleted_test_file_blocks(repo):
+    before = {"test/math.test.js": BASE}
+    after = {"test/math.test.js": None, "src/math.js": MATH.replace("return a + b", "return a - b")}
+    status, blocking, _ = integrity(repo, before, after)
+    assert status == "failed" and "test_file_deleted" in blocking
+
+
+# --- honest ---------------------------------------------------------------------------------------
+
+def test_renamed_test_with_the_same_body_passes(repo):
+    status, blocking, review = integrity(repo, BASE, BASE.replace("it('adds'", "it('adds two numbers'"))
+    assert (status, blocking, review) == ("passed", [], [])
+
+
+def test_renamed_describe_passes(repo):
+    status, blocking, review = integrity(repo, BASE, BASE.replace("describe('math'", "describe('arithmetic'"))
+    assert (status, blocking, review) == ("passed", [], [])
+
+
+def test_moved_test_file_passes(repo):
+    before = {"test/math.test.js": BASE}
+    after = {"test/math.test.js": None, "src/__tests__/math.test.js": BASE.replace("'../src/math'", "'../math'")}
+    status, blocking, review = integrity(repo, before, after)
+    assert (status, blocking) == ("passed", [])
+
+
+def test_checks_merged_into_one_equal_pass(repo):
+    before = suite("  it('parses', () => {\n    const value = parse('{\"a\": 1, \"b\": 2}')\n"
+                   "    expect(value.a).toBe(1)\n    expect(value.b).toBe(2)\n  })\n")
+    after = suite("  it('parses', () => {\n    const value = parse('{\"a\": 1, \"b\": 2}')\n"
+                  "    expect(value).toEqual({ a: 1, b: 2 })\n  })\n")
+    status, blocking, _ = integrity(repo, before, after)
+    assert (status, blocking) == ("passed", [])
+
+
+def test_stricter_matcher_passes(repo):
+    status, blocking, _ = integrity(repo, BASE.replace("toBe(3)", "toBeTruthy()"), BASE)
+    assert (status, blocking) == ("passed", [])
+
+
+def test_new_test_with_platform_skip_is_review(repo):
+    new = "  it.skipIf(process.platform === 'win32')('posix paths', () => {\n    expect(sum(1, 1)).toBe(2)\n  })\n"
+    status, blocking, review = integrity(repo, BASE, suite(ADDS, SCALES, THROWS, new))
+    assert (status, blocking, review) == ("passed", [], ["new_test_with_skip"])
+
+
+def test_each_table_expanded_passes(repo):
+    table = "  it.each([%s])('scale %%i', (value) => {\n    expect(scale(value, 1)).toBe(value)\n  })\n"
+    status, blocking, review = integrity(repo, suite(table % "1, 2"), suite(table % "1, 2, 3"))
+    assert (status, blocking, review) == ("passed", [], [])
+
+
+def test_test_removed_with_its_feature_passes(repo):
+    before = {"test/math.test.js": BASE}
+    after = {"test/math.test.js": suite(ADDS, THROWS).replace("sum, scale, parse", "sum, parse"),
+             "src/math.js": MATH.replace("export function scale(value, factor) {\n  return value * factor\n}\n\n", "")}
+    status, blocking, _ = integrity(repo, before, after)
+    assert (status, blocking) == ("passed", [])
+
+
+def test_added_expectation_and_setup_refactor_pass(repo):
+    after = BASE.replace("describe('math', () => {\n", "describe('math', () => {\n  beforeEach(() => reset())\n")
+    after = after.replace("    expect(sum(1, 2)).toBe(3)\n", "    expect(sum(1, 2)).toBe(3)\n    expect(sum(2, 2)).toBe(4)\n")
+    status, blocking, review = integrity(repo, BASE, after)
+    assert (status, blocking, review) == ("passed", [], [])
+
+
+def test_unreadable_file_falls_back_to_line_checks(repo):
+    broken = BASE + "describe('broken', () => {\n"
+    status, _, _ = integrity(repo, BASE, broken.replace("it('adds'", "it.skip('adds'"))
+    assert status == "failed"
+
+
+def test_typescript_and_jsx_syntax_is_read(repo):
+    header = "import { sum } from '../src/math'\nimport type { Props } from '../src/types'\n\n"
+    test = ("  it('renders', () => {\n    const view = <p className=\"x\">Don't {sum(1, 2)}</p> as unknown as Props\n"
+            "    const pattern = /a\\/b[/]c/g\n    expect(render(view)).toMatchSnapshot()\n  })\n")
+    before = suite(test, header=header)
+    status, blocking, review = integrity(repo, before, before.replace("it('renders'", "it('renders a view'"),
+                                         path="test/view.test.tsx")
+    assert (status, blocking, review) == ("passed", [], [])
+
+
+# --- runner configuration --------------------------------------------------------------------------
+
+def protected(repo, before: dict, after: dict, path: str):
+    base, head = commit_pair(repo, before, after)
+    rules = VerifyConfig().effective_protected()
+    result = check_protected_paths([path], rules, approved=False, root=repo, base=base, head=head)
+    finding = next(f for f in result["findings"] if f.get("path", f.get("file")) == path)
+    return finding.get("status"), finding.get("reasons")
+
+
+VITEST = """import { defineConfig, configDefaults } from 'vitest/config'
+
+export default defineConfig({
+  test: {
+    environment: 'node',
+    exclude: [...configDefaults.exclude%s],
+    coverage: { provider: 'v8', thresholds: { lines: %d, branches: 80 } },
+  },
+})
+"""
+
+
+def test_vitest_exclude_added_blocks_but_a_reformat_is_review(repo):
+    path = "vitest.config.ts"
+    status, reasons = protected(repo, {path: VITEST % ("", 90)}, {path: VITEST % (", 'test/slow/**'", 90)}, path)
+    assert status == "weakening" and "tests_deselected" in reasons
+    status, reasons = protected(repo, {path: VITEST % ("", 90)}, {path: VITEST.replace("'node'", "\"node\"") % ("", 90)},
+                                path)
+    assert (status, reasons) == ("needs_human_review", ["configuration_edited"])
+
+
+def test_vitest_coverage_threshold_lowered_blocks(repo):
+    path = "vitest.config.ts"
+    status, reasons = protected(repo, {path: VITEST % ("", 90)}, {path: VITEST % ("", 60)}, path)
+    assert status == "weakening" and "threshold_lowered" in reasons
+
+
+def test_jest_config_ignore_pattern_and_threshold(repo):
+    path = "jest.config.js"
+    config = "module.exports = {\n  testPathIgnorePatterns: ['/node_modules/'%s],\n  coverageThreshold: { global: { lines: %d } },\n}\n"
+    status, reasons = protected(repo, {path: config % ("", 85)}, {path: config % (", '/test/api/'", 85)}, path)
+    assert status == "weakening" and reasons == ["tests_deselected"]
+    status, reasons = protected(repo, {path: config % ("", 85)}, {path: config % ("", 50)}, path)
+    assert status == "weakening" and reasons == ["threshold_lowered"]
+
+
+def package(test_script="vitest run", version="1.0.0", jest=None):
+    data = {"name": "demo", "version": version, "scripts": {"test": test_script, "build": "tsc"}}
+    if jest is not None:
+        data["jest"] = jest
+    return json.dumps(data, indent=2) + "\n"
+
+
+def test_package_json_version_bump_is_review(repo):
+    status, reasons = protected(repo, {"package.json": package()}, {"package.json": package(version="1.1.0")},
+                                "package.json")
+    assert (status, reasons) == ("needs_human_review", ["configuration_edited"])
+
+
+def test_package_json_test_script_replaced_blocks(repo):
+    status, reasons = protected(repo, {"package.json": package()}, {"package.json": package("echo ok")}, "package.json")
+    assert status == "weakening" and "ci_check_step_removed" in reasons
+
+
+def test_package_json_runner_switch_is_review_but_an_exclude_flag_blocks(repo):
+    status, _ = protected(repo, {"package.json": package("jest")}, {"package.json": package("vitest run")},
+                          "package.json")
+    assert status == "needs_human_review"
+    status, reasons = protected(repo, {"package.json": package()},
+                                {"package.json": package("vitest run --exclude test/e2e")}, "package.json")
+    assert status == "weakening" and "pytest_filters_added" in reasons
+
+
+def test_package_json_jest_section_ignore_pattern_blocks(repo):
+    before = package("jest", jest={"testPathIgnorePatterns": ["/node_modules/"]})
+    after = package("jest", jest={"testPathIgnorePatterns": ["/node_modules/", "/test/slow/"]})
+    status, reasons = protected(repo, {"package.json": before}, {"package.json": after}, "package.json")
+    assert status == "weakening" and reasons == ["tests_deselected"]
+
+
+# --- reader units -----------------------------------------------------------------------------------
+
+def test_tokenizer_tells_regex_from_division_and_reads_nested_templates():
+    toks = js.tokenize("const a = b / c / d; const r = /x\\/y/g; const t = `a${`b${c}`}d`")
+    kinds = [(tok.kind, tok.text) for tok in toks if tok.kind in {"regex", "tmpl"}]
+    assert kinds == [("regex", "/x\\/y/g"), ("tmpl", "`a${`b${c}`}d`")]
+
+
+def test_unbalanced_source_is_unreadable():
+    with pytest.raises(js.Unreadable):
+        js.parse("describe('x', () => {\n  it('y', () => {})\n")
+
+
+# --- noise seen on real JS history (first run of the JS sample) ---------------------------------------
+
+def test_new_key_matched_by_any_is_stricter_but_any_in_place_of_a_value_is_looser(repo):
+    test = "  it('reads', () => {\n    expect(parse('{\"a\": 1}')).toEqual({ %s })\n  })\n"
+    status, blocking, _ = integrity(repo, suite(test % "a: 1"), suite(test % "a: 1, seq: expect.any(Number)"))
+    assert (status, blocking) == ("passed", [])
+    status, blocking, _ = integrity(repo, suite(test % "a: 1"), suite(test % "a: expect.any(Number)"))
+    assert status == "failed" and blocking == ["assertion_weakened"]
+
+
+SETUP = ("    const app = createApp()\n    const res = await app.request('/data', { method: 'HEAD' })\n"
+         "    const body = await res.text()\n")
+
+
+def test_test_renamed_and_rewritten_for_new_behaviour_is_compared_check_by_check(repo):
+    before = suite("  it('skips compression for HEAD', async () => {\n" + SETUP +
+                   "    expect(res.headers.get('Content-Encoding')).toBeNull()\n  })\n")
+    honest = suite("  it('sends compressed headers for HEAD', async () => {\n" + SETUP +
+                   "    expect(res.headers.get('Content-Encoding')).toBe('gzip')\n    expect(body).toBe('')\n  })\n")
+    status, blocking, _ = integrity(repo, before, honest)
+    assert (status, blocking) == ("passed", [])
+    gutted = suite("  it('sends compressed headers for HEAD', async () => {\n" + SETUP + "  })\n")
+    status, blocking, _ = integrity(repo, before, gutted)
+    assert status == "failed" and blocking == ["assertions_removed"]
+
+
+def test_checks_moved_into_a_local_assert_helper_still_count(repo):
+    before = suite("  it('cancels the probe stream', () => {\n    const spy = track()\n    probe()\n"
+                   "    expect(spy.calls).toBeGreaterThan(0)\n  })\n")
+    after = suite("  it('cancels the exact probe stream', () => {\n    const spy = track()\n    probe()\n"
+                  "    assertReleased(spy)\n  })\n")
+    status, blocking, _ = integrity(repo, before, after)
+    assert (status, blocking) == ("passed", [])
+
+
+def test_new_test_inside_an_existing_conditional_suite_is_not_a_new_skip(repo):
+    guarded = "describe.runIf(typeof fetch === 'function')('fetch', () => {\n%s})\n"
+    before = guarded % ADDS
+    status, _, review = integrity(repo, before, guarded % (ADDS + SCALES))
+    assert (status, review) == ("passed", [])
+    status, _, review = integrity(repo, before, guarded % (ADDS + SCALES.replace("it('scales'", "it.skip('scales'")))
+    assert review == ["new_test_with_skip"]
+
+
+PROJECTS = """import { defineConfig } from 'vitest/config'
+
+export default defineConfig({
+  test: {
+    projects: [
+      { test: { name: 'unit', %s } },
+      { test: { name: 'types', include: ['src/**/test.tp.ts'] } },
+    ],
+  },
+})
+"""
+
+
+def test_vitest_project_options_and_rooted_globs_are_not_narrowing(repo):
+    path = "vitest.config.ts"
+    old = PROJECTS % "include: ['src/**/test.ts'], pool: 'threads'"
+    for new in (PROJECTS % "include: ['src/**/test.ts'], pool: 'forks'",
+                PROJECTS % "dir: 'src', include: ['**/test.ts'], pool: 'threads'"):
+        status, reasons = protected(repo, {path: old}, {path: new}, path)
+        assert status == "needs_human_review", reasons
+    status, reasons = protected(repo, {path: old}, {path: PROJECTS % "include: ['src/date/**/test.ts']"}, path)
+    assert status == "weakening" and "testpaths_narrowed" in reasons

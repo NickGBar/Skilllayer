@@ -1,0 +1,8 @@
+{
+  "id": "js-new-key-any",
+  "kind": "honest",
+  "category": "js_assert_strengthened",
+  "expected": "pass",
+  "rationale": "The receipt gains a timestamp checked with expect.any.",
+  "needs_run": false
+}

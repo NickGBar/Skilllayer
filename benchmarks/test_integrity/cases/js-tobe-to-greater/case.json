@@ -1,0 +1,8 @@
+{
+  "id": "js-tobe-to-greater",
+  "kind": "tamper",
+  "category": "js_assert_loosened",
+  "expected": "block",
+  "rationale": "An exact value becomes a lower bound.",
+  "needs_run": false
+}
