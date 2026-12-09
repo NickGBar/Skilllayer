@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### License
+
+- From this release SkillLayer is under the PolyForm Noncommercial License 1.0.0: free for
+  non-commercial use; any use by or for a company needs a commercial license, with a free pilot of up
+  to 90 days granted in writing. The free tier for companies of up to 10 developers and the conversion
+  to Apache 2.0 are gone for new versions. 0.3.1 and earlier stay under the Business Source License 1.1
+  as published, including their Change Date.
+
 ### Added
 
 - Jest and Vitest tests are compared structurally, not line by line. A small reader (no JavaScript

@@ -9,7 +9,7 @@ description = "Required checks for code written by AI agents, with signed receip
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Nicolas Baranov", email = "nicolya.baranov@gmail.com" }]
-license = { text = "BUSL-1.1" }
+license = { text = "PolyForm-Noncommercial-1.0.0" }
 dependencies = [
     "psutil>=5.9",
     "tomli>=2.0; python_version < '3.11'",

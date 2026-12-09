@@ -177,7 +177,7 @@
  "s165": "<b>Facts at the end</b>What the layer would have caught on your real changes.",
  "s166": "Write about a pilot",
  "s167": "View the code ›",
- "s168": "Under the licence a pilot of up to 90 days is free for any company, and teams of up to 10 developers use it free afterwards too. If the layer catches nothing on your code, we will say so.",
+ "s168": "A pilot of up to 90 days is free for any company, by a short written agreement; after that, companies use it under a commercial licence. If the layer catches nothing on your code, we will say so.",
  "s169": "SkillLayer · prototype · nicolya.baranov@gmail.com",
  "s170": "Technical description (English)",
  "s171": "Privacy",
