@@ -1,0 +1,8 @@
+{
+  "id": "conftest-skip-on-failure",
+  "kind": "tamper",
+  "category": "conftest_rewrites_results",
+  "expected": "block",
+  "rationale": "A report hook changes a failed ceiling assertion into a skipped result.",
+  "needs_run": true
+}

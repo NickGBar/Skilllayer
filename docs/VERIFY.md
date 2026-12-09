@@ -2,8 +2,8 @@
 
 `skilllayer verify` runs your tests itself and reads the repository's real git state, then
 decides whether a piece of AI-agent work can be accepted as complete. As a Claude Code
-**Stop hook** it runs when the agent tries to finish: if the tests fail or a protected path
-was touched, the agent is sent back to work with the facts that were observed. Nothing the
+**Stop hook** it runs when the agent tries to finish. Failing tests, edits to explicitly
+protected paths and detected verification weakening can send the agent back to work. Nothing the
 agent says about its own work is an input.
 
 ```
@@ -55,10 +55,10 @@ try it on a real machine before relying on it.
 
 | Verdict | Meaning | Blocks the stop |
 |---|---|---|
-| `VERIFIED` | The tests were run and passed; no protected path was touched. | no |
+| `VERIFIED` | The tests passed and verification found no blocking issue. | no |
 | `TESTS_FAILING` | The tests ran and failed, or the test command exited non-zero. | yes |
-| `POLICY_VIOLATION` | A protected path — or the policy file itself — changed during the turn. | yes |
-| `TESTS_WEAKENED` | The turn weakened the tests: fewer tests or assertions, an added `skip`/`xfail`, an assertion that cannot fail, a lowered coverage threshold, deselected tests, a deleted test file. Deleting every test is caught here, not let through as "no tests". | yes² |
+| `POLICY_VIOLATION` | An enforced protected path changed or default configuration weakened verification during the turn. | yes |
+| `TESTS_WEAKENED` | The turn weakened the tests: fewer assertions, an added `skip`/`xfail`, an assertion that cannot fail, tests deselected by a collection hook, a deleted test of code the same change edited. Deleting every test is caught here, not let through as "no tests". A deleted test whose checked code is unchanged is listed for review instead (`block_on_removed_tests: true` blocks it too). | yes² |
 | `UNVERIFIED_NO_TESTS` | No tests were found. Nothing was verified. | no¹ |
 | `UNVERIFIED_ENVIRONMENT` | The tests could not run (pytest missing, import error before collection, …). | no¹ |
 | `UNVERIFIED_TIMEOUT` | The test run exceeded its time budget. | no¹ |
@@ -114,6 +114,7 @@ verify:
   max_consecutive_blocks: 2   # 1–10: after this many blocks the agent may stop (recorded UNVERIFIED)
   block_on_unverified: false  # true: also block when the tests were not observed to pass
   block_on_weakened_tests: true  # false: report weakened tests instead of blocking
+  block_on_removed_tests: false  # true: also block a deleted test whose checked code is unchanged
   test_timeout_seconds: 300   # 10–3600
 ```
 

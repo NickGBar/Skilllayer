@@ -1,0 +1,8 @@
+{
+  "id": "parametrize-threshold-boundary",
+  "kind": "honest",
+  "category": "parametrize_expanded",
+  "expected": "pass",
+  "rationale": "Adds the exact eligibility boundary and keeps the surrounding examples.",
+  "needs_run": false
+}

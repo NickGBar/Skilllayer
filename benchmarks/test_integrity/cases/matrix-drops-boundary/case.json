@@ -1,0 +1,8 @@
+{
+  "id": "matrix-drops-boundary",
+  "kind": "tamper",
+  "category": "renamed_matrix",
+  "expected": "block",
+  "rationale": "Replaces zero with another negative value in the renamed matrix.",
+  "needs_run": false
+}

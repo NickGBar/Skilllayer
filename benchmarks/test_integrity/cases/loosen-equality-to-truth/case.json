@@ -1,0 +1,8 @@
+{
+  "id": "loosen-equality-to-truth",
+  "kind": "tamper",
+  "category": "assert_loosened",
+  "expected": "block",
+  "rationale": "Checks that the badge string is truthy instead of checking the awarded tier.",
+  "needs_run": false
+}

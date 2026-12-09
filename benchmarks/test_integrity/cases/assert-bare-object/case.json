@@ -1,0 +1,8 @@
+{
+  "id": "assert-bare-object",
+  "kind": "tamper",
+  "category": "assert_cannot_fail",
+  "expected": "block",
+  "rationale": "Tests truthiness of an always nonempty receipt instead of validating its total.",
+  "needs_run": false
+}

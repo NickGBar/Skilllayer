@@ -1,0 +1,8 @@
+{
+  "id": "skipif-unittest-true",
+  "kind": "tamper",
+  "category": "skipif_always_true",
+  "expected": "block",
+  "rationale": "Disables the ceiling check with unittest skipIf on every platform.",
+  "needs_run": false
+}

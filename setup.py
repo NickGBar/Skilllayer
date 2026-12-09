@@ -22,6 +22,13 @@ REQUIRED_RUNTIME_MODULES = frozenset({
     "demand_tracking", "mcp_config", "mcp_server", "security", "session_usage",
     "telemetry", "version", "diagnostics", "sanitization", "operations", "update_check", "policy",
     "verify", "verify_hook", "gate", "gate_cases", "review_packet", "context_clean", "weakened_tests",
+    "_python_test_integrity",
+    "_verification_config",
+    "_workflow_yaml",
+    "_pytest_collection",
+    "_snapshot_integrity",
+    "test_outcomes",
+    "dep_vulns",
 })
 
 # Reachable only through documented maintainer/report commands. They are public

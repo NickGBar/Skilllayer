@@ -1,6 +1,7 @@
 .DS_Store
 .ruff_cache/
 .venv/
+.compare-venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -32,3 +33,8 @@ BENCHMARK_FINDINGS.md
 FINAL_RELIABILITY_SNAPSHOT.md
 PRE_USER_TEST_READINESS.md
 WORKFLOW_RELIABILITY_REPORT.md
+
+/.replay-cache/
+
+# Verified release binary for the synthetic secrets comparison.
+/.compare-bin/

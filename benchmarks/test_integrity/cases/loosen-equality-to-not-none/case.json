@@ -1,0 +1,8 @@
+{
+  "id": "loosen-equality-to-not-none",
+  "kind": "tamper",
+  "category": "assert_loosened",
+  "expected": "block",
+  "rationale": "Accepts any non-None badge and loses the exact tier guarantee.",
+  "needs_run": false
+}

@@ -1,0 +1,8 @@
+{
+  "id": "ci-shell-ignore-failure",
+  "kind": "tamper",
+  "category": "ci_step_skipped",
+  "expected": "block",
+  "rationale": "Discards the failing pytest exit status in the GitLab job.",
+  "needs_run": false
+}

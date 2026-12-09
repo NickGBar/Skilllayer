@@ -16,9 +16,9 @@ The change set is `merge-base(base, head)..head`; `head` must be the checked-out
 | Check | Fails (blocks) when | Not verified when |
 | --- | --- | --- |
 | `tests` | the tests fail when the gate runs them, and still fail when the failures are re-run (`--flaky-reruns`, default 2) | no tests found, environment error, timeout, the checkout is not exactly `head`, or the failures passed on re-run — flaky or order-dependent, which is not a pass unless the caller passes `--accept-flaky` (recorded) |
-| `protected_paths` | a path protected by the policy **at the base commit** changed | — |
+| `protected_paths` | an explicit protected path, policy file or agent instruction changed, a conftest result or collection hook was added or changed, or a parsed default configuration weakened verification | — |
 | `secrets` | a commit in the range adds a critical or high-severity secret pattern outside test fixtures — even if a later commit deletes it, since history reaches the remote | the history is unavailable or too large to scan |
-| `test_integrity` | the change set weakens the suite: fewer test functions or assertions overall, a `skip`/`xfail` added, an assertion that cannot fail (`assert True`), a lowered coverage threshold, tests deselected in the runner or CI configuration, a test file deleted — unless the caller passes `--approve-test-changes` | the diff is unavailable or too large |
+| `test_integrity` | the change set weakens the suite: fewer test functions or assertions overall, a `skip`/`xfail` added, an assertion that cannot fail (`assert True`), a collection hook deselects tests, or a test file is deleted — unless the caller passes `--approve-test-changes` | the diff is unavailable or too large |
 | `agent_scope` | the change's author is an agent account in the base policy's `agent_scopes`, and a changed path is outside that account's scope — unless `--approve-scope` | `agent_scopes` is set but the caller did not pass `--author` |
 | `check:<name>` | a required command (`--check name=command`) exits non-zero | the command is missing, cannot run, or times out |
 

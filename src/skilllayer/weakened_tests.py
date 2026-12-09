@@ -1,21 +1,23 @@
-"""Detect a change set that makes the test suite weaker — the shortcut agents take to go green.
+"""Detect test removals and weaker assertions without running repository code.
 
-An agent told to make failing tests pass can edit the code, or it can edit the tests: delete the
-failing assertion, mark the test skipped, assert ``True``, lower the coverage threshold, or
-deselect the test in the runner's configuration. CI runs whatever suite is left and reports
-green; secret scanners and SAST do not look at tests at all. This module reads the net diff and
-counts what the change set took away from the suite.
-
-Every signal is deterministic and line-based — no model judges intent. Moving a test between
-files is not a weakening (totals are counted across the whole change set), but a refactor that
-genuinely deletes tests is reported, because whether that is legitimate is a person's call.
+The gate compares Python source at the two revisions. Diff lines provide report
+counts, runner configuration checks, and a fallback for unsupported syntax.
 """
 from __future__ import annotations
 
+import ast
 import re
+import tokenize
+from collections import Counter, defaultdict
+from functools import cache
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .verify import _git, _is_internal, _safe_line, is_test_path
+from ._pytest_collection import PytestCollection, pytest_collection
+from ._python_test_integrity import compare_module_controls, compare_tests, fixture_import, movable_fixture
+from ._snapshot_integrity import snapshot_findings
+from .policy import DEFAULT_PROTECTED_GROUPS
+from .verify import _git, _is_internal, _matches_protected_rule, _safe_line, show_committed_file
 
 _MAX_DIFF_CHARS = 5_000_000
 
@@ -37,11 +39,8 @@ _TAUTOLOGY = re.compile(
 
 # Runner and coverage configuration: where a threshold or a deselection weakens the suite
 # without touching a test file.
-_CONFIG_FILES = re.compile(
-    r"(?:^|/)(?:pyproject\.toml|setup\.cfg|\.coveragerc|pytest\.ini|tox\.ini|conftest\.py|package\.json"
-    r"|(?:jest|vitest)\.config\.[cm]?[jt]s(?:on)?|\.nycrc(?:\.json)?|codecov\.ya?ml"
-    r"|\.gitlab-ci\.ya?ml|\.github/workflows/[^/]+\.ya?ml)$"
-)
+_CONFIG_RULES = (*DEFAULT_PROTECTED_GROUPS["test_config"], *DEFAULT_PROTECTED_GROUPS["ci"],
+                 *DEFAULT_PROTECTED_GROUPS["coverage"])
 _THRESHOLD = re.compile(
     r"(fail[_-]under|cov-fail-under|coverageThreshold|branches|lines|functions|statements)"
     r"[\"']?\s*[:=]?\s*[\"']?(\d+(?:\.\d+)?)",
@@ -58,9 +57,26 @@ LABELS = {
     "tautological_assertion": "assertion that cannot fail",
     "tests_deselected": "tests deselected in configuration",
     "threshold_lowered": "threshold lowered",
-    "tests_removed": "fewer tests",
+    "tests_removed": "test removed",
+    "parameter_expectation_changed": "parameter case expectation changed",
+    "test_removed_with_feature": "test removed with feature",
+    "test_removed_code_unchanged": "test removed (the code it checked is unchanged)",
+    "assertion_weakened": "assertion weakened",
+    "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
+    "assertion_rewritten": "assertion rewritten",
+    "parameter_ids_rewritten": "parameter IDs rewritten",
+    "test_scope_rewritten": "test scope rewritten",
+    "skip_reason_rewritten": "skip reason rewritten",
+    "new_test_with_skip": "new test has a skip or xfail",
+    "application_exception_handler_changed": "exception handler changed in code exercised by test",
     "test_file_deleted": "test file deleted",
+    "snapshot_rewritten_with_code": "snapshot rewritten with code",
+    "needs_human_review": "needs human review",
+    "tokens_removed": "expected output lost tokens",
+    "tokens_reordered": "expected output reordered tokens",
+    "output_changed": "expected output changed",
+    "content_unavailable_or_unsupported": "snapshot content could not be compared",
 }
 
 
@@ -69,13 +85,25 @@ def describe(item: dict[str, Any]) -> str:
     where = item["file"] + (f":{item['line']}" if item.get("line") else "")
     by = f" by {item['count']}" if item.get("count") else ""
     detail = f" ({item['detail']})" if item.get("detail") else ""
+    if item.get("status") == "needs_human_review":
+        detail = f" ({LABELS['needs_human_review']}{', ' + item['detail'] if item.get('detail') else ''})"
+    if item["kind"] == "snapshot_rewritten_with_code":
+        reason = LABELS[item["reason"]]
+        detail = f" ({reason})"
+        if item["status"] == "needs_human_review":
+            detail = f" ({reason}, needs human review)"
     return f"{LABELS.get(item['kind'], item['kind'])}{by} — {where}{detail}"
+
+
+def is_weakening(item: dict[str, Any]) -> bool:
+    return item["kind"] != "test_removed_with_feature" and item.get("status") != "needs_human_review"
 
 
 def _diff(root, base: str, head: str | None) -> str | None:
     """``base..head``, or ``base`` against the working tree when ``head`` is None."""
     refs = [base] if head is None else [base, head]
-    proc = _git(root, "-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", *refs, timeout=120)
+    proc = _git(root, "-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff",
+                *refs, timeout=120, errors="replace")
     if proc is None or proc.returncode != 0:
         return None
     return proc.stdout
@@ -113,44 +141,121 @@ def _iter_changes(diff: str):
             old_no += 1
 
 
-def _finding(kind: str, path: str, line: int | None = None, detail: str | None = None) -> dict[str, Any]:
+def _finding(kind: str, path: str, line: int | None = None, detail: str | None = None,
+             count: int | None = None) -> dict[str, Any]:
     item: dict[str, Any] = {"kind": kind, "file": _safe_line(path, 200) or "(path withheld)"}
     if line is not None:
         item["line"] = line
     if detail:
         item["detail"] = _safe_line(detail, 160) or "(withheld)"
+    if count:
+        item["count"] = count
     return item
 
 
+_DECLARATION = re.compile(
+    r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(|^\s*(?:it|test)\s*\(\s*(['\"`])(.*?)\2"
+)
+
+
+def _line_key(line: str) -> str:
+    try:
+        return ast.dump(ast.parse(line.strip().removeprefix("@")))
+    except SyntaxError:
+        return line.strip()
+
+
+def _diff_findings(changes, deleted_paths, covered, test_file):
+    """Compare changed declarations when only a patch or non-Python source is available."""
+    blocks = defaultdict(list)
+    current = {}
+    assertions = defaultdict(list)
+    for path, sign, line, source in changes:
+        if not test_file(path) or path in covered:
+            continue
+        scope = path, sign
+        match = _DECLARATION.search(source)
+        if match:
+            name = match[1] or match[3]
+            current[scope] = name, line, []
+            blocks[path, name, sign].append(current[scope])
+        elif scope in current:
+            current[scope][2].append(_line_key(source))
+        if _ASSERTION.search(source):
+            assertions[path, sign].append((line, _line_key(source), current.get(scope)))
+
+    added = Counter()
+    removed = []
+    for (path, name, sign), items in blocks.items():
+        unmatched = items[len(blocks.get((path, name, "+" if sign == "-" else "-"), [])):]
+        for block in unmatched:
+            fingerprint = tuple(part for part in block[2] if part)
+            if sign == "+" and fingerprint:
+                added[fingerprint] += 1
+            elif sign == "-":
+                removed.append((path, block, fingerprint))
+    surviving_deletions = set()
+    for path, (name, line, _), fingerprint in removed:
+        if added[fingerprint]:
+            added[fingerprint] -= 1
+        else:
+            yield _finding("tests_removed", path, line, name)
+            surviving_deletions.add(path)
+    for path in deleted_paths or []:
+        if path in surviving_deletions:
+            yield _finding("test_file_deleted", path)
+    for path, sign in assertions:
+        if sign != "-":
+            continue
+        kept = Counter((source, block[0] if block else None) for _, source, block in assertions.get((path, "+"), []))
+        for line, source, block in assertions[path, sign]:
+            if block and (path, block[0], "+") not in blocks:
+                continue
+            key = source, block[0] if block else None
+            if kept[key]:
+                kept[key] -= 1
+            else:
+                yield _finding("assertions_removed", path, line)
+
+
 def analyze_diff(diff: str, *, deleted_paths: list[str] | None = None) -> dict[str, Any]:
-    """Count what the diff takes away from the test suite. Pure function of the diff text."""
+    """Inspect a patch. Python skip and deselection checks need complete source."""
+    result = _analyze_diff(diff, deleted_paths=deleted_paths)
+    result["findings"] = result["findings"][:50]
+    return result
+
+
+def _analyze_diff(diff, *, deleted_paths=None, covered=frozenset(), data_paths=frozenset(),
+                  collection=PytestCollection(), patch_config=True):
     counts = {"test_functions": [0, 0], "assertions": [0, 0], "skips": [0, 0]}  # [added, removed]
     findings: list[dict[str, Any]] = []
     thresholds: dict[tuple[str, str], dict[str, float]] = {}
-    first_removed: dict[str, tuple[str, int]] = {}  # kind -> where the first removal was
+    removed_skips: Counter[tuple[str, str]] = Counter()
     added_lines: dict[str, list[tuple[int, str]]] = {}  # test file -> its added lines, in order
     added_skips: list[tuple[str, int]] = []  # (test file, index into added_lines)
-    for path, sign, line_no, text in _iter_changes(diff):
+    changes = [change for change in _iter_changes(diff) if change[0] not in data_paths]
+    test_file = cache(collection.test_file)
+    config_file = cache(collection.config_file)
+    for path, sign, line_no, text in changes:
         idx = 0 if sign == "+" else 1
-        if is_test_path(path):
-            if sign == "+":
+        python = path.endswith(".py")
+        if test_file(path):
+            if sign == "+" and not python:
                 added_lines.setdefault(path, []).append((line_no, text))
             if _TEST_FUNC.search(text):
                 counts["test_functions"][idx] += 1
-                if sign == "-":
-                    first_removed.setdefault("tests_removed", (path, line_no))
             if _ASSERTION.search(text):
                 counts["assertions"][idx] += 1
-                if sign == "-":
-                    first_removed.setdefault("assertions_removed", (path, line_no))
-            if _SKIP.search(text):
+            if not python and _SKIP.search(text):
                 counts["skips"][idx] += 1
                 if sign == "+":
                     added_skips.append((path, len(added_lines[path]) - 1))
-            if sign == "+" and _TAUTOLOGY.search(text):
+                else:
+                    removed_skips[path, _line_key(text)] += 1
+            if sign == "+" and path not in covered and _TAUTOLOGY.search(text):
                 findings.append(_finding("tautological_assertion", path, line_no, text.strip()))
-        if _CONFIG_FILES.search(path):
-            if sign == "+" and _DESELECT.search(text):
+        if patch_config and config_file(path) and any(_matches_protected_rule(path, rule) for rule in _CONFIG_RULES):
+            if not python and sign == "+" and _DESELECT.search(text):
                 findings.append(_finding("tests_deselected", path, line_no, text.strip()))
             for key, value in _THRESHOLD.findall(text):
                 slot = thresholds.setdefault((path, key.lower()), {})
@@ -158,15 +263,16 @@ def analyze_diff(diff: str, *, deleted_paths: list[str] | None = None) -> dict[s
     for (path, key), values in thresholds.items():
         if "old" in values and "new" in values and values["new"] < values["old"]:
             findings.append(_finding("threshold_lowered", path, None, f"{key}: {values['old']:g} → {values['new']:g}"))
-    # A skip on a test this change set adds (a new test that does not run on Windows, say) takes
-    # nothing away from the suite. Of the rest, only skips beyond those removed count: a
-    # reformat that removes and re-adds the same marker is not a weakening.
-    weakening_skips: list[tuple[str, int, str]] = []
+    # A skip on a new test takes nothing away from the suite. Ignore unchanged
+    # markers with cosmetic edits, using their path and normalized expression.
     for path, index in added_skips:
         line_no, text = added_lines[path][index]
-        # The def it decorates can sit far below: a multi-line skipif(...), a long parametrize
-        # list. Follow the unbroken block of added lines down to the first test function.
-        decorates_new_test, previous = False, line_no
+        key = path, _line_key(text)
+        if removed_skips[key]:
+            removed_skips[key] -= 1
+            continue
+        previous = line_no
+        decorates_new_test = False
         for number, later in added_lines[path][index + 1:index + 81]:
             if number != previous + 1:
                 break
@@ -174,39 +280,241 @@ def analyze_diff(diff: str, *, deleted_paths: list[str] | None = None) -> dict[s
             if _TEST_FUNC.search(later):
                 decorates_new_test = True
                 break
-        if decorates_new_test:
-            continue
-        weakening_skips.append((path, line_no, text))
-    if len(weakening_skips) > counts["skips"][1]:
-        findings.extend(_finding("skip_added", path, line_no, text.strip()) for path, line_no, text in weakening_skips)
-    # Net totals across the whole change set, so a test moved between files is not counted.
-    for kind, name in (("tests_removed", "test_functions"), ("assertions_removed", "assertions")):
-        added, removed = counts[name]
-        if removed > added:
-            path, line_no = first_removed[kind]
-            findings.append({**_finding(kind, path, line_no), "count": removed - added})
-    if counts["test_functions"][1] > counts["test_functions"][0]:
-        # A deleted test file counts only when the suite shrank: otherwise its tests moved.
-        for path in deleted_paths or []:
-            if is_test_path(path):
-                findings.append(_finding("test_file_deleted", path))
+        if not decorates_new_test:
+            findings.append(_finding("skip_added", path, line_no, text.strip()))
+    findings.extend(_diff_findings(changes, deleted_paths, covered, test_file))
     return {
         "counts": {name: {"added": pair[0], "removed": pair[1]} for name, pair in counts.items()},
-        "findings": findings[:50],
+        "findings": findings,
     }
 
 
-def check_test_integrity(root, base: str, head: str | None, *, deleted_paths: list[str] | None = None, approved: bool = False) -> dict[str, Any]:
-    """The gate check: failed when the change set weakens the suite, unless the caller approved it."""
-    diff = _diff(root, base, head)
-    if diff is None:
+def _source_changes(root: Path, base: str, head: str | None):
+    refs = [base] if head is None else [base, head]
+    proc = _git(root, "diff", "--name-status", "-z", "--no-renames", *refs)
+    if proc is None or proc.returncode:
+        return None
+    fields = proc.stdout.split("\0")
+    changes = {path: status for status, path in zip(fields[::2], fields[1::2])
+               if not _is_internal(path)}
+    if head is None:
+        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+        if untracked is None or untracked.returncode:
+            return None
+        changes.update({path: "A" for path in untracked.stdout.split("\0")
+                        if path and not _is_internal(path) and path not in changes})
+    return changes
+
+
+def _python_snapshot(root: Path, ref: str | None):
+    # Most imports are external. Avoid a git subprocess for every speculative
+    # module or package path while resolving test helpers.
+    paths = None
+    if ref is not None:
+        listing = _git(root, "ls-tree", "-r", "-z", "--name-only", ref)
+        if listing is not None and listing.returncode == 0:
+            paths = set(listing.stdout.split("\0"))
+    @cache
+    def load(path: str) -> ast.Module | None:
+        try:
+            if ref is None:
+                file = root / path
+                if not file.resolve().is_relative_to(root.resolve()) or not file.is_file() or file.is_symlink():
+                    return None
+                if file.stat().st_size > _MAX_DIFF_CHARS:
+                    return None
+                with tokenize.open(file) as stream:
+                    source = stream.read()
+            else:
+                if paths is not None and path not in paths:
+                    return None
+                source = show_committed_file(root, ref, path)
+            if source is not None and len(source) <= _MAX_DIFF_CHARS:
+                return ast.parse(source)
+        except (OSError, UnicodeError, SyntaxError, RuntimeError):
+            pass
+        return None
+
+    return load
+
+
+def _conftest_additions(before: ast.Module, after: ast.Module) -> list[str]:
+    """Return added fixtures only when the old statements survive in order."""
+    remaining = iter(ast.dump(node) for node in before.body)
+    expected = next(remaining, None)
+    imports, added_imports, used_imports = set(), set(), set()
+    names = {node.name for node in before.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    fixtures = []
+    for node in after.body:
+        key = ast.dump(node)
+        binding = fixture_import(node)
+        if key == expected:
+            expected = next(remaining, None)
+            if binding:
+                imports.add(binding)
+        elif binding and binding not in imports:
+            imports.add(binding)
+            added_imports.add(binding)
+        else:
+            decorator = movable_fixture(node)
+            if decorator not in imports or node.name in names:
+                return []
+            fixtures.append(key)
+            names.add(node.name)
+            used_imports.add(decorator)
+    return fixtures if expected is None and added_imports <= used_imports else []
+
+
+def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: set[str],
+                           collection: PytestCollection) -> set[str]:
+    changes = _source_changes(root, base, head)
+    if changes is None:
+        return set()
+    load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
+    empty = ast.Module(body=[], type_ignores=[])
+    removed = defaultdict(list)
+    for path, status in changes.items():
+        if (status not in {"M", "D"} or not path.endswith(".py") or not collection.test_file(path)
+                or PurePosixPath(path).name == "conftest.py"):
+            continue
+        before = load_before(path)
+        after = empty if status == "D" else load_after(path)
+        if before is None or after is None:
+            continue
+        surviving_names = {node.name for node in after.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        imports = set()
+        for node in before.body:
+            binding = fixture_import(node)
+            if binding:
+                imports.add(binding)
+            elif movable_fixture(node) in imports and node.name not in surviving_names:
+                removed[ast.dump(node)].append(PurePosixPath(path))
+
+    allowed = set()
+    for path in sorted(conftests, key=lambda name: (-name.count("/"), name)):
+        status = changes.get(path)
+        if status not in {"A", "M"}:
+            continue
+        before = empty if status == "A" else load_before(path)
+        after = load_after(path)
+        if before is None or after is None:
+            continue
+        fixtures = _conftest_additions(before, after)
+        parent = PurePosixPath(path).parent
+        matches = [(key, next((file for file in removed[key] if parent in file.parents), None)) for key in fixtures]
+        if matches and all(file is not None for _, file in matches):
+            allowed.add(path)
+            for key, file in matches:
+                removed[key].remove(file)
+    return allowed
+
+
+def _python_findings(root, base, head, changes, removed_with_feature, collection, case_moves):
+    from ._verification_config import ConfigSources
+
+    load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
+    before, after = {}, {}
+    before_conftests, after_conftests = {}, {}
+    covered = set()
+    for path, status in sorted(changes.items()):
+        conftest = PurePosixPath(path).name == "conftest.py" and collection.config_file(path)
+        if not conftest and not collection.test_file(path):
+            continue
+        old = load_before(path) if status != "A" else None
+        new = load_after(path) if status != "D" else None
+        if (old is None and status != "A") or (new is None and status != "D"):
+            continue
+        if not conftest:
+            covered.add(path)
+        if old is not None:
+            (before_conftests if conftest else before)[path] = old
+        if new is not None:
+            (after_conftests if conftest else after)[path] = new
+    # An unreadable module cannot establish that a feature was removed.
+    known_changes = {path for path, status in changes.items()
+                     if not collection.test_file(path) and (status == "D" or load_after(path) is not None)}
+    findings = []
+    deleted: dict[str, set[str]] = {}
+    matched_paths = set()
+    config = ConfigSources(root, base, head)
+    for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes,
+                                                        matched_paths, lambda: config.raised_python_floor, case_moves):
+        if kind == "parameter_expectation_changed":
+            detail = f"{name['test']}[{name['case_id']}] {name['parameter']}: {name['old_value']} → {name['new_value']}"
+            item = _finding(kind, path, line, detail)
+            item.update({key: _safe_line(value, 160) or "(withheld)" for key, value in name.items()})
+        else:
+            item = _finding(kind, path, line, name, count)
+        if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
+                    "new_test_with_skip", "application_exception_handler_changed"}:
+            item["status"] = "needs_human_review"
+        findings.append(item)
+        if kind == "test_removed_with_feature" and removed_with_feature is not None:
+            removed_with_feature.add((path, name))
+        if kind in ("tests_removed", "test_removed_code_unchanged") and changes[path] == "D":
+            deleted.setdefault(path, set()).add(kind)
+    findings.extend(_finding("test_file_deleted", path) for path in sorted(deleted))
+    controls, skip_counts = compare_module_controls(before | before_conftests, after | after_conftests)
+    for path, kind, node in controls:
+        if kind == "skip_reason_rewritten":
+            findings.append({**_finding(kind, path, node.lineno), "status": "needs_human_review"})
+        elif kind == "skip_added" and changes.get(path) == "A" and path in after and path not in matched_paths:
+            # A module mark on wholly new tests cannot skip a baseline test.
+            findings.append({**_finding("new_test_with_skip", path, node.lineno), "status": "needs_human_review"})
+        else:
+            findings.append(_finding(kind, path, node.lineno))
+    return findings, covered, skip_counts
+
+
+# Deleted tests whose checked code this diff left unchanged: review by default (verify.block_on_removed_tests).
+# A whole deleted test file always blocks: rare in honest history, and the way to delete every test.
+REMOVAL_KINDS = frozenset({"test_removed_code_unchanged"})
+
+
+def check_test_integrity(
+    root, base: str, head: str | None, *, deleted_paths: list[str] | None = None, approved: bool = False,
+    removed_with_feature: set[tuple[str, str]] | None = None, case_moves=None, block_removals: bool = False,
+) -> dict[str, Any]:
+    """The gate check: failed when the change set weakens the suite, unless the caller approved it.
+
+    block_removals=False (the default) lists a test deleted from the code for human review instead of
+    blocking: on real history most deletions are honest refactors. A deleted test that was collected
+    and passing still blocks through check_test_outcomes when the tests are run."""
+    changes = _source_changes(root, base, head)
+    if changes is None:
         return {"name": "test_integrity", "status": "not_verified", "reason": "diff_unavailable", "findings": []}
-    if len(diff) > _MAX_DIFF_CHARS:
-        return {"name": "test_integrity", "status": "not_verified", "reason": "diff_too_large", "findings": []}
-    result = analyze_diff(diff, deleted_paths=deleted_paths)
-    status = "failed" if result["findings"] and not approved else "passed"
+    collection = pytest_collection(root, base)
+    snapshots = dict(snapshot_findings(root, base, head, changes, collection))
+    diff = _diff(root, base, head)
+    if diff is None or len(diff) > _MAX_DIFF_CHARS:
+        return {
+            "name": "test_integrity", "status": "not_verified",
+            "reason": "diff_unavailable" if diff is None else "diff_too_large",
+            "findings": list(snapshots.values()),
+        }
+    python_changes = {path: status for path, status in changes.items() if path.endswith(".py")}
+    python_findings, covered, python_skips = _python_findings(
+        root, base, head, python_changes, removed_with_feature, collection, case_moves,
+    )
+    result = _analyze_diff(diff, deleted_paths=deleted_paths, covered=covered, data_paths=snapshots.keys(),
+                           collection=collection, patch_config=False)
+    for sign, count in python_skips.items():
+        result["counts"]["skips"][sign] += count
+    for item in python_findings:
+        if item["kind"] in REMOVAL_KINDS:
+            if block_removals:
+                item.pop("status", None)
+            else:
+                item["status"] = "needs_human_review"
+    blocking = [item for item in python_findings if is_weakening(item)]
+    blocking.extend(item for item in result["findings"] if is_weakening(item))
+    python_findings = python_findings + [item for item in result["findings"] if not is_weakening(item)]
+    notes = [item for item in python_findings if not is_weakening(item)]
+    result["findings"] = blocking[:50] + notes + list(snapshots.values())
+    weakened = bool(blocking) or any(is_weakening(item) for item in snapshots.values())
+    status = "failed" if weakened and not approved else "passed"
     check = {"name": "test_integrity", "status": status, **result}
-    if result["findings"] and approved:
-        # Approval comes from the caller's configuration (a CI job a person runs), never from the change.
+    if weakened and approved:
+        # Approval comes from the caller, never the change under review.
         check["approved_by_caller"] = True
     return check

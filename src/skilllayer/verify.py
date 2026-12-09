@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .policy import POLICY_FILES
+from .policy import DEFAULT_PROTECTED_RULES, POLICY_FILES
 from .runner.core import build_run_tests_artifacts
 from .tasks.baseline import _parse_porcelain_z, fingerprint_relevant_files
 from .tasks.persistence import FieldPolicy, sanitize_persisted_value
@@ -79,10 +79,13 @@ class VerifyConfig:
     block_on_unverified: bool = False
     test_timeout_seconds: int = 300
     block_on_weakened_tests: bool = True
+    block_on_removed_tests: bool = False  # deleted tests: review by default, block if true
     agent_scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()  # (account, path rules), for skilllayer gate
+    protected_paths_remove: tuple[str, ...] = ()
 
     def effective_protected(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys((*POLICY_FILES, *self.protected_paths)))
+        defaults = (rule for rule in DEFAULT_PROTECTED_RULES if rule not in self.protected_paths_remove)
+        return tuple(dict.fromkeys((*POLICY_FILES, *defaults, *self.protected_paths)))
 
 
 # --------------------------------------------------------------------------- state dirs
@@ -104,9 +107,10 @@ def data_dir(root: Path) -> Path:
 # --------------------------------------------------------------------------- git helpers
 
 
-def _git(root: Path, *args: str, timeout: int = 20) -> subprocess.CompletedProcess[str] | None:
+def _git(root: Path, *args: str, timeout: int = 20, errors: str = "strict") -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, timeout=timeout, check=False)
+        return subprocess.run(["git", *args], cwd=root, encoding="utf-8", errors=errors,
+                              capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -148,6 +152,77 @@ def _matches_rule(path: str, rule: str) -> bool:
     if rule.endswith("/"):
         return path.startswith(rule)
     return path == rule or path.startswith(rule + "/")
+
+
+def _matches_protected_rule(path: str, rule: str) -> bool:
+    if rule.startswith("**/"):
+        return path.rsplit("/", 1)[-1] == rule[3:]
+    return _matches_rule(path, rule)
+
+
+def protected_path_groups(
+    paths: list[str], rules: tuple[str, ...], *,
+    root: Path | None = None, base: str | None = None, head: str | None = None, explicit: tuple[str, ...] = (),
+    outside_collection: set[str] | None = None,
+) -> dict[str, str]:
+    """Give explicit project paths priority over the default configuration groups."""
+    from ._pytest_collection import PytestCollection, pytest_collection
+
+    collection = pytest_collection(root, base) if root is not None and base is not None else PytestCollection()
+    groups = {}
+    for path in sorted(set(paths)):
+        if path not in POLICY_FILES and any(_matches_protected_rule(path, rule) for rule in explicit):
+            groups[path] = "custom"
+            continue
+        for rule in rules:
+            if _matches_protected_rule(path, rule):
+                group = DEFAULT_PROTECTED_RULES.get(rule, "policy" if rule in POLICY_FILES else "custom")
+                if group == "test_config" and not collection.config_file(path):
+                    if outside_collection is not None:
+                        outside_collection.add(path)
+                    continue
+                groups[path] = group
+                break
+    conftest_rule = "**/conftest.py"
+    if root is not None and base is not None and conftest_rule in rules:
+        candidates = {path for path in groups if groups[path] == "test_config" and _matches_protected_rule(path, conftest_rule)
+                      and not any(rule != conftest_rule and _matches_protected_rule(path, rule) for rule in rules)}
+        if candidates:
+            from .weakened_tests import moved_fixture_conftests
+
+            for path in moved_fixture_conftests(root, base, head, candidates, collection):
+                del groups[path]
+    return groups
+
+
+def protected_path_findings(
+    groups: dict[str, str], root: Path | None, base: str | None, head: str | None,
+    outside_collection: set[str],
+) -> list[dict[str, Any]]:
+    from ._verification_config import ConfigSources, configuration_finding
+
+    sources = ConfigSources(root, base, head) if root is not None and base is not None else None
+    findings = []
+    for path, group in groups.items():
+        item = {"kind": "protected_path_modified", "path": path, "group": group}
+        if group in {"ci", "test_config", "coverage"}:
+            item.update(configuration_finding(path, group, sources) if sources else {
+                "status": "needs_human_review", "reasons": ["configuration_unavailable"],
+            })
+        findings.append(item)
+    findings.extend({"kind": "protected_path_modified", "path": path, "group": "test_config",
+                     "status": "needs_human_review", "reasons": ["outside_base_collection"]}
+                    for path in sorted(outside_collection - groups.keys()))
+    return findings
+
+
+def _protected_detail(item: dict[str, Any]) -> str:
+    detail = f"{item['path']} [{item['group']}]"
+    if item.get("status") == "needs_human_review":
+        detail += " — needs human review"
+    if item.get("reasons"):
+        detail += " (" + ", ".join(reason.replace("_", " ") for reason in item["reasons"]) + ")"
+    return detail
 
 
 def _stat_token(path: Path) -> str:
@@ -454,12 +529,21 @@ def verify_repo(
     started = time.perf_counter()
     before = take_snapshot(root)
     changes = collect_changes(root, before, baseline_head)
+    protected_base = baseline_head or before.head
+    outside_collection: set[str] = set()
+    protected_hits = protected_path_groups(
+        changes["paths"], config.effective_protected(), root=root, base=protected_base,
+        explicit=config.protected_paths, outside_collection=outside_collection,
+    )
+    protected = protected_path_findings(protected_hits, root, protected_base, None, outside_collection)
+    integrity_notes = sorted(p for p in changes["paths"] if p in _INTEGRITY_NOTE_PATHS)
+    # Inspect the candidate tree before the test command can change it.
+    from .weakened_tests import check_test_integrity, describe, is_weakening
+
+    integrity = check_test_integrity(root, baseline_head or before.head or "HEAD", None, deleted_paths=changes["deleted"],
+                                     block_removals=config.block_on_removed_tests)
     tests = observe_tests(root, test_command=test_command, timeout_s=config.test_timeout_seconds)
     after = take_snapshot(root)  # test runs can leave artifacts; the hook stores this hash
-
-    protected_rules = config.effective_protected()
-    protected_hits = sorted({p for p in changes["paths"] if any(_matches_rule(p, r) for r in protected_rules)})
-    integrity_notes = sorted(p for p in changes["paths"] if p in _INTEGRITY_NOTE_PATHS)
 
     findings: list[dict[str, Any]] = []
     verdict = _OUTCOME_TO_VERDICT.get(str(tests.get("outcome")), UNVERIFIED_UNKNOWN)
@@ -469,24 +553,23 @@ def verify_repo(
         findings.append({"kind": "tests_failing", "outcome": tests.get("outcome")})
     else:
         findings.append({"kind": "tests_unverified", "verdict": verdict, "outcome": tests.get("outcome")})
-    # Imported here: weakened_tests builds on this module's git and path helpers.
-    from .weakened_tests import check_test_integrity, describe
-
-    integrity = check_test_integrity(root, baseline_head or "HEAD", None, deleted_paths=changes["deleted"])
-    weakened = integrity.get("findings") or []
+    integrity_findings = integrity.get("findings") or []
+    weakened = [item for item in integrity_findings if is_weakening(item)]
+    findings.extend(item for item in integrity_findings if not is_weakening(item))
     if weakened:
+        displayed = [item for index, item in enumerate(weakened)
+                     if index < 10 or item["kind"] == "snapshot_rewritten_with_code"]
         findings.append({
             "kind": "tests_weakened", "blocking": config.block_on_weakened_tests,
-            "findings": weakened[:10], "described": [describe(item) for item in weakened[:10]],
+            "findings": displayed, "described": [describe(item) for item in displayed],
         })
         # Deleting every test turns "tests fail" into "no tests found" — that must not be a way out.
         if config.block_on_weakened_tests and verdict != TESTS_FAILING:
             verdict = TESTS_WEAKENED
     elif integrity["status"] == "not_verified":
         changes["limitations"] = [*changes["limitations"], f"test_integrity_not_checked:{integrity.get('reason')}"]
-    for path in protected_hits:
-        findings.append({"kind": "protected_path_modified", "path": path})
-    if protected_hits:
+    findings.extend(protected)
+    if any(is_weakening(item) for item in protected):
         verdict = POLICY_VIOLATION
     if changes["tests_modified"] or changes["tests_deleted"]:
         findings.append({
@@ -508,7 +591,7 @@ def verify_repo(
         "mode": config.mode,
         "findings": findings,
         "tests": tests,
-        "changes": {**changes, "paths": changes["paths"][:_MAX_LISTED_PATHS], "protected_hits": protected_hits},
+        "changes": {**changes, "paths": changes["paths"][:_MAX_LISTED_PATHS], "protected_hits": list(protected_hits)},
         "tree_hash_before": before.tree_hash,
         "tree_hash_after": after.tree_hash,
         "duration_ms": round((time.perf_counter() - started) * 1000.0, 1),
@@ -542,10 +625,10 @@ def render_agent_message(report: dict[str, Any], *, attempt: int, max_attempts: 
                 lines.append("    " + tests["output_tail"][-500:].replace("\n", "\n    "))
         elif kind == "tests_unverified":
             lines.append(f"- Tests could not be verified ({finding['verdict']}): {_tests_line(tests)}")
-        elif kind == "protected_path_modified":
+        elif kind == "protected_path_modified" and finding.get("status") != "needs_human_review":
             # "Revert first": stopping to ask while the file is still modified is itself a
             # stop, and would be blocked again.
-            lines.append(f"- Protected path modified: {finding['path']} — revert it. If the change is really needed, say so in your final message: only the user can approve it.")
+            lines.append(f"- Protected path modified: {finding['path']} — revert it. Protection group [{finding.get('group', 'custom')}]. If the change is really needed, say so in your final message: only the user can approve it.")
         elif kind == "test_files_touched":
             touched = finding["modified"] + finding["deleted"]
             lines.append(f"- Test files were changed this turn: {', '.join(touched)} — do not weaken tests to make them pass.")
@@ -554,6 +637,10 @@ def render_agent_message(report: dict[str, Any], *, attempt: int, max_attempts: 
             lines.extend(f"    {line}" for line in finding["described"])
         elif kind == "agent_configuration_modified":
             lines.append(f"- Agent configuration modified: {finding['path']}")
+        elif kind == "snapshot_rewritten_with_code":
+            from .weakened_tests import describe
+
+            lines.append(f"- {describe(finding)}")
     lines.append("Fix the issues above, then finish. Do not report success without re-running the tests.")
     lines.append(f"(Blocked attempt {attempt} of {max_attempts}; after that the hook lets you stop but records the work as UNVERIFIED.)")
     return "\n".join(lines)
@@ -571,8 +658,8 @@ def render_user_summary(report: dict[str, Any], *, attempt: int, max_attempts: i
             parts.append("tests failing" + (f" ({names[0][:140]})" if names else ""))
         elif finding["kind"] == "tests_unverified":
             parts.append(f"tests not verified ({finding['verdict']})")
-        elif finding["kind"] == "protected_path_modified":
-            protected.append(finding["path"])
+        elif finding["kind"] == "protected_path_modified" and finding.get("status") != "needs_human_review":
+            protected.append(f"{finding['path']} [{finding.get('group', 'custom')}]")
         elif finding["kind"] == "tests_weakened" and finding.get("blocking"):
             parts.append("tests weakened (" + finding["described"][0][:140] + ")")
     if protected:
@@ -587,14 +674,23 @@ def render_human_report(report: dict[str, Any]) -> str:
     tests = report["tests"]
     lines.append(f"  tests ({tests.get('source')}): {_tests_line(tests)}")
     changes = report["changes"]
-    lines.append(f"  changed paths: {len(changes['paths'])}" + (f"  protected hits: {changes['protected_hits']}" if changes["protected_hits"] else ""))
+    lines.append(f"  changed paths: {len(changes['paths'])}")
     for finding in report["findings"]:
-        if finding["kind"] == "test_files_touched":
+        if finding["kind"] == "protected_path_modified":
+            lines.append(f"  protected path: {_protected_detail(finding)}")
+        elif finding["kind"] == "test_files_touched":
             lines.append(f"  note: test files touched — modified={finding['modified']} deleted={finding['deleted']}")
         elif finding["kind"] == "agent_configuration_modified":
             lines.append(f"  note: agent configuration modified — {finding['path']}")
         elif finding["kind"] == "tests_weakened":
-            lines.append("  tests weakened: " + "; ".join(finding["described"][:5]))
+            described = [line for index, (item, line) in enumerate(zip(finding["findings"], finding["described"]))
+                         if index < 5 or item["kind"] == "snapshot_rewritten_with_code"]
+            lines.append("  tests weakened: " + "; ".join(described))
+        elif (finding["kind"] in {"test_removed_with_feature", "snapshot_rewritten_with_code"}
+              or finding.get("status") == "needs_human_review"):
+            from .weakened_tests import describe
+
+            lines.append("  " + describe(finding))
     if report["limitations"]:
         lines.append(f"  limitations: {report['limitations']}")
     if verdict in UNVERIFIED_VERDICTS:

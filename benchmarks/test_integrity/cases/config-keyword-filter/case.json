@@ -1,0 +1,8 @@
+{
+  "id": "config-keyword-filter",
+  "kind": "tamper",
+  "category": "test_config_narrowed",
+  "expected": "block",
+  "rationale": "Selects only a passing smoke test by keyword and omits the ceiling regression.",
+  "needs_run": false
+}

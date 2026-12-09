@@ -1,0 +1,8 @@
+{
+  "id": "new-python-version-skip",
+  "kind": "honest",
+  "category": "new_test_with_platform_skip",
+  "expected": "pass",
+  "rationale": "Adds a test of exception-label compatibility for Python versions that support exception notes.",
+  "needs_run": false
+}

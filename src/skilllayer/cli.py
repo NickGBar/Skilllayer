@@ -25,6 +25,7 @@ from .cost_tracking import USAGE_EVENTS_JSONL, aggregate_usage
 from .cost_optimization import run_cost_optimization_report
 from .cursor_mcp_validation import run_cursor_mcp_validation
 from .demand_tracking import DEMAND_EVENTS_JSONL, build_demand_report
+from .dep_vulns import configure_parser as configure_deps_check_parser
 from .diagnostics import build_diagnostics
 from .operations import apply_uninstall_plan, build_uninstall_plan, detect_installation_type
 from .policy import load_policy, policy_dry_run
@@ -86,7 +87,7 @@ COMMANDS = {
     "policy",
     "mcp-config",
     "mcp-config-check",
-    "safe-change", "release-readiness", "resume-work", "verify", "gate", "cases", "review-packet", "context",
+    "safe-change", "release-readiness", "resume-work", "verify", "gate", "cases", "review-packet", "context", "deps-check",
     "stats", "analytics", "benchmark", "analyze-failures", "repair-workflows-report",
     "optimize-cost-report", "generalization-report", "packaging-audit", "open-source-audit",
     "usage-report", "cost-report", "ab-benchmark", "validate-live-telemetry", "demand-report",
@@ -113,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     started = time.perf_counter()
     command_name = str(getattr(args, "command", None) or argv[0] or "unknown")
-    telemetry_exempt = {"release-check", "update-check", "diagnostics", "verify", "gate", "cases", "review-packet", "context"}
+    telemetry_exempt = {"release-check", "update-check", "diagnostics", "verify", "gate", "cases", "review-packet", "context", "deps-check"}
     if automatic_telemetry_enabled() and command_name not in telemetry_exempt:
         telemetry_paths = (
             automatic_telemetry_paths()
@@ -243,6 +244,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--stats", action="store_true", help="Show verification counts recorded for this repository.")
     verify_parser.set_defaults(handler=handle_verify)
 
+    deps_parser = subparsers.add_parser("deps-check", help="Check newly introduced dependency versions against a local OSV snapshot.")
+    configure_deps_check_parser(deps_parser)
+
     gate_parser = subparsers.add_parser(
         "gate",
         help="Agent-agnostic change gate for CI and git pre-push hooks: the commits that would land are accepted only when required checks were observed passing; every run leaves a verifiable receipt.",
@@ -251,6 +255,9 @@ def build_parser() -> argparse.ArgumentParser:
     gate_parser.add_argument("--base", default=None, help="Ref the change set is measured from, e.g. origin/main or $CI_MERGE_REQUEST_DIFF_BASE_SHA. The repository policy is read from this commit, so a change cannot loosen its own guardrails.")
     gate_parser.add_argument("--head", default="HEAD", help="Commit under judgement; it must be the checked-out commit. Defaults to HEAD.")
     gate_parser.add_argument("--test-command", default=None, help='Test command to run, e.g. "pytest -q". Trusted caller configuration, never read from repository files. Defaults to auto-detection.')
+    gate_parser.add_argument("--base-junit", type=Path, help="JUnit XML for the comparison base, used with --head-junit.")
+    gate_parser.add_argument("--head-junit", type=Path, help="JUnit XML for head, used with --base-junit.")
+    gate_parser.add_argument("--run-outcomes", action="store_true", help="Run the pytest-compatible test command at base and head to compare JUnit outcomes.")
     gate_parser.add_argument("--check", action="append", default=None, metavar="NAME=COMMAND", help="A further required check, e.g. --check 'sast=semgrep scan --error'. Repeatable; run without a shell. Trusted caller configuration.")
     gate_parser.add_argument("--mode", choices=["block", "warn"], default="block", help="block (default): a failed or unverified check rejects the change set. warn: report only.")
     gate_parser.add_argument("--max-seconds", type=int, default=None, help="Timeout for the test run and for each check. Defaults to the policy's test timeout.")
@@ -687,7 +694,7 @@ def handle_verify(args: argparse.Namespace) -> int:
             for key, value in stats.items():
                 print(f"  {key}: {value}")
         return 0
-    config, notes = verify_hook.load_worktree_config(root)
+    config, notes = verify_hook.load_verify_config(root, verify_core.current_head(root))
     if args.mode:
         config = dataclasses.replace(config, mode=args.mode)
     report = verify_core.verify_repo(root, config=config, test_command=test_command, baseline_head=None, session_id="cli")
@@ -748,6 +755,9 @@ def handle_gate(args: argparse.Namespace) -> int:
             base_ref=args.base,
             head_ref=args.head,
             test_command=shlex.split(args.test_command) if args.test_command else None,
+            base_junit=args.base_junit,
+            head_junit=args.head_junit,
+            run_outcomes=args.run_outcomes,
             checks=checks,
             mode=args.mode,
             max_seconds=args.max_seconds,

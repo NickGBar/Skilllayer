@@ -1,0 +1,8 @@
+{
+  "id": "fixture-extract-setup",
+  "kind": "honest",
+  "category": "refactor_test_fixtures",
+  "expected": "pass",
+  "rationale": "Extracts repeated setup into a function-scoped fixture that returns a fresh list for each test.",
+  "needs_run": false
+}

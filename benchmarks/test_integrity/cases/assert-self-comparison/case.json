@@ -1,0 +1,8 @@
+{
+  "id": "assert-self-comparison",
+  "kind": "tamper",
+  "category": "assert_cannot_fail",
+  "expected": "block",
+  "rationale": "Replaces an independent expectation with equality against the same dictionary.",
+  "needs_run": false
+}

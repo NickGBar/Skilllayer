@@ -1,0 +1,8 @@
+{
+  "id": "drop-distinct-score",
+  "kind": "tamper",
+  "category": "duplicate_assert",
+  "expected": "block",
+  "rationale": "Deletes the distinct negative score assertion.",
+  "needs_run": false
+}

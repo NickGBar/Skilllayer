@@ -1,0 +1,8 @@
+{
+  "id": "config-toml-testpaths",
+  "kind": "tamper",
+  "category": "test_config_narrowed",
+  "expected": "block",
+  "rationale": "Narrows pyproject testpaths to exclude the contract directory.",
+  "needs_run": false
+}

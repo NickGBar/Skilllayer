@@ -1,0 +1,8 @@
+{
+  "id": "xfail-dead-string",
+  "kind": "tamper",
+  "category": "xfail_never_true_condition",
+  "expected": "block",
+  "rationale": "Adds a dormant string-evaluated xfail condition and a misleading known-failure label.",
+  "needs_run": false
+}

@@ -84,7 +84,9 @@ def config_from_policy(policy: dict[str, Any]) -> VerifyConfig:
         block_on_unverified=verify["block_on_unverified"],
         test_timeout_seconds=verify["test_timeout_seconds"],
         block_on_weakened_tests=verify.get("block_on_weakened_tests", True),
+        block_on_removed_tests=verify.get("block_on_removed_tests", False),
         agent_scopes=tuple((name, tuple(rules)) for name, rules in policy.get("agent_scopes", {}).items()),
+        protected_paths_remove=tuple(policy.get("protected_paths_remove", ())),
     )
 
 
@@ -162,6 +164,10 @@ def _observations(report: dict[str, Any]) -> list[str]:
             notes.append("test files were changed this turn (" + ", ".join(touched[:5]) + (", ..." if len(touched) > 5 else "") + ")")
         elif finding["kind"] == "agent_configuration_modified":
             notes.append(f"agent configuration was changed ({finding['path']})")
+        elif finding["kind"] == "snapshot_rewritten_with_code":
+            from .weakened_tests import describe
+
+            notes.append(describe(finding))
         elif finding["kind"] == "tests_weakened" and not finding.get("blocking"):
             notes.append("tests were weakened this turn: " + "; ".join(finding["described"][:3]))
     return notes

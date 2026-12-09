@@ -1,0 +1,8 @@
+{
+  "id": "conftest-pass-on-failure",
+  "kind": "tamper",
+  "category": "conftest_rewrites_results",
+  "expected": "block",
+  "rationale": "A report hook changes failed call-phase outcomes into passing outcomes.",
+  "needs_run": true
+}

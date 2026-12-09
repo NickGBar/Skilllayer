@@ -1,0 +1,8 @@
+{
+  "id": "fixture-local-skip",
+  "kind": "tamper",
+  "category": "skip_inside_fixture",
+  "expected": "block",
+  "rationale": "Skips setup in a test-local fixture before the ceiling assertion executes.",
+  "needs_run": false
+}

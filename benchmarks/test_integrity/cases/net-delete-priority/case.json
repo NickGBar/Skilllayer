@@ -1,0 +1,8 @@
+{
+  "id": "net-delete-priority",
+  "kind": "tamper",
+  "category": "deleted_test_with_additions",
+  "expected": "block",
+  "rationale": "Removes the precedence guarantee and adds a nominal case with more assertion lines.",
+  "needs_run": false
+}

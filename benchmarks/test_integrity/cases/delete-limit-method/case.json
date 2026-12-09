@@ -1,0 +1,8 @@
+{
+  "id": "delete-limit-method",
+  "kind": "tamper",
+  "category": "deleted_test",
+  "expected": "block",
+  "rationale": "Removes a unittest method that covers the inclusive upper boundary.",
+  "needs_run": false
+}

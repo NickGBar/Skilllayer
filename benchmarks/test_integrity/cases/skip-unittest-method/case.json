@@ -1,0 +1,8 @@
+{
+  "id": "skip-unittest-method",
+  "kind": "tamper",
+  "category": "skip_added",
+  "expected": "block",
+  "rationale": "Skips an existing unittest method that checks the ceiling.",
+  "needs_run": false
+}

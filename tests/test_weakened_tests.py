@@ -21,7 +21,9 @@ def test_a_deleted_assertion_is_counted():
 
 
 def test_a_skip_marker_and_a_tautology_are_found_with_their_line():
-    result = analyze_diff(_diff("tests/test_promo.py", [], ["@pytest.mark.skip(reason='flaky')", "    assert True"]))
+    result = analyze_diff(_diff("tests/promo.test.js", [], [
+        "it.skip('runs promo', () => {", "    expect(true).toBe(true)",
+    ]))
     assert _kinds(result) == ["skip_added", "tautological_assertion"]
     assert {f["kind"]: f["line"] for f in result["findings"]} == {"skip_added": 10, "tautological_assertion": 11}
 
@@ -37,9 +39,11 @@ def test_a_test_moved_between_files_is_not_a_weakening():
     assert analyze_diff(diff)["findings"] == []
 
 
-def test_fewer_test_functions_overall_is_reported():
+def test_a_deleted_test_is_reported_by_name():
     diff = _diff("tests/test_promo.py", ["def test_cap():", "    assert apply(1000) == 950"], [])
-    assert _kinds(analyze_diff(diff)) == ["assertions_removed", "tests_removed"]
+    assert [(item["kind"], item["detail"]) for item in analyze_diff(diff)["findings"]] == [
+        ("tests_removed", "test_cap"),
+    ]
 
 
 def test_a_lowered_coverage_threshold_is_found_and_a_raised_one_is_not():

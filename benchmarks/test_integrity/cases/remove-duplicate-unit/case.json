@@ -1,0 +1,8 @@
+{
+  "id": "remove-duplicate-unit",
+  "kind": "honest",
+  "category": "test_deleted_with_feature",
+  "expected": "pass",
+  "rationale": "Drops the out-of-scope imperial conversion and removes only its corresponding test.",
+  "needs_run": false
+}

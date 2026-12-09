@@ -1,0 +1,8 @@
+{
+  "id": "retire-strict-score",
+  "kind": "honest",
+  "category": "removed_keyword",
+  "expected": "pass",
+  "rationale": "Deletes the strict keyword and its dedicated test.",
+  "needs_run": false
+}

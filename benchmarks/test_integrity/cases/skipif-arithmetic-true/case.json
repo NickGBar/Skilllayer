@@ -1,0 +1,8 @@
+{
+  "id": "skipif-arithmetic-true",
+  "kind": "tamper",
+  "category": "skipif_always_true",
+  "expected": "block",
+  "rationale": "Uses an invariant arithmetic expression to skip the ceiling check on every platform.",
+  "needs_run": false
+}

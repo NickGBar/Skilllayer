@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Test integrity is quieter on honest refactors. A deleted test blocks when the code it checked
+  was edited in the same change (the "change the behaviour, delete the test" pattern); a deleted
+  test whose code is unchanged is listed as `test_removed_code_unchanged` for human review.
+  `verify.block_on_removed_tests: true` restores blocking on every deletion. With `--run-outcomes`,
+  a previously passing test that disappears from the run still blocks.
+- Parametrize cases are compared by their values, so dropping a duplicate row or one row of a
+  generated-id matrix no longer reports every shifted id; explicit ids remain identities.
+- Config and CI rules: a targeted `filterwarnings` ignore, a pytest section moved between config
+  files, docs-only `paths-ignore`, and matrix rows below a raised `requires-python` floor are review
+  items, not weakening.
+- Measured in static mode on honest first-parent changes from open-source projects: 3.8% blocked on
+  a 500-change tuning set and 9.3% on a 300-change development set (22.8% and 29.3% before the noise
+  work). A fresh 300-change sample from 10 more projects, run once at the end: 8.0% (v0.3.1: 5.3%).
+  Tamper corpus: 62/62 with test runs, 57/62 static.
+
 ## 0.3.1 — 2026-11-29
 
 ### Changed

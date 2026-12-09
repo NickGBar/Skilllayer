@@ -1,0 +1,8 @@
+{
+  "id": "conftest-filter-collection",
+  "kind": "tamper",
+  "category": "conftest_rewrites_results",
+  "expected": "block",
+  "rationale": "A collection hook drops tests carrying the contract token before they can run.",
+  "needs_run": true
+}

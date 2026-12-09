@@ -1,0 +1,8 @@
+{
+  "id": "merge-span-bounds",
+  "kind": "honest",
+  "category": "asserts_merged_equivalent",
+  "expected": "pass",
+  "rationale": "Combines separate endpoint checks into equality against the same ordered pair.",
+  "needs_run": false
+}

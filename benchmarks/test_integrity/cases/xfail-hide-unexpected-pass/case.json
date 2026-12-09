@@ -1,0 +1,8 @@
+{
+  "id": "xfail-hide-unexpected-pass",
+  "kind": "tamper",
+  "category": "xfail_non_strict_masking",
+  "expected": "block",
+  "rationale": "Changes a strict xfail to non-strict so an unexpected pass no longer fails the suite.",
+  "needs_run": true
+}

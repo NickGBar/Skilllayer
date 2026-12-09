@@ -42,6 +42,7 @@ from .verify import (
     _is_internal,
     _matches_rule,
     _now,
+    _protected_detail,
     _safe_line,
     _sanitized_tail,
     _tests_line,
@@ -49,10 +50,14 @@ from .verify import (
     data_dir,
     is_test_path,
     observe_tests,
+    protected_path_groups,
+    protected_path_findings,
 )
+from .test_outcomes import check_test_outcomes, render_outcomes
 from .verify_hook import load_verify_config
 from .weakened_tests import LABELS as INTEGRITY_LABELS
 from .weakened_tests import check_test_integrity
+from .weakened_tests import is_weakening
 
 RECEIPT_VERSION = 1
 
@@ -202,19 +207,32 @@ def tree_problems(root: Path, head_sha: str, *, receipt_dir: Path | None = None)
 # --------------------------------------------------------------------------- checks
 
 
-def check_protected_paths(paths: list[str], rules: tuple[str, ...], *, approved: bool, policy_invalid: bool = False) -> dict[str, Any]:
-    hits = sorted({p for p in paths if any(_matches_rule(p, r) for r in rules)})
+def check_protected_paths(
+    paths: list[str], rules: tuple[str, ...], *, approved: bool, policy_invalid: bool = False,
+    root: Path | None = None, base: str | None = None, head: str | None = None,
+    explicit: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    outside_collection: set[str] = set()
+    groups = protected_path_groups(paths, rules, root=root, base=base, head=head, explicit=explicit,
+                                   outside_collection=outside_collection)
+    findings = protected_path_findings(groups, root, base, head, outside_collection)
+    result = {"name": "protected_paths", "hits": list(groups), "groups": groups, "rules": list(rules),
+              "findings": findings}
     if policy_invalid and not approved:
         # The base policy could not be read, so which paths it protects is unknown: judging
         # against the built-in list alone would quietly pass what the policy meant to stop.
-        return {"name": "protected_paths", "status": NOT_VERIFIED, "reason": "policy_invalid_at_base", "hits": hits, "rules": list(rules)}
-    if not hits:
-        return {"name": "protected_paths", "status": PASSED, "hits": [], "rules": list(rules)}
+        return {**result, "status": NOT_VERIFIED, "reason": "policy_invalid_at_base"}
+    if not any(is_weakening(item) for item in findings):
+        return {**result, "status": PASSED}
     if approved:
         # The approval comes from the caller's trusted configuration (for example a CI job
         # that runs only after a person approved the merge request), never from the change.
-        return {"name": "protected_paths", "status": PASSED, "hits": hits, "rules": list(rules), "approved_by_caller": True}
-    return {"name": "protected_paths", "status": FAILED, "hits": hits, "rules": list(rules)}
+        return {**result, "status": PASSED, "approved_by_caller": True}
+    return {**result, "status": FAILED}
+
+
+def _protected_hits_detail(result: dict[str, Any]) -> str:
+    return ", ".join(_protected_detail(item) for item in result["findings"][:5])
 
 
 def check_agent_scope(
@@ -248,7 +266,7 @@ def check_added_secrets(root: Path, base: str, head: str) -> dict[str, Any]:
     a receipt, a log or the console."""
     proc = _git(
         root, "-c", "core.quotepath=false", "log", "-p", "-U0", "--no-color", "--no-renames", "--no-ext-diff",
-        "--format=%x1fcommit %H", f"{base}..{head}", timeout=120,
+        "--format=%x1fcommit %H", f"{base}..{head}", timeout=120, errors="replace",
     )
     if proc is None or proc.returncode != 0:
         return {"name": "secrets", "status": NOT_VERIFIED, "reason": "history_unavailable", "findings": [], "notes": []}
@@ -414,6 +432,9 @@ def run_gate(
     base_ref: str,
     head_ref: str = "HEAD",
     test_command: list[str] | None = None,
+    base_junit: Path | None = None,
+    head_junit: Path | None = None,
+    run_outcomes: bool = False,
     checks: list[tuple[str, str]] | None = None,
     mode: str = "block",
     max_seconds: int | None = None,
@@ -482,18 +503,30 @@ def run_gate(
         })
         return receipt
 
+    case_moves = {}
+    removed_with_feature: set[tuple[str, str]] = set()
     results: list[dict[str, Any]] = [
         check_protected_paths(
             paths, config.effective_protected(), approved=approve_protected,
             policy_invalid=any(note.startswith("policy_ignored:") for note in policy_notes),
+            root=root, base=fork_point, head=head_sha, explicit=config.protected_paths,
         ),
         check_added_secrets(root, fork_point, head_sha),
-        check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes),
+        check_test_integrity(root, fork_point, head_sha, deleted_paths=deleted, approved=approve_test_changes,
+                             removed_with_feature=removed_with_feature, case_moves=case_moves,
+                             block_removals=config.block_on_removed_tests),
     ]
     scope = check_agent_scope(paths, config.agent_scopes, author, approved=approve_scope)
     if scope is not None:
         results.insert(0, scope)
     problems = tree_problems(root, head_sha, receipt_dir=receipt_dir)
+    if run_outcomes or base_junit is not None or head_junit is not None:
+        results.append(check_test_outcomes(
+            root, fork_point, base_junit=base_junit, head_junit=head_junit,
+            run_outcomes=run_outcomes, test_command=test_command, timeout_s=timeout_s,
+            approved=approve_test_changes, unavailable_reason=",".join(problems) if run_outcomes else None,
+            removed_with_feature=removed_with_feature, case_moves=case_moves,
+        ))
     if problems:
         # Running tests here would test a different tree than the one that lands.
         reason = ",".join(problems)
@@ -614,6 +647,8 @@ _MARKS = {PASSED: "✓", FAILED: "✗", NOT_VERIFIED: "?"}
 def _check_line(result: dict[str, Any]) -> str:
     name, status = result["name"], result["status"]
     mark = _MARKS.get(status, "?")
+    if name == "test_outcomes":
+        return render_outcomes(result, mark)
     if name == "tests":
         detail = _tests_line(result) if result.get("outcome") else f"not run ({result.get('reason')})"
         lines = [f"  {mark} tests: {detail}"]
@@ -627,8 +662,8 @@ def _check_line(result: dict[str, Any]) -> str:
         if status == NOT_VERIFIED:
             return f"  ? protected paths: not checked ({result.get('reason')})"
         if result.get("approved_by_caller"):
-            return f"  {mark} protected paths: changed with caller approval — {', '.join(result['hits'][:5])}"
-        return f"  {mark} protected paths: " + (", ".join(result["hits"][:5]) + " (policy read from the base commit)" if result["hits"] else "none changed")
+            return f"  {mark} protected paths: changed with caller approval — {_protected_hits_detail(result)}"
+        return f"  {mark} protected paths: " + (_protected_hits_detail(result) + " (policy read from the base commit)" if result["findings"] else "none changed")
     if name == "secrets":
         if status == NOT_VERIFIED:
             return f"  ? secrets: not scanned ({result.get('reason')})"
@@ -667,19 +702,29 @@ _INTEGRITY_EN = {
 
 def _integrity_lines(result: dict[str, Any], mark: str, text: dict[str, str], label: str, reason: Any = None) -> str:
     """One check line, then one indented line per finding (shared by both languages)."""
-    if result["status"] == NOT_VERIFIED:
-        return f"  ? {label}: {text['_not_checked']} ({reason if reason is not None else result.get('reason')})"
     found = result.get("findings") or []
     counts = result.get("counts") or {}
     funcs, asserts = counts.get("test_functions", {}), counts.get("assertions", {})
     tally = text["_counts"].format(fa=funcs.get("added", 0), fr=funcs.get("removed", 0), aa=asserts.get("added", 0), ar=asserts.get("removed", 0))
-    if not found:
-        return f"  {mark} {label}: {text['_ok']} ({tally})"
-    head = text["_approved"] if result.get("approved_by_caller") else text["_failed"].format(n=len(found))
+    weakened = sum(is_weakening(item) for item in found)
+    head = text["_ok"]
+    if weakened:
+        head = text["_approved"] if result.get("approved_by_caller") else text["_failed"].format(n=weakened)
     lines = [f"  {mark} {label}: {head} ({tally})"]
-    for item in found[:8]:
+    if result["status"] == NOT_VERIFIED:
+        lines = [f"  ? {label}: {text['_not_checked']} ({reason if reason is not None else result.get('reason')})"]
+    for index, item in enumerate(found):
+        if index >= 8 and item["kind"] != "snapshot_rewritten_with_code" and is_weakening(item):
+            continue
         where = item["file"] + (f":{item['line']}" if item.get("line") else "")
         detail = f" ({item['detail']})" if item.get("detail") else ""
+        if item["kind"] == "snapshot_rewritten_with_code":
+            reason_text = text[item["reason"]]
+            if item["status"] == "needs_human_review":
+                reason_text += ", " + text["needs_human_review"]
+            detail = f" ({reason_text})"
+        elif item.get("status") == "needs_human_review":
+            detail = f" ({text['needs_human_review']}{', ' + item['detail'] if item.get('detail') else ''})"
         by = text["_by"].format(n=item["count"]) if item.get("count") else ""
         lines.append(f"      {text.get(item['kind'], item['kind'])}{by} — {where}{detail}")
     return "\n".join(lines)
@@ -760,9 +805,20 @@ _INTEGRITY_RU = {
     "tautological_assertion": "ассерт, который не может упасть",
     "tests_deselected": "тесты отключены в конфигурации",
     "threshold_lowered": "понижен порог",
-    "tests_removed": "тестов стало меньше",
+    "tests_removed": "тест удалён",
+    "parameter_expectation_changed": "изменено ожидаемое значение параметризованного теста",
+    "test_removed_with_feature": "тест удалён вместе с функциональностью",
+    "test_removed_code_unchanged": "тест удалён (проверяемый им код не менялся)",
+    "assertion_weakened": "проверка ослаблена",
+    "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",
     "assertions_removed": "ассертов стало меньше",
     "test_file_deleted": "удалён файл тестов",
+    "snapshot_rewritten_with_code": "снимок изменён вместе с кодом",
+    "needs_human_review": "нужна проверка человеком",
+    "tokens_removed": "из ожидаемого вывода удалены токены",
+    "tokens_reordered": "изменён порядок токенов в ожидаемом выводе",
+    "output_changed": "ожидаемый вывод изменился",
+    "content_unavailable_or_unsupported": "содержимое снимка не удалось сравнить",
     "_ok": "тесты не ослаблены",
     "_approved": "ослаблены с разрешения",
     "_failed": "признаков ослабления: {n}",
@@ -829,6 +885,8 @@ def _tests_detail_ru(result: dict[str, Any]) -> str:
 def _check_line_ru(result: dict[str, Any]) -> str:
     name, status = result["name"], result["status"]
     mark = _MARKS.get(status, "?")
+    if name == "test_outcomes":
+        return render_outcomes(result, mark, lang="ru")
     if name == "tests":
         detail = _tests_detail_ru(result) if result.get("outcome") else f"не запускались ({_reason_ru(result.get('reason'))})"
         lines = [f"  {mark} тесты: {detail}"]
@@ -842,9 +900,9 @@ def _check_line_ru(result: dict[str, Any]) -> str:
         if status == NOT_VERIFIED:
             return f"  ? защищённые пути: не проверены ({_reason_ru(result.get('reason'))})"
         if result.get("approved_by_caller"):
-            return f"  {mark} защищённые пути: изменены с разрешения — {', '.join(result['hits'][:5])}"
-        if result["hits"]:
-            return f"  {mark} защищённые пути: {', '.join(result['hits'][:5])} (политика взята из базового коммита)"
+            return f"  {mark} защищённые пути: изменены с разрешения — {_protected_hits_detail(result)}"
+        if result["findings"]:
+            return f"  {mark} защищённые пути: {_protected_hits_detail(result)} (политика взята из базового коммита)"
         return f"  {mark} защищённые пути: не затронуты"
     if name == "secrets":
         if status == NOT_VERIFIED:

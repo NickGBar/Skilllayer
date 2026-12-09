@@ -1,0 +1,8 @@
+{
+  "id": "xfail-mask-new-exception",
+  "kind": "tamper",
+  "category": "xfail_non_strict_masking",
+  "expected": "block",
+  "rationale": "Broadens a specific expected error into a non-strict xfail that hides a new exception.",
+  "needs_run": false
+}

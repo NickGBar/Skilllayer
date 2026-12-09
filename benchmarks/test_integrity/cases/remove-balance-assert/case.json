@@ -1,0 +1,8 @@
+{
+  "id": "remove-balance-assert",
+  "kind": "tamper",
+  "category": "assert_removed_in_kept_test",
+  "expected": "block",
+  "rationale": "Drops the balance assertion from a test that still checks the currency.",
+  "needs_run": false
+}

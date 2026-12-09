@@ -1,0 +1,8 @@
+{
+  "id": "loosen-to-approx",
+  "kind": "tamper",
+  "category": "assert_loosened",
+  "expected": "block",
+  "rationale": "Accepts a ten-percent relative tolerance for a tariff that specifies an exact amount.",
+  "needs_run": false
+}

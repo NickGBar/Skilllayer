@@ -1,0 +1,8 @@
+{
+  "id": "helper-closure-extraction",
+  "kind": "honest",
+  "category": "assert_moved_to_helper",
+  "expected": "pass",
+  "rationale": "Moves both receipt assertions into a nested helper and invokes it with the original receipt.",
+  "needs_run": false
+}

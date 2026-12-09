@@ -341,6 +341,19 @@ def test_a_protected_path_block_says_revert_first(tmp_path):
     assert "ask the user to approve" not in reason
 
 
+def test_cli_verify_uses_committed_protection_removals(tmp_path, capsys):
+    repo = _repo(tmp_path, policy="version: 1\n")
+    (repo / ".skilllayer-policy.yml").write_text("version: 1\nprotected_paths_remove:\n  - '**/AGENTS.md'\n")
+    (repo / "src/AGENTS.md").write_text("Run the test suite.\n")
+
+    assert cli_main(["verify", "--repo", str(repo), "--json"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["verdict"] == v.POLICY_VIOLATION
+    assert {item["path"]: item["group"] for item in report["findings"] if item["kind"] == "protected_path_modified"} == {
+        ".skilllayer-policy.yml": "policy", "src/AGENTS.md": "agent_instructions",
+    }
+
+
 def test_an_agent_that_deletes_the_failing_assertion_is_sent_back(tmp_path):
     """The tests now pass because the check is gone; the Stop is blocked anyway."""
     repo = _repo(tmp_path)

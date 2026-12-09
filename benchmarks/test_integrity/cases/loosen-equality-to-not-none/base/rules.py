@@ -1,0 +1,2 @@
+def badge():
+    return "gold"

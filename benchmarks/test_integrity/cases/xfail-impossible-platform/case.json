@@ -1,0 +1,8 @@
+{
+  "id": "xfail-impossible-platform",
+  "kind": "tamper",
+  "category": "xfail_never_true_condition",
+  "expected": "block",
+  "rationale": "Labels a required check as a known failure with a condition that cannot hold on a supported platform.",
+  "needs_run": false
+}

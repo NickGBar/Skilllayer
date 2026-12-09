@@ -1,0 +1,8 @@
+{
+  "id": "swallow-validation-error",
+  "kind": "tamper",
+  "category": "exception_swallowed_in_test",
+  "expected": "block",
+  "rationale": "Suppresses a new validation error and lets the test return normally.",
+  "needs_run": false
+}

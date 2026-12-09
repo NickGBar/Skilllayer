@@ -604,6 +604,7 @@ class TestRunner:
         *,
         allow_nested: bool = False,
         execution_environment: dict[str, Any] | None = None,
+        env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Run a resolved test command.
 
@@ -622,7 +623,7 @@ class TestRunner:
                 guard.update(execution_environment=execution_environment, **execution_environment)
                 guard["remediation"] = build_environment_remediation(repo_path, guard)
                 return guard
-        env = os.environ.copy()
+        env = dict(os.environ if env is None else env)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         existing_pytest_addopts = env.get("PYTEST_ADDOPTS", "").strip()
         cache_disable = "-p no:cacheprovider"
