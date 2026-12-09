@@ -115,14 +115,10 @@ Details, trust boundaries and the measurement: [docs/GATE.md](docs/GATE.md).
 
 ## License
 
-[Business Source License 1.1](LICENSE) with an additional use grant. Free, including in
-production:
+[PolyForm Noncommercial License 1.0.0](LICENSE). Free for non-commercial use: personal projects,
+study, research, and non-commercial organizations such as charities, schools and public bodies.
 
-- non-commercial use;
-- an evaluation or pilot inside a company, up to 90 days in total;
-- a company where no more than 10 developers use it or have their changes checked by it (AI agents
-  acting for a person count as that person).
+Any use by or for a company needs a commercial license. A free pilot of up to 90 days is granted in
+writing; ask for one. Exact terms: [LICENSE](LICENSE).
 
-Not allowed without a commercial license: larger production use, or offering SkillLayer to others
-as a hosted, managed or embedded service. Each version becomes Apache 2.0 four years after its
-release, and on 2031-01-01 at the latest. Exact terms: [LICENSE](LICENSE).
+Versions 0.3.1 and earlier were published under the Business Source License 1.1 and stay under it.
