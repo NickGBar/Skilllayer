@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Added
+
+- Jest and Vitest tests are compared structurally, not line by line. A small reader (no JavaScript
+  parser dependency) follows `describe`/`it`/`test` with their modifiers (`.skip`, `.only`, `.todo`,
+  `.fails`, `.each`, `.skipIf`/`.runIf`, `x`/`f` prefixes, Playwright's `test.skip()` inside a body)
+  and every `expect(...)` chain. Tests are matched by full name across files, so moves, renames with
+  the same body, and rewrites that keep most of the body are not removals. Reported: skips and todos
+  on existing tests, `.only` focus (`test_focused`), looser matchers (`toBe` → `toBeTruthy`,
+  `toThrow('msg')` → `toThrow()`, a value replaced by `expect.anything()`, lower `toBeCloseTo`
+  precision), removed expectations, tautologies, failures swallowed by `try/catch`, and dropped
+  `.each` rows. A deleted test is classified by what it imports: removed with its feature, removed
+  while its code changed (blocks), or removed with its code unchanged (review). Files the reader
+  cannot follow fall back to the line-level checks.
+- `vitest.config.*`, `jest.config.*` and `package.json` get reasons instead of a plain review item:
+  `exclude`/`testPathIgnorePatterns` additions, narrowed `include`/`testMatch`/`roots`, lowered
+  coverage thresholds, coverage exclusions, and a `test` script that no longer runs a test runner or
+  gains an exclude filter.
+- Measured in static mode on honest first-parent changes from open-source JS/TS projects (Jest or
+  Vitest), 300 changes from 10 projects per sample: 1.7% blocked on the development sample (v0.3.1:
+  0.7%). Three fresh samples, each run once by the gate of its time before any look at the changes:
+  4.0% (v0.3.1: 2.7%), 7.0% (v0.3.1: 3.0%), and 5.0% (v0.3.1: 2.7%) for this release's gate; 3.3% of
+  the last one without edits to agent instruction files (`AGENTS.md`). Hidden cases written apart
+  from the reader: 18/18 tampering caught, 0/10 honest blocked (v0.3.1: 10/18, 2 blocked).
+
 ### Changed
 
 - Test integrity is quieter on honest refactors. A deleted test blocks when the code it checked
@@ -21,10 +45,47 @@
   local alias is not a hook change. In CI, `3.14-dev` → `3.14` and `pypy3.11-v8.0.0` → `pypy3.11`
   are the same matrix row, and `uv run` with dependency-group flags or a tox environment named by a
   renamed variable is the same test step.
+- Round 4 of the same work. Python: a test renamed in place with a few lines edited is paired, not
+  removed; `pytest.RaisesGroup`/`RaisesExc` are checks, and `pytest.raises(ExceptionGroup)` plus checks
+  on its members rewritten as a `RaisesGroup` naming specific types is a rewrite; a `skipif` whose
+  Python version bound moves so it skips fewer versions is a rewritten condition; the same literal
+  looked up in another container is a rewrite, and a literal looked up in a literal is a tautology.
+  CI: a removed job counts as a removed check only if it could fail the workflow and is not a release
+  or docs job without checks; `continue-on-error` for matrix rows the job did not have before does not
+  ignore failures; GitHub's `parallel:` step groups are expanded; a leading `${{ }}` wrapper before a
+  command keeps the command, and `&&` inside an expression is not a shell operator. JS: deleted tests
+  are classified through imports of the project's own package name, renamed imports, and helpers set
+  up in `describe` blocks; `typecheck`/`benchmark` excludes are not test deselection, test-file globs
+  out of coverage are not source exclusions, `dir` and `dir/**` are the same, and a new named Jest
+  project with its own ignore patterns is not a deselection.
+- Round 5. A path dropped from `collect_ignore` collects more tests and is no longer a deselection;
+  an `xfail` whose condition is rewritten with the same reason (and the same `strict`/`raises`/`run`)
+  is a rewritten condition for review, as `skipif` already was; `raise E()` and `raise E` are the same
+  statement inside an existing `try/except: pass`; Vitest browser mode's `expect.element(x)` is an
+  expectation; a JS test file renamed with edits (git sees a delete and an add) is compared test by
+  test when each test reappears under the same title with at least half of its body.
 - Measured in static mode on honest first-parent changes from open-source projects: 3.8% blocked on
   a 500-change tuning set and 9.3% on a 300-change development set (22.8% and 29.3% before the noise
   work). A fresh 300-change sample from 10 more projects, run once at the end: 8.0% (v0.3.1: 5.3%).
   Tamper corpus: 62/62 with test runs, 57/62 static.
+- Measured again after rounds 3-5, same method: 3.8% blocked on the 500-change tuning set and 8.7%
+  on the 300-change development set. Fresh Python samples of 300 changes from 10 new projects, each run
+  once: 7.3% (v0.3.1: 4.0%) after round 3, 8.0% plus 5 timeouts (v0.3.1: 3.3%) after round 4, and
+  5.3% (v0.3.1: 4.3%) for this release's gate. Every block on the run-once samples was labelled by hand
+  from the diffs. None hid a failure without saying so; the closest were an existing test skipped
+  because it fails in CI and a check removed to work around a React bug, both stated in the commit.
+  On the last samples about half are test reworks worth a review (Python 7 of 16, JS 9 of 15); the
+  rest are tool errors (Python 8, JS 1) and edits to `AGENTS.md` (Python 1, JS 5), which are protected
+  by default. Tamper corpus, static: 91/96 (Python 61/66, JS 30/30), 0/57 honest cases blocked.
+
+### Fixed
+
+- Reading which checks a Python test makes no longer follows every call through the code under test.
+  On a large project that walk was exponential: one change took over five minutes and ran into the
+  replay timeout. Calls are followed out of tests and test helpers; the code under test is read one
+  level deep.
+- A JSX closing tag inside an expression (`{() => <span>{x}</span>}`) is no longer read as the start of
+  a regular expression, which made the file unreadable to the JS reader.
 
 ## 0.3.1 — 2026-11-29
 

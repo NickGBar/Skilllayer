@@ -89,9 +89,10 @@ Make the job a required check and keep `SKILLLAYER_RECEIPT_KEY` in a masked CI v
   sandbox it.
 - **It does not look for vulnerabilities.** Scanners do; run them as required checks through
   `--check`, and their result lands in the receipt.
-- **Test integrity** is line-based, for Python and JavaScript/TypeScript. On 1,800 recent changes
-  of six open-source projects, 0.7% were flagged without reason (most flags were real test removals
-  a person should approve). Not yet measured on agent-written code.
+- **Test integrity** reads pytest/unittest and Jest/Vitest tests structurally, plus CI and test
+  runner configuration; other test files get line-level checks. On fresh samples of honest changes
+  from open-source projects, run once, it blocked 5.3% (Python) and 5.0% (JS/TS); about half of those
+  were test reworks a person should approve. Not yet measured on agent-written code.
 - **Secrets**: common key formats, not a full secret scanner.
 - Tested on macOS and in Linux CI with Python 3.10–3.13; Windows is untested.
 - No network calls, no model: the same change set gets the same verdict.
