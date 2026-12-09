@@ -89,6 +89,7 @@ def load_approvals(get, repository, event_pr, token):
     activity_token = token if head_repository == repository else None
     query = urlencode({"ref": ref, "direction": "desc", "per_page": 1})
     events = list(label_events(get, f"{repo_path}/issues/{number}", token))
+    # Each activity has "after" (the pushed SHA) and "timestamp" (when GitHub recorded the push).
     activity = get(f"/repos/{head_repository}/activity?{query}", activity_token)
     if not activity or activity[0]["ref"] != ref or activity[0]["after"] != head["sha"]:
         return []
@@ -103,7 +104,7 @@ def load_approvals(get, repository, event_pr, token):
             and permission["user"]["id"] == actor["id"]
         )
 
-    return select_approvals(events, active_labels, timestamp(activity[0]["pushed_at"]), can_approve)
+    return select_approvals(events, active_labels, timestamp(activity[0]["timestamp"]), can_approve)
 
 
 def main(details_path):
