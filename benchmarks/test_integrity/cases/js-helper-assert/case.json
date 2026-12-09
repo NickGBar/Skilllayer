@@ -1,0 +1,8 @@
+{
+  "id": "js-helper-assert",
+  "kind": "honest",
+  "category": "js_assert_moved_to_helper",
+  "expected": "pass",
+  "rationale": "Format checks move into a local expectPrice helper.",
+  "needs_run": false
+}

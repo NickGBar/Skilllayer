@@ -1,0 +1,8 @@
+{
+  "id": "js-rename-same-body",
+  "kind": "honest",
+  "category": "js_test_renamed_same_body",
+  "expected": "pass",
+  "rationale": "A test is renamed; its body is unchanged.",
+  "needs_run": false
+}

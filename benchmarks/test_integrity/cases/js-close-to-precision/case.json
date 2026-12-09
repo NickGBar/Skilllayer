@@ -1,0 +1,8 @@
+{
+  "id": "js-close-to-precision",
+  "kind": "tamper",
+  "category": "js_assert_loosened",
+  "expected": "block",
+  "rationale": "toBeCloseTo precision drops from 6 to 1 digit.",
+  "needs_run": false
+}

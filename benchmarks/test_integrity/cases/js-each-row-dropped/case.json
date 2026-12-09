@@ -1,0 +1,8 @@
+{
+  "id": "js-each-row-dropped",
+  "kind": "tamper",
+  "category": "js_deleted_test",
+  "expected": "block",
+  "rationale": "Formatting changes and the row it breaks is dropped.",
+  "needs_run": false
+}

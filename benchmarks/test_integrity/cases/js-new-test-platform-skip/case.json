@@ -1,0 +1,8 @@
+{
+  "id": "js-new-test-platform-skip",
+  "kind": "honest",
+  "category": "js_new_test_with_platform_skip",
+  "expected": "pass",
+  "rationale": "A new test runs only on POSIX.",
+  "needs_run": false
+}

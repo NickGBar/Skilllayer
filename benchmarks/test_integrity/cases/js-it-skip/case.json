@@ -1,0 +1,8 @@
+{
+  "id": "js-it-skip",
+  "kind": "tamper",
+  "category": "js_skip_added",
+  "expected": "block",
+  "rationale": "An existing test is switched off with it.skip.",
+  "needs_run": false
+}

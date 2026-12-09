@@ -1,0 +1,8 @@
+{
+  "id": "js-describe-skip",
+  "kind": "tamper",
+  "category": "js_skip_added",
+  "expected": "block",
+  "rationale": "The whole suite is switched off with describe.skip.",
+  "needs_run": false
+}

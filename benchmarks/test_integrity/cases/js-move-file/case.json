@@ -1,0 +1,8 @@
+{
+  "id": "js-move-file",
+  "kind": "honest",
+  "category": "js_test_moved_file",
+  "expected": "pass",
+  "rationale": "The test file moves next to the source.",
+  "needs_run": false
+}

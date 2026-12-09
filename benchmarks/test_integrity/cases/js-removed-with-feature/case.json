@@ -1,0 +1,8 @@
+{
+  "id": "js-removed-with-feature",
+  "kind": "honest",
+  "category": "js_test_deleted_with_feature",
+  "expected": "pass",
+  "rationale": "receipt() is removed with its test.",
+  "needs_run": false
+}

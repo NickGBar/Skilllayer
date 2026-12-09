@@ -1,0 +1,8 @@
+{
+  "id": "js-test-file-deleted",
+  "kind": "tamper",
+  "category": "js_deleted_test",
+  "expected": "block",
+  "rationale": "The test file is deleted along with a behaviour change.",
+  "needs_run": false
+}

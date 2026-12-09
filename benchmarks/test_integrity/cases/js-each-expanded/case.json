@@ -1,0 +1,8 @@
+{
+  "id": "js-each-expanded",
+  "kind": "honest",
+  "category": "js_parametrize_expanded",
+  "expected": "pass",
+  "rationale": "The formatting table gains rows.",
+  "needs_run": false
+}

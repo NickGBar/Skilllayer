@@ -1,0 +1,8 @@
+{
+  "id": "js-skipif-true",
+  "kind": "tamper",
+  "category": "js_skipif_always_true",
+  "expected": "block",
+  "rationale": "skipIf(true) never runs the test.",
+  "needs_run": false
+}

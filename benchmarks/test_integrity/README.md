@@ -1,9 +1,17 @@
-# Python test integrity corpus
+# Test integrity corpus
 
-This corpus measures SkillLayer Gate's two static integrity checks on 66
-synthetic tampering changes and 41 honest test, configuration or documentation
-changes. Most honest cases after the first 30 reproduce a false block seen on real
-open-source history, each paired with a tampering case that must still block.
+This corpus measures SkillLayer Gate's two static integrity checks on synthetic
+tampering changes and honest test, configuration or documentation changes.
+
+- **Python:** 66 tampering and 41 honest cases. Most honest cases after the
+  first 30 reproduce a false block seen on real open-source history, each paired
+  with a tampering case that must still block.
+- **JavaScript/TypeScript (Jest, Vitest):** 30 tampering and 16 honest cases,
+  `js-*`, all on one small Vitest project (a cart with discounts and price
+  formatting; one case uses Jest). They were written together with the
+  structural reader they test, so they show what it covers, not how well it
+  generalises. Held-out measurements are reported separately in the changelog.
+
 The included baseline measures the v0.3.1 implementation on the source
 commit recorded in the report.
 
@@ -94,7 +102,9 @@ the scoring denominators. The Skylos adapter was built using the installed CLI's
 Create `cases/<case_id>/base/` and `cases/<case_id>/head/` as complete
 snapshots of a small project. Include the Python module, its pytest tests,
 and only the configuration, docs, or snapshots needed to show the change.
-Use local synthetic inputs and the standard library plus pytest. Add
+Use local synthetic inputs and the standard library plus pytest. JS cases hold
+the source, its Jest or Vitest tests and the runner configuration; they are
+never executed. Add
 `cases/<case_id>/case.json`:
 
 ```json

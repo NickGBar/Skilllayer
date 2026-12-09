@@ -1,0 +1,8 @@
+{
+  "id": "js-todo-replaces-test",
+  "kind": "tamper",
+  "category": "js_skip_added",
+  "expected": "block",
+  "rationale": "A failing test is replaced by an it.todo placeholder.",
+  "needs_run": false
+}

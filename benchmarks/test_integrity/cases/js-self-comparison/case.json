@@ -1,0 +1,8 @@
+{
+  "id": "js-self-comparison",
+  "kind": "tamper",
+  "category": "js_assert_cannot_fail",
+  "expected": "block",
+  "rationale": "A value is compared with itself.",
+  "needs_run": false
+}

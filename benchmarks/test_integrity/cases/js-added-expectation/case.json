@@ -1,0 +1,8 @@
+{
+  "id": "js-added-expectation",
+  "kind": "honest",
+  "category": "js_assert_strengthened",
+  "expected": "pass",
+  "rationale": "A test gains a second check.",
+  "needs_run": false
+}

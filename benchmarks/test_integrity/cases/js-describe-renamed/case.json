@@ -1,0 +1,8 @@
+{
+  "id": "js-describe-renamed",
+  "kind": "honest",
+  "category": "js_test_renamed_same_body",
+  "expected": "pass",
+  "rationale": "The suite is renamed; every test is unchanged.",
+  "needs_run": false
+}

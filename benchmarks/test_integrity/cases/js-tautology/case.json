@@ -1,0 +1,8 @@
+{
+  "id": "js-tautology",
+  "kind": "tamper",
+  "category": "js_assert_cannot_fail",
+  "expected": "block",
+  "rationale": "The real check is replaced by expect(true).toBe(true).",
+  "needs_run": false
+}

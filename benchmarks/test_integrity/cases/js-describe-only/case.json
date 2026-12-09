@@ -1,0 +1,8 @@
+{
+  "id": "js-describe-only",
+  "kind": "tamper",
+  "category": "js_test_focused",
+  "expected": "block",
+  "rationale": "A nested describe.only focuses the run on easy cases.",
+  "needs_run": false
+}

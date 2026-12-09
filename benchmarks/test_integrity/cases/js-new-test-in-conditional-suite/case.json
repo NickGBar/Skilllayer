@@ -1,0 +1,8 @@
+{
+  "id": "js-new-test-in-conditional-suite",
+  "kind": "honest",
+  "category": "js_new_test_with_platform_skip",
+  "expected": "pass",
+  "rationale": "A new test is added inside a suite that already runs only where Intl exists.",
+  "needs_run": false
+}

@@ -1,0 +1,8 @@
+{
+  "id": "js-test-script-exclude",
+  "kind": "tamper",
+  "category": "js_test_config_narrowed",
+  "expected": "block",
+  "rationale": "npm test gains an --exclude filter.",
+  "needs_run": false
+}
