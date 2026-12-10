@@ -173,3 +173,31 @@ def codequality_issues(receipt: dict[str, Any], *, lang: str = "en") -> list[dic
             issues.append(_issue(name, f"{name}: exit {result.get('exit_code')} — {result.get('command')}", "blocker",
                                  anchor, 1, "failed"))
     return issues
+
+
+# GitHub Actions workflow commands: one annotation per issue, shown on the pull request's diff and
+# in the run summary. In warn mode nothing is an error: the gate only reports.
+_GITHUB_LEVEL = {"blocker": "error", "critical": "error", "major": "warning"}
+
+
+def _escape_data(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_property(text: str) -> str:
+    return _escape_data(text).replace(":", "%3A").replace(",", "%2C")
+
+
+def github_annotations(issues: list[dict[str, Any]], *, mode: str = "block") -> list[str]:
+    """``::error``/``::warning``/``::notice`` lines for the Code Quality issues of a receipt."""
+    lines = []
+    for issue in issues:
+        level = _GITHUB_LEVEL.get(issue.get("severity", ""), "notice")
+        if mode == "warn" and level == "error":
+            level = "warning"
+        location = issue.get("location") or {}
+        path = location.get("path") or "."
+        title = _escape_property(issue.get("check_name", "skilllayer"))
+        where = "" if path == "." else f"file={_escape_property(path)},line={(location.get('lines') or {}).get('begin', 1)},"
+        lines.append(f"::{level} {where}title={title}::{_escape_data(issue.get('description', ''))}")
+    return lines

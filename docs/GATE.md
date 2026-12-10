@@ -44,6 +44,15 @@ cp examples/gate/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 job needs the full history (`GIT_DEPTH: "0"`, `fetch-depth: 0`) and the project's test
 dependencies.
 
+**Pilot first, in warn mode:** [`examples/gate/gitlab-ci-warn.yml`](../examples/gate/gitlab-ci-warn.yml)
+and [`examples/gate/github-actions-warn.yml`](../examples/gate/github-actions-warn.yml) run the
+same checks with `--mode warn` and never fail the pipeline or hold a merge. On GitLab a finding
+turns the gate job orange ("passed with warnings") and appears in the Code Quality tab at its file
+and line; on GitHub each finding is an annotation on the pull request's diff
+(`--github-annotations`) and the full report is in the run summary. Receipts and `events.jsonl`
+are kept as artifacts, for counting how often the gate spoke and whether it was right. Switch to
+the files without `-warn` to start blocking.
+
 **Walk-through:** `examples/gate/run_demo.sh` runs four canned agent change sets through the gate
 and then tampers with a receipt (`DEMO_LANG=ru` for a Russian narration and report).
 

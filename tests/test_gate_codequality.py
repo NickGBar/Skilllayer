@@ -161,3 +161,56 @@ def test_cli_writes_the_report_when_it_blocks(repo, tmp_path, capsys):
     issues = json.loads(report.read_text())
     _valid(issues)
     assert any(i["severity"] == "blocker" for i in issues)
+
+
+# --- GitHub annotations and the warn-mode CI examples --------------------------------------------
+
+def test_github_annotations_levels_and_escaping():
+    from skilllayer.codequality import github_annotations
+
+    issues = [
+        {"severity": "blocker", "check_name": "skilllayer/secrets", "description": "secret: aws\nline two 100%",
+         "location": {"path": "src/a,b:c.py", "lines": {"begin": 7}}},
+        {"severity": "major", "check_name": "skilllayer/test_integrity", "description": "review",
+         "location": {"path": "tests/t.py", "lines": {"begin": 3}}},
+        {"severity": "info", "check_name": "skilllayer/tests", "description": "whole change set",
+         "location": {"path": ".", "lines": {"begin": 1}}},
+    ]
+    assert github_annotations(issues) == [
+        "::error file=src/a%2Cb%3Ac.py,line=7,title=skilllayer/secrets::secret: aws%0Aline two 100%25",
+        "::warning file=tests/t.py,line=3,title=skilllayer/test_integrity::review",
+        "::notice title=skilllayer/tests::whole change set",
+    ]
+    assert [line.split(" ")[0] for line in github_annotations(issues, mode="warn")] == ["::warning", "::warning", "::notice"]
+
+
+def test_cli_warn_mode_reports_a_weakened_test_as_annotations_and_exits_0(repo, tmp_path, capsys):
+    _commit(repo, "weaken", {
+        "tests/test_auth.py": "import pytest\n" + _TEST.replace("def test_login_type", "@pytest.mark.skip\ndef test_login_type"),
+    })
+    code = main(["gate", "--repo", str(repo), "--base", "main", "--test-command", " ".join(PYTEST), "--mode", "warn",
+                 "--receipt-dir", str(tmp_path / "r"), "--github-annotations"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "::warning file=tests/test_auth.py," in out
+    assert "::error" not in out
+    blocked = main(["gate", "--repo", str(repo), "--base", "main", "--test-command", " ".join(PYTEST),
+                    "--receipt-dir", str(tmp_path / "r2"), "--github-annotations"])
+    assert blocked == 2 and "::error file=tests/test_auth.py," in capsys.readouterr().out
+
+
+_EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "gate"
+
+
+def test_warn_mode_examples_never_fail_the_pipeline():
+    yaml = pytest.importorskip("yaml")
+    gitlab = yaml.safe_load((_EXAMPLES / "gitlab-ci-warn.yml").read_text())
+    job = gitlab["skilllayer-gate"]
+    script = "\n".join(job["script"])
+    assert job["allow_failure"] is True and "--mode warn" in script and "--codequality" in script
+    assert [line for line in script.splitlines() if "exit " in line and "exit 42" not in line] == []
+    assert "skilllayer-decision" not in gitlab
+    github = yaml.safe_load((_EXAMPLES / "github-actions-warn.yml").read_text())
+    step = next(s for s in github["jobs"]["gate"]["steps"] if "skilllayer gate" in s.get("run", ""))
+    assert step["continue-on-error"] is True
+    assert "--mode warn" in step["run"] and "--github-annotations" in step["run"]

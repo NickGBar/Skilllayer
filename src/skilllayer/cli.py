@@ -270,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     gate_parser.add_argument("--receipt-dir", default=None, help="Directory for the receipt. Defaults to the per-user SkillLayer data directory, outside the repository.")
     gate_parser.add_argument("--no-receipt", action="store_true", help="Do not write a receipt.")
     gate_parser.add_argument("--event-log", default=None, help="Append one JSON line per run to this file, for a SIEM forwarder.")
+    gate_parser.add_argument("--github-annotations", action="store_true", help="Also print each finding as a GitHub Actions annotation (::error / ::warning / ::notice with file and line), shown on the pull request's diff. In --mode warn no annotation is an error.")
     gate_parser.add_argument("--codequality", default=None, metavar="FILE", help="Also write the findings as a GitLab Code Quality report (a JSON array) to FILE, for artifacts:reports:codequality. GitLab shows it in the merge request's Reports tab on every tier. Written on every verdict, including an empty array.")
     gate_parser.add_argument("--verify-receipt", default=None, metavar="FILE", help="Check a receipt's digest, and its HMAC when SKILLLAYER_RECEIPT_KEY is set, then exit.")
     gate_parser.add_argument("--lang", choices=list(gate_core.LANGUAGES), default=None, help="Language of the console report. Defaults to $SKILLLAYER_LANG, then en. Receipts, JSON and the event log keep English keys.")
@@ -795,6 +796,10 @@ def handle_gate(args: argparse.Namespace) -> int:
         print(json.dumps({**receipt, "receipt_path": str(path) if path else None}, indent=2, ensure_ascii=False))
     else:
         print(gate_core.render_gate_report(receipt, receipt_path=path, lang=lang))
+    if args.github_annotations:
+        from .codequality import codequality_issues, github_annotations
+        for line in github_annotations(codequality_issues(receipt, lang=lang), mode=receipt["mode"]):
+            print(line)
     if not receipt["blocked"]:
         return 0
     return 2 if receipt["verdict"] == gate_core.GATE_BLOCKED else 3

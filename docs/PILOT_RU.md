@@ -80,15 +80,28 @@ skilllayer gate --base origin/main --mode warn --lang ru \
 
 ## Шаг 3. В CI, по-прежнему в режиме наблюдения
 
-Возьмите готовый файл:
+Возьмите готовый файл режима наблюдения:
 
-- GitHub Actions — [`examples/gate/github-actions.yml`](../examples/gate/github-actions.yml)
-- GitLab CI — [`examples/gate/gitlab-ci.yml`](../examples/gate/gitlab-ci.yml)
+- GitHub Actions — [`examples/gate/github-actions-warn.yml`](../examples/gate/github-actions-warn.yml)
+- GitLab CI — [`examples/gate/gitlab-ci-warn.yml`](../examples/gate/gitlab-ci-warn.yml)
+
+Оба файла никогда не валят проверку и не держат слияние. Находки видны так:
+
+- **GitHub:** жёлтые пометки прямо в диффе пулл-реквеста (вкладка Files changed), полный
+  отчёт — в сводке запуска (Actions → запуск);
+- **GitLab:** задача гейта оранжевая («passed with warnings»), если гейт что-то нашёл;
+  каждая находка — во вкладке Reports → Code Quality у своего файла и строки.
+
+Расписки и `events.jsonl` в обоих случаях лежат в артефактах задачи.
 
 В скопированном файле поставьте ту же версию, что в шаге 1: в строке
 `pip install` замените `git+https://github.com/NickGBar/Skilllayer.git` на
 `git+https://github.com/NickGBar/Skilllayer.git@v0.3.1`. Иначе CI поставит
 последнюю версию из `main`.
+
+Флага `--github-annotations` (пометки в диффе на GitHub) в 0.3.1 ещё нет: с этой
+версией уберите его из файла, иначе шаг гейта упадёт, а `continue-on-error`
+скроет это. Флаг появится в 0.4.0.
 
 Суть одна:
 
@@ -208,7 +221,8 @@ skilllayer cases summary --receipt-dir ~/skilllayer-pilot --lang ru
 
 ## Если решите включить всерьёз
 
-Убрать `--mode warn` и сделать задачу обязательной. Тогда изменение, не прошедшее
+Перейти на файлы без `-warn` ([`github-actions.yml`](../examples/gate/github-actions.yml),
+[`gitlab-ci.yml`](../examples/gate/gitlab-ci.yml)) и сделать задачу обязательной. Тогда изменение, не прошедшее
 проверки, не вливается.
 
 Там, где решает человек — осознанно удалили тест, обдуманно тронули закрытую
