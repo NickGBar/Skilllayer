@@ -46,16 +46,16 @@
 ## Шаг 1. Установка
 
 ```bash
-pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.3.1
+pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.4.0
 ```
 
-Метка `v0.3.1` фиксирует версию на весь пилот: всё, что мы посчитаем, будет
+Метка `v0.4.0` фиксирует версию на весь пилот: всё, что мы посчитаем, будет
 относиться к одной версии. Обновляемся, только когда договоримся.
 
 Проверить:
 
 ```bash
-skilllayer --version   # 0.3.1
+skilllayer --version   # 0.4.0
 skilllayer gate --help
 ```
 
@@ -94,14 +94,11 @@ skilllayer gate --base origin/main --mode warn --lang ru \
 
 Расписки и `events.jsonl` в обоих случаях лежат в артефактах задачи.
 
-В скопированном файле поставьте ту же версию, что в шаге 1: в строке
-`pip install` замените `git+https://github.com/NickGBar/Skilllayer.git` на
-`git+https://github.com/NickGBar/Skilllayer.git@v0.3.1`. Иначе CI поставит
+В скопированном файле поставьте ту же версию, что в шаге 1: замените
+`git+https://github.com/NickGBar/Skilllayer.git` на
+`git+https://github.com/NickGBar/Skilllayer.git@v0.4.0` (на GitHub — в строке
+`pip install`, на GitLab — в переменной `SKILLLAYER_PIP_SPEC`). Иначе CI поставит
 последнюю версию из `main`.
-
-Флага `--github-annotations` (пометки в диффе на GitHub) в 0.3.1 ещё нет: с этой
-версией уберите его из файла, иначе шаг гейта упадёт, а `continue-on-error`
-скроет это. Флаг появится в 0.4.0.
 
 Суть одна:
 
