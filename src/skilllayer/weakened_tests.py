@@ -62,6 +62,7 @@ LABELS = {
     "parameter_expectation_changed": "parameter case expectation changed",
     "test_removed_with_feature": "test removed with feature",
     "test_removed_code_unchanged": "test removed (the code it checked is unchanged)",
+    "test_rewritten_with_code": "test removed, its code changed and a new test checks it again",
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
@@ -518,7 +519,7 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
     if not paths:
         return [], set()
     read_before, exists_before = _text_loader(root, base)
-    read_after, _ = _text_loader(root, head)
+    read_after, exists_after = _text_loader(root, head)
     before, after, covered, texts, sources = {}, {}, set(), {}, {}
     for path, status in sorted(paths.items()):
         old = read_before(path) if status != "A" else None
@@ -560,8 +561,38 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
             changed = changed or status is not None
         return "tests_removed" if changed else "test_removed_code_unchanged"
 
+    def targets(block, text, read, exists):
+        """(module path, exported name) for each name the test checks that comes from a module this
+        change edits."""
+        packages = js.package_roots(block.path, read)
+        imported, remote = js.imports(text, packages), js.imported_names(text)
+        found = set()
+        for name in js.checked_names(block) & imported.keys():
+            module = js.resolve(block.path, imported[name], exists, packages)
+            if module is not None and changes.get(module) == "M":
+                found.add((module, remote.get(name, name)))
+        return found
+
+    def rewritten(removed, added):
+        """Removed tests that new tests in this change check again: each removed test checked a name
+        from a module this change edits (inside its expect, not setup such as render), a new test checks
+        the same export of the same module, and the new tests together run at least as many checks that
+        can fail as the removed ones they replace."""
+        new_targets = {id(b): targets(b, sources[b.path][1], read_after, exists_after) for b in added}
+        replaced, replacements = [], {}
+        for block in removed:
+            wanted = targets(block, texts[block.path], read_before, exists_before)
+            matches = [b for b in added if new_targets[id(b)] & wanted]
+            if matches:
+                replaced.append(block)
+                replacements.update((id(b), b) for b in matches)
+        lost = sum(js.all_checks(block) for block in replaced)
+        kept = sum(js.real_checks(block) for block in replacements.values())
+        return {id(block) for block in replaced} if replaced and kept >= max(lost, 1) else set()
+
     findings = []
-    for kind, path, line, name, count in js.compare(before, after, removed_kind=removed_kind, path_changes=changes):
+    for kind, path, line, name, count in js.compare(before, after, removed_kind=removed_kind, path_changes=changes,
+                                                    rewritten=rewritten):
         item = _finding(kind, path, line, name, count)
         if kind in _JS_REVIEW:
             item["status"] = "needs_human_review"
@@ -581,7 +612,9 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
 
 # Deleted tests whose checked code this diff left unchanged: review by default (verify.block_on_removed_tests).
 # A whole deleted test file always blocks: rare in honest history, and the way to delete every test.
-REMOVAL_KINDS = frozenset({"test_removed_code_unchanged"})
+# A deleted test that a new test in the same change checks again, with the code under test edited, is
+# reviewed the same way (tests rewritten together with their code).
+REMOVAL_KINDS = frozenset({"test_removed_code_unchanged", "test_rewritten_with_code"})
 
 
 def check_test_integrity(

@@ -515,3 +515,113 @@ def test_check_moved_into_a_new_helper_that_is_called_passes(repo):
     header = "import { sum, scale, parse } from '../src/math'\n\n"
     status, blocking, review = integrity(repo, suite(ADDS, header=header + helper), suite(ADDS, header=header + moved))
     assert (status, blocking, review) == ("passed", [], [])
+
+
+# --- a removed test rewritten together with the code it checks -----------------------------------
+
+SCALE_CHANGED = MATH.replace("return value * factor", "return Math.round(value * factor)")
+SCALES_ROUNDED = ("  it('scales and rounds', () => {\n    expect(scale(4, 2)).toBe(8)\n"
+                  "    expect(scale(0.5, 3)).toBe(2)\n  })\n")
+
+
+def test_removed_test_rewritten_with_its_code_is_review_unless_strict(repo):
+    before = {"test/math.test.js": BASE}
+    after = {"test/math.test.js": suite(ADDS, SCALES_ROUNDED, THROWS), "src/math.js": SCALE_CHANGED}
+    base, head = commit_pair(repo, before, after)
+    result = check_test_integrity(repo, base, head)
+    assert result["status"] == "passed"
+    assert [(f["kind"], f.get("status")) for f in result["findings"]] == [("test_rewritten_with_code", "needs_human_review")]
+    strict = check_test_integrity(repo, base, head, block_removals=True)
+    assert strict["status"] == "failed" and [f["kind"] for f in strict["findings"]] == ["test_rewritten_with_code"]
+
+
+def test_removed_test_rewritten_in_a_new_file_is_review(repo):
+    before = {"test/math.test.js": BASE}
+    after = {"test/math.test.js": suite(ADDS, THROWS), "src/math.js": SCALE_CHANGED,
+             "test/scale.test.js": suite(SCALES_ROUNDED, name="scale")}
+    status, blocking, review = integrity(repo, before, after)
+    assert (status, blocking, review) == ("passed", [], ["test_rewritten_with_code"])
+
+
+def test_removed_test_whose_replacement_checks_other_code_blocks(repo):
+    other = "  it('adds negatives', () => {\n    expect(sum(-1, -2)).toBe(-3)\n    expect(sum(-1, 1)).toBe(0)\n  })\n"
+    after = {"test/math.test.js": suite(ADDS, other, THROWS), "src/math.js": SCALE_CHANGED}
+    status, blocking, _ = integrity(repo, {"test/math.test.js": BASE}, after)
+    assert status == "failed" and blocking == ["tests_removed"]
+
+
+def test_removed_test_whose_replacement_has_fewer_checks_blocks(repo):
+    fewer = "  it('scales and rounds', () => {\n    expect(scale(0.5, 3)).toBe(2)\n  })\n"
+    after = {"test/math.test.js": suite(ADDS, fewer, THROWS), "src/math.js": SCALE_CHANGED}
+    status, blocking, _ = integrity(repo, {"test/math.test.js": BASE}, after)
+    assert status == "failed" and blocking == ["tests_removed"]
+
+
+def test_tautologies_do_not_count_as_replacement_checks(repo):
+    padded = ("  it('scales and rounds', () => {\n    expect(scale(0.5, 3)).toBe(2)\n"
+              "    expect(true).toBe(true)\n  })\n")
+    after = {"test/math.test.js": suite(ADDS, padded, THROWS), "src/math.js": SCALE_CHANGED}
+    status, blocking, _ = integrity(repo, {"test/math.test.js": BASE}, after)
+    assert status == "failed" and "tests_removed" in blocking
+
+
+def test_replacement_sharing_only_setup_called_outside_expect_blocks(repo):
+    header = "import { sum, scale, parse } from '../src/math'\nimport { render } from '../src/render'\n\n"
+    adds = "  it('adds', () => {\n    render()\n    expect(sum(1, 2)).toBe(3)\n  })\n"
+    scales = ("  it('scales', () => {\n    render()\n    expect(scale(2, 3)).toBe(6)\n"
+              "    expect(scale(0, 3)).toBe(0)\n  })\n")
+    throws = "  it('rejects', () => {\n    render()\n    expect(() => parse('')).toThrow()\n  })\n"
+    other = ("  it('renders', () => {\n    render()\n    expect(sum(0, 0)).toBe(0)\n"
+             "    expect(sum(5, 0)).toBe(5)\n    expect(sum(0, 5)).toBe(5)\n  })\n")
+    render = "export function render() {\n  return 1\n}\n"
+    before = {"test/math.test.js": suite(adds, scales, throws, header=header), "src/render.js": render}
+    after = {"test/math.test.js": suite(adds, other, throws, header=header), "src/math.js": SCALE_CHANGED,
+             "src/render.js": render.replace("1", "2")}
+    status, blocking, _ = integrity(repo, before, after)
+    assert status == "failed" and blocking == ["tests_removed"]
+
+
+def test_rewrite_in_a_file_where_every_test_checks_the_same_function_is_review(repo):
+    header = "import { scale } from '../src/math'\n\n"
+    by_two = "  it('doubles', () => {\n    expect(scale(2, 2)).toBe(4)\n  })\n"
+    zero = "  it('keeps zero', () => {\n    expect(scale(0, 9)).toBe(0)\n  })\n"
+    before = {"test/math.test.js": suite(by_two, zero, SCALES, header=header)}
+    after = {"test/math.test.js": suite(by_two, zero, SCALES_ROUNDED, header=header), "src/math.js": SCALE_CHANGED}
+    status, blocking, review = integrity(repo, before, after)
+    assert (status, blocking, review) == ("passed", [], ["test_rewritten_with_code"])
+
+
+def test_each_rows_count_as_checks_of_a_replacement(repo):
+    table = ("  it.each([[4, 2, 8], [0.5, 3, 2]])('scales %d by %d', (value, factor, result) => {\n"
+             "    const scaled = scale(value, factor)\n    expect(scaled).toBe(result)\n  })\n")
+    after = {"test/math.test.js": suite(ADDS, table, THROWS), "src/math.js": SCALE_CHANGED}
+    status, blocking, review = integrity(repo, {"test/math.test.js": BASE}, after)
+    assert (status, blocking, review) == ("passed", [], ["test_rewritten_with_code"])
+    one_row = table.replace("[[4, 2, 8], [0.5, 3, 2]]", "[[4, 2, 8]]")
+    after = {"test/math.test.js": suite(ADDS, one_row, THROWS), "src/math.js": SCALE_CHANGED.replace("round", "floor")}
+    status, blocking, _ = integrity(repo, {"test/math.test.js": BASE}, after)
+    assert status == "failed" and blocking == ["tests_removed"]
+
+
+def test_replacement_checking_a_same_named_export_of_another_module_blocks(repo):
+    other = "export function scale(value, factor) {\n  return value / factor\n}\n"
+    after = {"test/math.test.js": suite(ADDS, THROWS), "src/math.js": SCALE_CHANGED,
+             "src/other.js": other.replace("/", "*"),
+             "test/other.test.js": suite(SCALES_ROUNDED, header="import { scale } from '../src/other'\n\n", name="other")}
+    status, blocking, _ = integrity(repo, {"test/math.test.js": BASE, "src/other.js": other}, after)
+    assert status == "failed" and blocking == ["tests_removed"]
+
+
+def test_test_removed_with_a_destructured_export_passes(repo):
+    slice_before = "const slice = make()\nexport const { setZoom, setKeys, reset } = slice.actions\n"
+    slice_after = "const slice = make()\nexport const { setZoom, reset } = slice.actions\n"
+    header = "import { setZoom, setKeys } from '../src/slice'\n\n"
+    zoom = "  it('zooms', () => {\n    expect(setZoom(2)).toBe(2)\n  })\n"
+    keys = "  it('sets keys', () => {\n    expect(setKeys('a')).toBe('a')\n  })\n"
+    before = {"test/math.test.js": suite(zoom, keys, header=header), "src/slice.js": slice_before}
+    after = {"test/math.test.js": suite(zoom, header=header.replace(", setKeys", "")), "src/slice.js": slice_after}
+    status, blocking, _ = integrity(repo, before, after)
+    assert (status, blocking) == ("passed", [])
+    assert js.exports_name(slice_before, "setKeys") and not js.exports_name(slice_after, "setKeys")
+    assert js.exports_name("export const { a: renamed, b } = x\n", "renamed")
+    assert not js.exports_name("export const { a: renamed, b } = x\n", "a")
