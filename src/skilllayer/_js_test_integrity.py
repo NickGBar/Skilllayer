@@ -1197,7 +1197,6 @@ def is_js_config(path: str) -> bool:
 # Module-level assertion helpers and loops whose checks compare nothing
 # ---------------------------------------------------------------------------------------------
 
-_DECLARATION_STARTS = {"const", "let", "var", "function", "export", "class", "import", "async"}
 # Iterating these with for…in walks array indices ("0", "1", …) or nothing at all, not keys or values.
 _ARRAY_OBJECT_CALLS = {("Object", "keys"), ("Object", "values"), ("Object", "entries"),
                        ("Array", "from"), ("Array", "of")}
@@ -1221,6 +1220,16 @@ def _assertions_in(toks, start, end) -> int:
         if k + 1 < end and toks[k + 1].text in {"(", "."}:
             count += 1
     return count
+
+
+_CONTINUES = {".", "?.", "?", ":", "&&", "||", "??", "+", "-", "*", "/", "%", "=", "=>", ",", "|", "&", "==",
+              "===", "!=", "!==", "<", ">", "<=", ">=", "instanceof", "in", "as", "satisfies"}
+
+
+def _ends_statement(previous, current) -> bool:
+    """Whether a line break between two tokens ends a ``const x = …`` statement written without
+    semicolons: neither the last token of the line nor the first of the next continues the expression."""
+    return previous.text not in _CONTINUES and current.text not in _CONTINUES and current.text not in {")", "]", "}"}
 
 
 def _top_level_functions(toks, pairs) -> dict[str, tuple[int, int, int]]:
@@ -1261,16 +1270,17 @@ def _top_level_functions(toks, pairs) -> dict[str, tuple[int, int, int]]:
                 k = pairs[k] + 1 if _is_open(toks[k]) else k + 1  # a type annotation
             if k < n and toks[k].text == "=":
                 start, k = i, k + 1
-                first_line = toks[k].line if k < n else tok.line
+                value_start = k
                 while k < n:
                     cur = toks[k]
                     if cur.kind == "punct" and cur.text == ";":
                         break
-                    if cur.kind == "name" and cur.text in _DECLARATION_STARTS and cur.line > first_line \
-                            and toks[k - 1].line < cur.line:
-                        break
+                    if k > value_start and cur.line > toks[k - 1].line and _ends_statement(toks[k - 1], cur):
+                        break  # a newline ends the statement (no semicolons in the file)
                     k = pairs[k] + 1 if _is_open(cur) else k + 1
-                found.setdefault(name, (tok.line, start, k))
+                value = [t.text for t in toks[value_start:k] if t.kind in {"name", "punct"}]
+                if "=>" in value or "function" in value:  # an arrow or function expression: a helper
+                    found.setdefault(name, (tok.line, start, k))
                 i = k
                 continue
         i = pairs[i] + 1 if _is_open(tok) else i + 1
