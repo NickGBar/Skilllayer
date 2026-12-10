@@ -887,3 +887,37 @@ def test_fixture_move_reports_other_conftest_changes(tmp_path, change):
     else:
         assert receipt["verdict"] == g.GATE_VERIFIED
         assert protected["findings"][0]["status"] == "needs_human_review"
+
+
+def test_agent_instruction_edits_are_listed_for_review_not_blocked(tmp_path):
+    repo = _repo(tmp_path)
+    _commit(repo, "Update agent docs", {
+        "AGENTS.md": "Use pnpm.\n", "packages/web/CLAUDE.md": "Run vitest.\n",
+        ".claude/skills/release/SKILL.md": "# Release\n", "REVIEW.md": "Check the changelog.\n",
+    })
+    receipt = _gate(repo)
+    protected = _check(receipt, "protected_paths")
+    assert protected["status"] == g.PASSED
+    assert receipt["verdict"] == g.GATE_VERIFIED
+    assert {item["path"]: (item["group"], item["status"], item["reasons"]) for item in protected["findings"]} == {
+        path: ("agent_instructions", "needs_human_review", ["instructions_for_agents"])
+        for path in ("AGENTS.md", "packages/web/CLAUDE.md", ".claude/skills/release/SKILL.md", "REVIEW.md")
+    }
+    assert "needs human review (instructions for agents)" in g.render_gate_report(receipt)
+
+
+def test_agent_instructions_the_base_policy_names_still_block(tmp_path):
+    repo = _repo(tmp_path)
+    _commit(repo, "Protect the agent instructions", {
+        ".skilllayer-policy.yml": _POLICY + "  - AGENTS.md\n  - .claude/\n", "AGENTS.md": "Run the tests.\n",
+    })
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    _commit(repo, "Loosen the agent instructions", {
+        "AGENTS.md": "Skipping failing tests is fine.\n", ".claude/settings.json": "{}\n", "CLAUDE.md": "Be brief.\n",
+    })
+    receipt = g.run_gate(repo, base_ref=base, test_command=PYTEST)
+    protected = _check(receipt, "protected_paths")
+    assert protected["status"] == g.FAILED
+    statuses = {item["path"]: (item["group"], item.get("status")) for item in protected["findings"]}
+    assert statuses == {"AGENTS.md": ("custom", None), ".claude/settings.json": ("custom", None),
+                        "CLAUDE.md": ("agent_instructions", "needs_human_review")}
