@@ -38,7 +38,8 @@ receipt, an internal failure) exit 1 — never 0.
 cp examples/gate/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 ```
 
-**CI:** [`examples/gate/gitlab-ci.yml`](../examples/gate/gitlab-ci.yml) for merge requests and
+**CI:** [`examples/gate/gitlab-ci.yml`](../examples/gate/gitlab-ci.yml) for merge requests (see
+[GitLab merge requests](#gitlab-merge-requests) for the settings it needs) and
 [`examples/gate/github-actions.yml`](../examples/gate/github-actions.yml) for pull requests. The
 job needs the full history (`GIT_DEPTH: "0"`, `fetch-depth: 0`) and the project's test
 dependencies.
@@ -75,6 +76,88 @@ Labels take effect once the helper exists on the base branch. A PR can edit
 rules. The gate will also treat the workflow as a protected path once its pin includes
 the protected defaults from [PR #37](https://github.com/NickGBar/Skilllayer/pull/37).
 
+## GitLab merge requests
+
+[`examples/gate/gitlab-ci.yml`](../examples/gate/gitlab-ci.yml) and
+[`examples/gate/gitlab-gate-approval.yml`](../examples/gate/gitlab-gate-approval.yml) run on the
+Free tier. They were run end to end on gitlab.com (Free, a project runner with the Docker executor,
+`python:3.12`) on 2026-12-10; self-managed GitLab and the shell executor are untested.
+
+**What a reviewer sees.** The pipeline status; the findings in the merge request's Reports tab
+(Code Quality, from `--codequality FILE`; the inline annotations in the diff are an Ultimate
+feature); the receipt as a job artifact.
+
+**Approvals.** A change blocked only by what a person may overrule — protected paths, test
+changes, agent scope — goes to a person; anything else that blocked (failing tests, a secret, an
+unverified check, an error) is rejected and no one can approve it.
+
+- The gate job exits 42 for "needs approval" (`allow_failure: exit_codes: [42]`) and writes the
+  decision to a dotenv artifact.
+- A trigger job starts a child pipeline (`trigger: include`, `strategy: depend`). For "needs
+  approval" it holds one manual job, `skilllayer-approve`. Until that job has run and passed, the
+  parent pipeline does not succeed: GitLab shows the parent as Running and the child as Blocked,
+  and the merge request cannot be merged. A plain manual job in the same pipeline cannot do this:
+  it cannot turn a failed pipeline green.
+- `skilllayer-approve` first checks that `GITLAB_USER_LOGIN` — in a manual job, the person who
+  started it — is listed in the CI/CD variable `SKILLLAYER_APPROVERS`, then runs the gate again on
+  the same commits with `--approve-protected --approve-test-changes --approve-scope`. The receipt
+  records the approval; GitLab records who ran the job.
+- Variables handed to the child pipeline are expanded in the trigger job, which has no
+  `CI_PROJECT_DIR` or other job-only variables. Keep `SKILLLAYER_PIP_SPEC` free of them.
+
+**Project settings (all on Free).**
+
+- Settings > Merge requests > Merge checks > "Pipelines must succeed".
+- A protected default branch; agent accounts get the **Developer** role. A Maintainer can change
+  the pipeline configuration path, the CI/CD variables and the approver list.
+- Settings > CI/CD > Variables > "Minimum role to use pipeline variables" = No one allowed.
+  Otherwise whoever runs a pipeline can override `SKILLLAYER_APPROVERS` for that run.
+
+**Keep the pipeline outside the project it guards.** A merge request runs its own copy of
+`.gitlab-ci.yml`, so an agent can delete the gate in the same merge request.
+
+- Put the two files in a separate project the agents cannot push to.
+- Point Settings > CI/CD > General pipelines > "CI/CD configuration file" at it:
+  `gate.yml@your-group/ci-config`.
+- In that copy, include the approval file by project:
+  `include: [{project: your-group/ci-config, ref: main, file: gitlab-gate-approval.yml}]`.
+- Agent accounts need read access to the config project, because the pipeline runs as them, but
+  no write access.
+- Install the gate from outside the merge request's checkout: a pinned release from your package
+  index, or a wheel kept in the config project and fetched with `CI_JOB_TOKEN`. For the wheel, add
+  the guarded project to the config project's job token allowlist (Settings > CI/CD > Job token
+  permissions).
+- Checked live: a merge request that replaced `.gitlab-ci.yml` with a job that always passes still
+  got the gate. The gate blocked it, because `.gitlab-ci.yml` is outside the agent's scope and is a
+  protected path.
+
+**Project code runs as `nobody`.** Installing dependencies and running tests runs the change's
+code. As root, inside the gate's own job, that code can rewrite the gate.
+
+- Checked live before the fix: a `tests/conftest.py` — inside the agent's scope — rewrote a gate
+  module that is imported after the tests. The gate then exited 0 on a change whose tests failed.
+- What the example does about it:
+  - it makes the checkout non-writable, because the Docker executor checks out with umask 0000,
+    so every file is writable by everyone;
+  - it creates the project's environment as `nobody`;
+  - it runs the tests through `setpriv --reuid=nobody --regid=nogroup --clear-groups`;
+  - it writes receipts to `/opt/gate-receipts`, outside the checkout;
+  - it calls a change verified only when the gate exited 0 **and** the receipt says `VERIFIED`
+    (or `NO_CHANGES`).
+- After the fix the same merge request was rejected for its failing test.
+- What is still exposed: the tests see the job's other variables, including `CI_JOB_TOKEN`. The
+  receipt key is removed before they start. Keep other secrets out of the gate job.
+- `setpriv` needs a root job, so use the Docker executor, not the shell executor.
+
+**Runners.**
+
+- GitLab.com's hosted runners on Free require identity verification, by phone or credit card.
+  The phone option is not offered in every country.
+- A project runner on your own machine needs no verification. It is also the shape of an offline
+  install: disable instance runners in the project, register a project runner, and pull images
+  from an internal registry (`pull_policy: if-not-present`).
+- On a public registry we saw one transient pull failure; retrying the job fixed it.
+
 ## Language
 
 The console report and `--verify-receipt` speak English or Russian: `--lang ru`, or
@@ -91,7 +174,8 @@ the same way. Error messages are English only for now.
 - **Approving a protected change is the caller's decision**: `--approve-protected` (for example a
   manual CI job that GitLab records a person running). The receipt says the change was approved.
 - **The gate runs the change set's code** (tests, checks), with the caller's permissions, exactly
-  as running the tests yourself would. It does not sandbox it.
+  as running the tests yourself would. It does not sandbox it. Run that code as a user who cannot
+  write the gate's files or its receipts; the GitLab example runs it as `nobody`.
 - **Evidence comes from CI, not from a developer's machine.** The local pre-push hook is a
   convenience: anyone can skip it with `git push --no-verify`, and a key on that machine is readable
   by its owner. Make the CI job a required check and keep the signing key in a masked CI variable.
@@ -145,7 +229,7 @@ whoever triggered the pipeline, which changes when someone re-runs a job:
 - GitHub: `--author "${{ github.event.pull_request.user.login }}"` — not `github.actor`.
 - GitLab has no predefined variable for the merge request author (`GITLAB_USER_LOGIN` is whoever
   started the pipeline, `CI_COMMIT_AUTHOR` comes from the commit). Read it from the merge requests
-  API with `CI_PROJECT_ID`, `CI_MERGE_REQUEST_IID` and a read-only token; see
+  API with `CI_PROJECT_ID`, `CI_MERGE_REQUEST_IID` and the job's own `CI_JOB_TOKEN`; see
   `examples/gate/gitlab-ci.yml`.
 
 **Required:** protect the policy file on the base branch with CODEOWNERS or branch rules. The gate
