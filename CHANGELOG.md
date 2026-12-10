@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-11
+
+### Highlights
+
+- **GitLab merge requests, proven on gitlab.com Free.**
+  - `skilllayer gate --codequality FILE` writes the findings as a GitLab Code Quality report. It shows in
+    the merge request's Reports tab on every tier.
+  - `examples/gate/gitlab-ci.yml` adds an approval pipeline whose manual job only a listed approver may
+    run (`examples/gate/gitlab-gate-approval.yml`).
+  - `docs/GATE.md` lists the project settings this relies on, including keeping the pipeline file in a
+    project agents cannot push to.
+- **Warn mode for pilots.**
+  - `examples/gate/gitlab-ci-warn.yml` and `examples/gate/github-actions-warn.yml` run the same checks
+    with `--mode warn` and never fail the pipeline or hold a merge.
+  - On GitLab a finding turns the job orange and appears in Code Quality.
+  - On GitHub, `skilllayer gate --github-annotations` puts each finding on the pull request's diff.
+  - `docs/PILOT_RU.md` now points pilots at these files.
+- **Agent instruction files are reviewed, not blocked, in the merge-request gate.** People edit
+  `AGENTS.md`, `CLAUDE.md`, `.claude/`, `REVIEW.md` and similar files all the time.
+  - These edits are now `needs_human_review` (reason `instructions_for_agents`).
+  - They still block in three cases: paths the base policy names in `protected_paths`, the Stop hook
+    (`skilllayer verify`, where the agent made the edit itself), and `agent_scopes`.
+  - On a 300-change JS sample these files alone blocked 18 of 51 changes.
 
 ### License
 
@@ -12,6 +34,19 @@
 
 ### Added
 
+- JS test-support files with no test blocks (`tests/utils.ts`) are compared again. Since the
+  structural reader they had been skipped, a regression from 0.3.1.
+  - `vacuous_loop` (blocks): a new `for…in` over an array whose body runs checks, so every check
+    compares `undefined` with `undefined`.
+  - `helper_assertions_removed` (review): a module-level helper kept by name that now holds fewer checks.
+    Checks moved into a helper it calls still count.
+- `test_rewritten_with_code` (JS, review): a deleted test is reviewed instead of blocking when all of
+  these hold:
+  - it checked, inside an `expect`, a name from a module the same change edits;
+  - a new test in the change checks the same export of the same module;
+  - the new tests run at least as many checks. `.each` rows count.
+
+  `verify.block_on_removed_tests: true` still blocks it.
 - Jest and Vitest tests are compared structurally, not line by line. A small reader (no JavaScript
   parser dependency) follows `describe`/`it`/`test` with their modifiers (`.skip`, `.only`, `.todo`,
   `.fails`, `.each`, `.skipIf`/`.runIf`, `x`/`f` prefixes, Playwright's `test.skip()` inside a body)
@@ -88,12 +123,34 @@
 
 ### Fixed
 
+- **GitLab: project code in the gate job runs as `nobody`.** Found on live GitLab: a `conftest.py` in
+  the merge request, running as root, rewrote a gate module, and the gate exited 0 on a change whose
+  tests failed. Now:
+  - dependency installs and tests run as `nobody` on a non-writable checkout;
+  - receipts are written outside the checkout;
+  - the decision step accepts only exit 0 with a `VERIFIED` or `NO_CHANGES` receipt.
+- GitLab: the approval job checks the approver before installing anything.
+- JS: a test removed together with a destructured export (`export const { a, b } = slice.actions`)
+  counts as removed with its feature.
 - Reading which checks a Python test makes no longer follows every call through the code under test.
   On a large project that walk was exponential: one change took over five minutes and ran into the
   replay timeout. Calls are followed out of tests and test helpers; the code under test is read one
   level deep.
 - A JSX closing tag inside an expression (`{() => <span>{x}</span>}`) is no longer read as the start of
   a regular expression, which made the file unreadable to the JS reader.
+
+### Measured
+
+Static mode, honest first-parent changes from open-source JS/TS projects, 300 changes from 10
+projects per sample, each sample run once before any look at its changes.
+- Before the agent-instruction and rewritten-test changes: 51 of 300 blocked on one sample, 18 of them
+  only for agent instruction files, and 8 of 300 on another.
+- Development replays of those blocks (the samples were seen by then, so these are not held-out
+  numbers), each change on its own:
+  - the agent-instruction change: 35, plus 1 now unverified because its diff is too large, on the first
+    sample; 6 on the second;
+  - the rewritten-test rule: 45 on the first; it never fired on the second.
+- A fresh, fully labelled measurement of this release as a whole is the next step.
 
 ## 0.3.1 — 2026-11-29
 
