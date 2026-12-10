@@ -488,6 +488,7 @@ def _read_body(block, toks, pairs, blocks):
     own = [k for k in range(start, end) if not any(a <= k <= b for a, b in nested)]
     block.body_key = _norm(toks[k] for k in own)
     block.names = {toks[k].text for k in own if toks[k].kind == "name"}
+    block.bindings = _scan_bindings(toks, pairs, own)
     lines: dict[int, list] = {}
     for k in own:
         lines.setdefault(toks[k].line, []).append(toks[k])
@@ -740,6 +741,11 @@ def exports_name(text: str | None, name: str) -> bool:
     for match in re.finditer(r"export\s*\{([^}]*)\}", text):
         if name in {part.split(" as ")[-1].strip() for part in match[1].split(",")}:
             return True
+    # export const { a, b: c, d = 1 } = slice.actions binds a, c and d.
+    for match in re.finditer(r"export\s+(?:const|let|var)\s*\{([^}]*)\}\s*=", text):
+        bound = {part.split("=")[0].split(":")[-1].strip().lstrip(".") for part in match[1].split(",")}
+        if name in bound:
+            return True
     return bool(re.search(rf"(?:module\.)?exports\.{re.escape(name)}\s*=|module\.exports\s*=\s*\{{[^}}]*\b{re.escape(name)}\b", text))
 
 
@@ -808,6 +814,32 @@ def _tautology(expect: Expect) -> bool:
         and not expect.negated
 
 
+def _rows(block) -> int:
+    return len(block.table) if block.table else 1
+
+
+def real_checks(block) -> int:
+    """Checks a test runs that can fail: each check once per row of its ``.each`` table."""
+    return sum(1 for expect in block.expects if not _tautology(expect)) * _rows(block)
+
+
+def all_checks(block) -> int:
+    return len(block.expects) * _rows(block)
+
+
+def checked_names(block) -> set[str]:
+    """Names a test checks: those inside its ``expect(...)`` subjects, followed through the ``const``
+    bindings of the test and its enclosing suites (``const value = parse(text)``; ``expect(value)``).
+    Setup called as a statement (``render()``, ``act()``) is not among them."""
+    names = {name for expect in block.expects for name in re.findall(r"[\w$]+", expect.subject)}
+    node = block
+    while node is not None:
+        for _ in range(2):
+            names |= {item for name in list(names) for item in node.bindings.get(name, ())}
+        node = node.parent
+    return names
+
+
 def _merged(removed: Expect, added: list[Expect]) -> bool:
     """Several exact checks folded into one toEqual over the same values: not a weakening."""
     for candidate in added:
@@ -823,9 +855,12 @@ def _merged(removed: Expect, added: list[Expect]) -> bool:
     return False
 
 
-def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, removed_kind, path_changes):
+def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, removed_kind, path_changes,
+            rewritten=None):
     """Yield (kind, path, line, name, count). ``removed_kind(block)`` classifies an unmatched old test.
-    ``path_changes`` maps test path to its git status."""
+    ``path_changes`` maps test path to its git status. ``rewritten(removed, added)``, when given, returns
+    the ids of removed tests (of kind tests_removed) that new tests in the same change check again; those
+    are reported as test_rewritten_with_code."""
     old_tests = [b for blocks in before.values() for b in blocks if b.kind == "test"]
     new_tests = [b for blocks in after.values() for b in blocks if b.kind == "test"]
     new_by_key = {}
@@ -881,9 +916,14 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
             unmatched.append(block)
     still = unmatched
 
+    kinds = {id(block): removed_kind(block) for block in still}
+    if rewritten is not None:
+        candidates = [block for block in still if kinds[id(block)] == "tests_removed"]
+        for key in rewritten(candidates, remaining_new) if candidates else ():
+            kinds[key] = "test_rewritten_with_code"
     deleted_with_tests = set()
     for block in still:
-        kind = removed_kind(block)
+        kind = kinds[id(block)]
         yield kind, block.path, block.line, block.full, None
         if path_changes.get(block.path) == "D":
             deleted_with_tests.add((block.path, kind))
