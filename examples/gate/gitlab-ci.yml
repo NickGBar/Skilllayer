@@ -9,12 +9,15 @@
 # Project settings this relies on (all available on Free):
 #   - Settings > Merge requests > Merge checks > "Pipelines must succeed".
 #   - Protected default branch, "Allowed to merge" = Maintainers; agent accounts get Developer.
+#   - Settings > CI/CD > Variables > "Minimum role to use pipeline variables" = No one allowed, so a
+#     pipeline run cannot override SKILLLAYER_APPROVERS.
 #   - CI/CD variable SKILLLAYER_APPROVERS (comma-separated usernames of the people who may approve
 #     protected-path, test and scope changes). Optionally SKILLLAYER_RECEIPT_KEY (masked) to seal
 #     receipts with an HMAC.
 #   - A merge request runs its OWN copy of this file, so it can delete the gate. Keep this file in
 #     a project the agents cannot push to and point Settings > CI/CD > General pipelines >
-#     "CI/CD configuration file" at it, e.g. gate.yml@your-group/ci-config. See docs/GATE.md.
+#     "CI/CD configuration file" at it, e.g. gate.yml@your-group/ci-config. See docs/GATE.md,
+#     "GitLab merge requests".
 
 workflow:
   rules:
@@ -128,6 +131,8 @@ skilllayer-decision:
     GATE_AUTHOR: $GATE_AUTHOR
     GATE_BASE: $CI_MERGE_REQUEST_DIFF_BASE_SHA
   trigger:
+    # The path of the file next to this one. From a separate config project, include it by project:
+    #   include: [{project: your-group/ci-config, ref: main, file: gitlab-gate-approval.yml}]
     include: examples/gate/gitlab-gate-approval.yml   # the path of the file next to this one
     strategy: depend
 
