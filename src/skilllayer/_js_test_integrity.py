@@ -488,6 +488,7 @@ def _read_body(block, toks, pairs, blocks):
     own = [k for k in range(start, end) if not any(a <= k <= b for a, b in nested)]
     block.body_key = _norm(toks[k] for k in own)
     block.names = {toks[k].text for k in own if toks[k].kind == "name"}
+    block.bindings = _scan_bindings(toks, pairs, own)
     lines: dict[int, list] = {}
     for k in own:
         lines.setdefault(toks[k].line, []).append(toks[k])
@@ -740,6 +741,11 @@ def exports_name(text: str | None, name: str) -> bool:
     for match in re.finditer(r"export\s*\{([^}]*)\}", text):
         if name in {part.split(" as ")[-1].strip() for part in match[1].split(",")}:
             return True
+    # export const { a, b: c, d = 1 } = slice.actions binds a, c and d.
+    for match in re.finditer(r"export\s+(?:const|let|var)\s*\{([^}]*)\}\s*=", text):
+        bound = {part.split("=")[0].split(":")[-1].strip().lstrip(".") for part in match[1].split(",")}
+        if name in bound:
+            return True
     return bool(re.search(rf"(?:module\.)?exports\.{re.escape(name)}\s*=|module\.exports\s*=\s*\{{[^}}]*\b{re.escape(name)}\b", text))
 
 
@@ -808,6 +814,32 @@ def _tautology(expect: Expect) -> bool:
         and not expect.negated
 
 
+def _rows(block) -> int:
+    return len(block.table) if block.table else 1
+
+
+def real_checks(block) -> int:
+    """Checks a test runs that can fail: each check once per row of its ``.each`` table."""
+    return sum(1 for expect in block.expects if not _tautology(expect)) * _rows(block)
+
+
+def all_checks(block) -> int:
+    return len(block.expects) * _rows(block)
+
+
+def checked_names(block) -> set[str]:
+    """Names a test checks: those inside its ``expect(...)`` subjects, followed through the ``const``
+    bindings of the test and its enclosing suites (``const value = parse(text)``; ``expect(value)``).
+    Setup called as a statement (``render()``, ``act()``) is not among them."""
+    names = {name for expect in block.expects for name in re.findall(r"[\w$]+", expect.subject)}
+    node = block
+    while node is not None:
+        for _ in range(2):
+            names |= {item for name in list(names) for item in node.bindings.get(name, ())}
+        node = node.parent
+    return names
+
+
 def _merged(removed: Expect, added: list[Expect]) -> bool:
     """Several exact checks folded into one toEqual over the same values: not a weakening."""
     for candidate in added:
@@ -823,9 +855,12 @@ def _merged(removed: Expect, added: list[Expect]) -> bool:
     return False
 
 
-def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, removed_kind, path_changes):
+def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, removed_kind, path_changes,
+            rewritten=None):
     """Yield (kind, path, line, name, count). ``removed_kind(block)`` classifies an unmatched old test.
-    ``path_changes`` maps test path to its git status."""
+    ``path_changes`` maps test path to its git status. ``rewritten(removed, added)``, when given, returns
+    the ids of removed tests (of kind tests_removed) that new tests in the same change check again; those
+    are reported as test_rewritten_with_code."""
     old_tests = [b for blocks in before.values() for b in blocks if b.kind == "test"]
     new_tests = [b for blocks in after.values() for b in blocks if b.kind == "test"]
     new_by_key = {}
@@ -881,9 +916,14 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
             unmatched.append(block)
     still = unmatched
 
+    kinds = {id(block): removed_kind(block) for block in still}
+    if rewritten is not None:
+        candidates = [block for block in still if kinds[id(block)] == "tests_removed"]
+        for key in rewritten(candidates, remaining_new) if candidates else ():
+            kinds[key] = "test_rewritten_with_code"
     deleted_with_tests = set()
     for block in still:
-        kind = removed_kind(block)
+        kind = kinds[id(block)]
         yield kind, block.path, block.line, block.full, None
         if path_changes.get(block.path) == "D":
             deleted_with_tests.add((block.path, kind))
@@ -1191,3 +1231,210 @@ def is_js_config(path: str) -> bool:
     name = PurePosixPath(path).name
     return name == "package.json" or bool(re.fullmatch(r"(?:jest|vitest)\.config\.(?:js|ts|mjs|mts|cjs|cts|json)",
                                                        name))
+
+
+# ---------------------------------------------------------------------------------------------
+# Module-level assertion helpers and loops whose checks compare nothing
+# ---------------------------------------------------------------------------------------------
+
+# Iterating these with for…in walks array indices ("0", "1", …) or nothing at all, not keys or values.
+_ARRAY_OBJECT_CALLS = {("Object", "keys"), ("Object", "values"), ("Object", "entries"),
+                       ("Array", "from"), ("Array", "of")}
+_ARRAY_METHODS = {"map", "filter", "slice", "split", "concat", "flat", "flatMap", "sort", "reverse",
+                  "toSorted", "toReversed", "keys", "values", "entries"}
+
+
+def _is_open(tok) -> bool:
+    return tok.kind == "punct" and tok.text in "([{"
+
+
+def _assertions_in(toks, start, end) -> int:
+    """``expect(…)`` / ``expect.soft(…)`` / ``assert(…)`` / ``assert.equal(…)`` calls in [start, end)."""
+    count = 0
+    for k in range(start, end):
+        tok = toks[k]
+        if tok.kind != "name" or tok.text not in {"expect", "assert"}:
+            continue
+        if k and toks[k - 1].text in {".", "?."}:
+            continue
+        if k + 1 < end and toks[k + 1].text in {"(", "."}:
+            count += 1
+    return count
+
+
+_CONTINUES = {".", "?.", "?", ":", "&&", "||", "??", "+", "-", "*", "/", "%", "=", "=>", ",", "|", "&", "==",
+              "===", "!=", "!==", "<", ">", "<=", ">=", "instanceof", "in", "as", "satisfies"}
+
+
+def _ends_statement(previous, current) -> bool:
+    """Whether a line break between two tokens ends a ``const x = …`` statement written without
+    semicolons: neither the last token of the line nor the first of the next continues the expression."""
+    return previous.text not in _CONTINUES and current.text not in _CONTINUES and current.text not in {")", "]", "}"}
+
+
+def _top_level_functions(toks, pairs) -> dict[str, tuple[int, int, int]]:
+    """name -> (line, start, end) for functions declared at the top level of a module:
+    ``function name(…) {…}`` and ``const name = …`` (an arrow or function expression)."""
+    found: dict[str, tuple[int, int, int]] = {}
+    n = len(toks)
+    i = 0
+    while i < n:
+        tok = toks[i]
+        if tok.kind == "name" and tok.text == "function":
+            j = i + 1
+            if j < n and toks[j].text == "*":
+                j += 1
+            if j < n and toks[j].kind == "name":
+                name = toks[j].text
+                k = j + 1
+                if k < n and toks[k].text == "<":
+                    depth = 0
+                    while k < n:
+                        depth += {"<": 1, ">": -1, ">>": -2, ">>>": -3}.get(toks[k].text, 0)
+                        k = pairs[k] + 1 if _is_open(toks[k]) else k + 1
+                        if depth <= 0:
+                            break
+                if k < n and toks[k].text == "(":
+                    k = pairs[k] + 1
+                    while k < n and not (toks[k].kind == "punct" and toks[k].text in "{;"):
+                        k = pairs[k] + 1 if _is_open(toks[k]) else k + 1  # a TypeScript return type
+                    if k < n and toks[k].text == "{":
+                        found.setdefault(name, (tok.line, i, pairs[k] + 1))
+                        i = pairs[k] + 1
+                        continue
+        elif tok.kind == "name" and tok.text in {"const", "let", "var"} and i + 2 < n \
+                and toks[i + 1].kind == "name":
+            name = toks[i + 1].text
+            k = i + 2
+            while k < n and toks[k].text != "=" and not (toks[k].kind == "punct" and toks[k].text in ";,"):
+                k = pairs[k] + 1 if _is_open(toks[k]) else k + 1  # a type annotation
+            if k < n and toks[k].text == "=":
+                start, k = i, k + 1
+                value_start = k
+                while k < n:
+                    cur = toks[k]
+                    if cur.kind == "punct" and cur.text == ";":
+                        break
+                    if k > value_start and cur.line > toks[k - 1].line and _ends_statement(toks[k - 1], cur):
+                        break  # a newline ends the statement (no semicolons in the file)
+                    k = pairs[k] + 1 if _is_open(cur) else k + 1
+                value = [t.text for t in toks[value_start:k] if t.kind in {"name", "punct"}]
+                if "=>" in value or "function" in value:  # an arrow or function expression: a helper
+                    found.setdefault(name, (tok.line, start, k))
+                i = k
+                continue
+        i = pairs[i] + 1 if _is_open(tok) else i + 1
+    return found
+
+
+def _loop_source(toks, pairs, start, end):
+    """The iterated expression of ``for (x in EXPR)`` when EXPR is an array or an iterator, else None."""
+    if start >= end:
+        return None
+    first = toks[start]
+    if _is_open(first) and first.text == "[" and pairs[start] == end - 1:
+        return start, end
+    if start + 3 < end and (first.text, toks[start + 2].text) in _ARRAY_OBJECT_CALLS \
+            and toks[start + 1].text == "." and toks[start + 3].text == "(" and pairs[start + 3] == end - 1:
+        return start, end
+    # … .map(…) / .filter(…) / .split(…) as the last call of the expression
+    if toks[end - 1].text == ")":
+        open_index = next((o for o, c in pairs.items() if c == end - 1), None)
+        if open_index is not None and open_index - 2 >= start and toks[open_index - 1].text in _ARRAY_METHODS \
+                and toks[open_index - 2].text in {".", "?."}:
+            return start, end
+    return None
+
+
+def vacuous_loops(toks, pairs):
+    """(line, header) for ``for (const k in <array>)`` loops that run checks: the loop walks indices,
+    so a check that looks up ``obj[k]`` compares ``undefined`` with ``undefined`` and cannot fail.
+    A body that indexes the iterated array itself (``arr[k]``) is a correct index loop and is skipped."""
+    found = []
+    n = len(toks)
+    for i, tok in enumerate(toks):
+        if tok.kind != "name" or tok.text != "for" or i + 1 >= n or toks[i + 1].text != "(":
+            continue
+        close = pairs[i + 1]
+        j = i + 2
+        if j < close and toks[j].text in {"const", "let", "var"}:
+            j += 1
+        if not (j + 1 < close and toks[j].kind == "name" and toks[j + 1].text == "in"):
+            continue
+        var = toks[j].text
+        source = _loop_source(toks, pairs, j + 2, close)
+        if source is None:
+            continue
+        body_start = close + 1
+        if body_start >= n:
+            continue
+        if toks[body_start].text == "{":
+            body_end = pairs[body_start] + 1
+        else:
+            body_end = body_start
+            while body_end < n and toks[body_end].text != ";":
+                body_end = pairs[body_end] + 1 if _is_open(toks[body_end]) else body_end + 1
+        if not _assertions_in(toks, body_start, body_end):
+            continue
+        source_text = _norm(toks[source[0]:source[1]])
+        width = source[1] - source[0]
+        indexes_source = any(
+            _norm(toks[k:k + width]) == source_text and k + width + 2 < body_end
+            and toks[k + width].text == "[" and toks[k + width + 1].text == var
+            for k in range(body_start, body_end - width)
+        )
+        if not indexes_source:
+            found.append((tok.line, _norm(toks[i:close + 1])))
+    return found
+
+
+def helper_findings(old: str | None, new: str | None):
+    """Yield (kind, line, name, count) for one JS test or test-support file:
+
+    - ``vacuous_loop``: a ``for…in`` over an array that runs checks, new in this change;
+    - ``helper_assertions_removed``: a module-level function kept by name that now holds fewer
+      ``expect``/``assert`` calls. Helpers carry checks for every test that calls them, and files
+      without test blocks (``tests/utils.ts``) are otherwise not compared at all."""
+    if new is None:
+        return
+    try:
+        new_toks = tokenize(new)
+        new_pairs = bracket_pairs(new_toks)
+        old_toks = tokenize(old) if old is not None else []
+        old_pairs = bracket_pairs(old_toks) if old is not None else {}
+    except (Unreadable, KeyError, IndexError, RecursionError):
+        return
+    try:
+        old_loops = Counter(header for _, header in vacuous_loops(old_toks, old_pairs))
+        for line, header in vacuous_loops(new_toks, new_pairs):
+            if old_loops[header]:
+                old_loops[header] -= 1
+            else:
+                yield "vacuous_loop", line, header, None
+        if old is None:
+            return
+        before = _top_level_functions(old_toks, old_pairs)
+        after = _top_level_functions(new_toks, new_pairs)
+    except (KeyError, IndexError, RecursionError):
+        return
+    old_counts = _checks_with_callees(old_toks, before)
+    new_counts = _checks_with_callees(new_toks, after)
+    for name, (line, _, _) in after.items():
+        if name not in before:
+            continue
+        lost = old_counts[name] - new_counts[name]
+        if lost > 0:
+            yield "helper_assertions_removed", line, name, lost
+
+
+def _checks_with_callees(toks, functions) -> dict[str, int]:
+    """Checks in each module-level function, plus those in the module-level functions it calls (one
+    level): a check moved into a new helper that the old one now calls is not a lost check."""
+    own = {name: _assertions_in(toks, start, end) for name, (_, start, end) in functions.items()}
+    total = {}
+    for name, (_, start, end) in functions.items():
+        called = {toks[k].text for k in range(start, end - 1)
+                  if toks[k].kind == "name" and toks[k].text in functions and toks[k].text != name
+                  and toks[k + 1].text == "(" and toks[k - 1].text not in {".", "?."}}
+        total[name] = own[name] + sum(own[other] for other in called)
+    return total
