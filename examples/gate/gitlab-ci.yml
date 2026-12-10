@@ -27,7 +27,7 @@ variables:
   #   "skilllayer==0.4.0" with PIP_INDEX_URL set to your mirror
   #   "/builds/wheels/skilllayer-0.4.0-py3-none-any.whl" baked into SKILLLAYER_IMAGE
   SKILLLAYER_PIP_SPEC: "git+https://github.com/NickGBar/Skilllayer.git"
-  SKILLLAYER_TEST_COMMAND: "/opt/project/bin/python -m pytest -q"
+  SKILLLAYER_TEST_COMMAND: "/opt/project/bin/python -m pytest -q -p no:cacheprovider"
   SKILLLAYER_LANG: "en"                     # "ru" for a Russian console report and Code Quality text
 
 stages: [gate, decide]
@@ -37,13 +37,19 @@ stages: [gate, decide]
   variables:
     GIT_DEPTH: "0"  # the gate needs the base commit and the history in between
   before_script:
+    # Project code (dependency builds, tests) runs as the unprivileged user nobody: as root it could
+    # rewrite the gate's own files, which the gate loads after the tests. The runner's Docker
+    # executor checks out with umask 0000 (world-writable files), so tighten that first.
+    - umask 0022 && chmod -R go-w "$CI_PROJECT_DIR"
     # The gate lives in its own environment, apart from the project's code.
     - python -m venv /opt/skilllayer && /opt/skilllayer/bin/pip install --quiet "$SKILLLAYER_PIP_SPEC"
     # The project's dependencies, outside the checkout (the gate refuses a checkout holding files
     # the commit does not). Installing them runs the change's own code (build hooks, setup.py), so
-    # the receipt key is withheld from this step. Replace with your project's install.
+    # it runs as nobody and without the receipt key. Replace with your project's install.
+    - mkdir /opt/project && chown nobody:nogroup /opt/project
     - >
-      env -u SKILLLAYER_RECEIPT_KEY -u SKILLLAYER_RECEIPT_KEY_ID
+      env -u SKILLLAYER_RECEIPT_KEY -u SKILLLAYER_RECEIPT_KEY_ID HOME=/tmp PIP_NO_CACHE_DIR=1
+      setpriv --reuid=nobody --regid=nogroup --clear-groups
       sh -c 'python -m venv /opt/project && /opt/project/bin/pip install --quiet -r requirements.txt pytest'
 
 skilllayer-gate:
@@ -71,8 +77,8 @@ skilllayer-gate:
     - code=0
     - >
       /opt/skilllayer/bin/skilllayer gate --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --author "$MR_AUTHOR"
-      --test-command "$SKILLLAYER_TEST_COMMAND" --lang "$SKILLLAYER_LANG"
-      --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
+      --test-command "setpriv --reuid=nobody --regid=nogroup --clear-groups $SKILLLAYER_TEST_COMMAND" --lang "$SKILLLAYER_LANG"
+      --receipt-dir /opt/gate-receipts --event-log /opt/gate-receipts/events.jsonl
       --codequality gl-code-quality.json || code=$?
     # Blocked only by what a person may overrule (protected paths, test changes, agent scope):
     # hand the decision to a person. Anything else that blocked (failing tests, a secret, an
@@ -81,15 +87,17 @@ skilllayer-gate:
       decision=$(GATE_EXIT=$code /opt/skilllayer/bin/python - <<'PY'
       import glob, json, os
       code = int(os.environ["GATE_EXIT"])
-      files = glob.glob("gate-receipts/*.json")
+      files = glob.glob("/opt/gate-receipts/*.json")
       receipt = json.load(open(max(files, key=os.path.getmtime))) if files else {}
       approvable = {"protected_paths", "test_integrity", "test_outcomes", "agent_scope"}
       reasons = receipt.get("reasons") or ["none"]
       ok = code == 2 and receipt.get("verdict") == "BLOCKED" and all(
           r.endswith(":failed") and r.split(":")[0] in approvable for r in reasons)
-      print("verified" if code == 0 else "needs-approval" if ok else "rejected")
+      passed = code == 0 and receipt.get("verdict") in {"VERIFIED", "NO_CHANGES"}
+      print("verified" if passed else "needs-approval" if ok else "rejected")
       PY
       )
+    - rm -rf gate-receipts && cp -r /opt/gate-receipts gate-receipts
     - printf 'GATE_DECISION=%s\nGATE_AUTHOR=%s\n' "$decision" "$MR_AUTHOR" > gate.env
     - echo "decision:$decision"
     - if [ "$decision" = "rejected" ]; then exit "$code"; fi

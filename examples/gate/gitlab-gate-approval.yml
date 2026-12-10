@@ -23,6 +23,10 @@ skilllayer-approve:
   variables:
     GIT_DEPTH: "0"
   before_script:
+    # Project code (dependency builds, tests) runs as the unprivileged user nobody: as root it could
+    # rewrite the gate's own files, which the gate loads after the tests. The runner's Docker
+    # executor checks out with umask 0000 (world-writable files), so tighten that first.
+    - umask 0022 && chmod -R go-w "$CI_PROJECT_DIR"
     # First, before anything is installed: GITLAB_USER_LOGIN is, in a manual job, the person who
     # started the job, and only a listed approver may approve.
     - '[ -n "$GITLAB_USER_LOGIN" ] || { echo "no user started this job"; exit 1; }'
@@ -32,15 +36,20 @@ skilllayer-approve:
       *) echo "$GITLAB_USER_LOGIN is not in SKILLLAYER_APPROVERS; only a listed approver may run this job."; exit 1 ;;
       esac
     - python -m venv /opt/skilllayer && /opt/skilllayer/bin/pip install --quiet "$SKILLLAYER_PIP_SPEC"
+    - mkdir /opt/project && chown nobody:nogroup /opt/project
     - >
-      env -u SKILLLAYER_RECEIPT_KEY -u SKILLLAYER_RECEIPT_KEY_ID
+      env -u SKILLLAYER_RECEIPT_KEY -u SKILLLAYER_RECEIPT_KEY_ID HOME=/tmp PIP_NO_CACHE_DIR=1
+      setpriv --reuid=nobody --regid=nogroup --clear-groups
       sh -c 'python -m venv /opt/project && /opt/project/bin/pip install --quiet -r requirements.txt pytest'
   script:
+    - code=0
     - >
       /opt/skilllayer/bin/skilllayer gate --base "$GATE_BASE" --author "$GATE_AUTHOR"
-      --test-command "$SKILLLAYER_TEST_COMMAND" --lang "$SKILLLAYER_LANG"
+      --test-command "setpriv --reuid=nobody --regid=nogroup --clear-groups $SKILLLAYER_TEST_COMMAND" --lang "$SKILLLAYER_LANG"
       --approve-protected --approve-test-changes --approve-scope
-      --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
+      --receipt-dir /opt/gate-receipts --event-log /opt/gate-receipts/events.jsonl || code=$?
+    - rm -rf gate-receipts && cp -r /opt/gate-receipts gate-receipts
+    - exit "$code"
   artifacts:
     when: always
     paths:
