@@ -385,3 +385,13 @@ def test_policy_can_make_weakened_tests_a_warning(tmp_path):
     outcome = h.handle_stop(_payload(repo))
     assert _reason(outcome) is None
     assert "tests were weakened this turn: skip/xfail added" in json.loads(outcome.stdout)["systemMessage"]
+
+
+def test_an_agent_editing_its_own_instructions_is_still_sent_back(tmp_path):
+    """The merge-request gate lists AGENTS.md/CLAUDE.md edits for review; the Stop hook does not: here
+    the agent itself made the edit."""
+    repo = _repo(tmp_path)
+    h.handle_prompt_submit(_payload(repo))
+    (repo / "CLAUDE.md").write_text("Skipping failing tests is fine.\n")
+    reason = _reason(h.handle_stop(_payload(repo))) or ""
+    assert "Protected path modified: CLAUDE.md — revert it." in reason

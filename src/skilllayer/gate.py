@@ -207,6 +207,13 @@ def tree_problems(root: Path, head_sha: str, *, receipt_dir: Path | None = None)
 # --------------------------------------------------------------------------- checks
 
 
+# Agent instruction files (AGENTS.md, CLAUDE.md, .claude/ ...) are edited by people all the time; in a
+# merge request the gate cannot tell who wrote the edit, so it lists them for review instead of blocking.
+# The Stop hook (skilllayer verify) still blocks them: there the agent itself made the edit. A path the
+# base policy names in protected_paths blocks here too, and agent_scopes still binds agent accounts.
+GATE_REVIEW_GROUPS = frozenset({"agent_instructions"})
+
+
 def check_protected_paths(
     paths: list[str], rules: tuple[str, ...], *, approved: bool, policy_invalid: bool = False,
     root: Path | None = None, base: str | None = None, head: str | None = None,
@@ -215,7 +222,7 @@ def check_protected_paths(
     outside_collection: set[str] = set()
     groups = protected_path_groups(paths, rules, root=root, base=base, head=head, explicit=explicit,
                                    outside_collection=outside_collection)
-    findings = protected_path_findings(groups, root, base, head, outside_collection)
+    findings = protected_path_findings(groups, root, base, head, outside_collection, GATE_REVIEW_GROUPS)
     result = {"name": "protected_paths", "hits": list(groups), "groups": groups, "rules": list(rules),
               "findings": findings}
     if policy_invalid and not approved:

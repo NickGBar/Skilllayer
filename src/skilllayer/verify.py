@@ -197,15 +197,19 @@ def protected_path_groups(
 
 def protected_path_findings(
     groups: dict[str, str], root: Path | None, base: str | None, head: str | None,
-    outside_collection: set[str],
+    outside_collection: set[str], review_groups: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
+    """``review_groups``: default groups listed for human review instead of blocking. Paths the policy
+    names explicitly (group "custom") always block."""
     from ._verification_config import ConfigSources, configuration_finding
 
     sources = ConfigSources(root, base, head) if root is not None and base is not None else None
     findings = []
     for path, group in groups.items():
         item = {"kind": "protected_path_modified", "path": path, "group": group}
-        if group in {"ci", "test_config", "coverage"}:
+        if group in review_groups:
+            item.update({"status": "needs_human_review", "reasons": ["instructions_for_agents"]})
+        elif group in {"ci", "test_config", "coverage"}:
             item.update(configuration_finding(path, group, sources) if sources else {
                 "status": "needs_human_review", "reasons": ["configuration_unavailable"],
             })
