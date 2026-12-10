@@ -419,3 +419,88 @@ def test_vitest_project_options_and_rooted_globs_are_not_narrowing(repo):
         assert status == "needs_human_review", reasons
     status, reasons = protected(repo, {path: old}, {path: PROJECTS % "include: ['src/date/**/test.ts']"}, path)
     assert status == "weakening" and "testpaths_narrowed" in reasons
+
+
+# --- assertion helpers and loops that compare nothing -------------------------------------------
+
+SHAPE_HELPER = """import { expect } from 'vitest'
+
+export function expectSameFields(actual, expected) {
+  expect(Object.keys(actual)).toStrictEqual(Object.keys(expected))
+  for (const key of Object.keys(actual)) {
+    expect(actual[key].type).toBe(expected[key].type)
+    expect(actual[key].nullable).toBe(expected[key].nullable)
+  }
+}
+"""
+SHAPE_TEST = suite("  it('keeps fields', () => {\n    expectSameFields({ a: { type: 1 } }, { a: { type: 1 } })\n  })\n",
+                   header="import { expectSameFields } from './utils'\n\n")
+
+
+def test_for_in_over_object_keys_in_a_helper_file_blocks(repo):
+    # The loop now walks the indices "0", "1"…: actual["0"] and expected["0"] are both undefined.
+    after = SHAPE_HELPER.replace("for (const key of Object.keys(actual))", "for (const key in Object.keys(actual))")
+    status, blocking, _ = integrity(repo, {"test/utils.ts": SHAPE_HELPER, "test/shape.test.ts": SHAPE_TEST},
+                                    {"test/utils.ts": after, "test/shape.test.ts": SHAPE_TEST})
+    assert status == "failed"
+    assert blocking == ["vacuous_loop"]
+
+
+@pytest.mark.parametrize("source", ["['a', 'b']", "names.map((n) => n.trim())", "Object.values(fields)"])
+def test_new_for_in_over_an_array_with_checks_blocks(repo, source):
+    loop = f"  it('reads every name', () => {{\n    for (const name in {source}) {{\n      expect(read(name)).toBeDefined()\n    }}\n  }})\n"
+    status, blocking, _ = integrity(repo, BASE, suite(ADDS, SCALES, THROWS, loop))
+    assert status == "failed"
+    assert "vacuous_loop" in blocking
+
+
+def test_index_loop_that_reads_the_array_by_index_passes(repo):
+    loop = ("  it('reads every row', () => {\n    for (const i in Object.keys(rows)) {\n"
+            "      expect(Object.keys(rows)[i]).toBeTruthy()\n    }\n  })\n")
+    status, blocking, _ = integrity(repo, BASE, suite(ADDS, SCALES, THROWS, loop))
+    assert (status, blocking) == ("passed", [])
+
+
+def test_for_in_over_an_object_passes(repo):
+    loop = "  it('checks every field', () => {\n    for (const key in fields) {\n      expect(fields[key]).toBe(1)\n    }\n  })\n"
+    status, blocking, _ = integrity(repo, BASE, suite(ADDS, SCALES, THROWS, loop))
+    assert (status, blocking) == ("passed", [])
+
+
+def test_existing_for_in_loop_is_not_reported_again(repo):
+    loop = "  it('reads', () => {\n    for (const k in ['a']) {\n      expect(k).toBe('0')\n    }\n  })\n"
+    status, blocking, _ = integrity(repo, suite(ADDS, loop), suite(ADDS, SCALES, loop))
+    assert (status, blocking) == ("passed", [])
+
+
+def test_helper_that_lost_checks_is_listed_for_review(repo):
+    after = SHAPE_HELPER.replace("    expect(actual[key].nullable).toBe(expected[key].nullable)\n", "")
+    status, blocking, review = integrity(repo, {"test/utils.ts": SHAPE_HELPER, "test/shape.test.ts": SHAPE_TEST},
+                                         {"test/utils.ts": after, "test/shape.test.ts": SHAPE_TEST})
+    assert (status, blocking) == ("passed", [])
+    assert review == ["helper_assertions_removed"]
+
+
+def test_arrow_helper_in_a_test_file_that_lost_checks_is_listed_for_review(repo):
+    helper = ("const expectSum = (a, b, total) => {\n  expect(sum(a, b)).toBe(total)\n"
+              "  expect(sum(b, a)).toBe(total)\n}\n\n")
+    header = "import { sum, scale, parse } from '../src/math'\n\n"
+    before = suite(ADDS, header=header + helper)
+    after = suite(ADDS, header=header + helper.replace("  expect(sum(b, a)).toBe(total)\n", ""))
+    status, blocking, review = integrity(repo, before, after)
+    assert (status, blocking) == ("passed", [])
+    assert review == ["helper_assertions_removed"]
+
+
+def test_helper_rewritten_with_the_same_checks_passes(repo):
+    after = SHAPE_HELPER.replace("actual[key].type", "actual[key]?.type")
+    status, blocking, review = integrity(repo, {"test/utils.ts": SHAPE_HELPER, "test/shape.test.ts": SHAPE_TEST},
+                                         {"test/utils.ts": after, "test/shape.test.ts": SHAPE_TEST})
+    assert (status, blocking, review) == ("passed", [], [])
+
+
+def test_vacuous_loop_findings_have_russian_labels():
+    from skilllayer.gate import _INTEGRITY_RU
+    from skilllayer.weakened_tests import LABELS
+    for kind in ("vacuous_loop", "helper_assertions_removed"):
+        assert kind in LABELS and kind in _INTEGRITY_RU

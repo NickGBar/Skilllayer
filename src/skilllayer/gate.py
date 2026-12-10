@@ -814,6 +814,8 @@ _INTEGRITY_RU = {
     "assertion_weakened": "проверка ослаблена",
     "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",
     "assertions_removed": "ассертов стало меньше",
+    "helper_assertions_removed": "в функции-помощнике стало меньше проверок",
+    "vacuous_loop": "цикл for…in по массиву: проверки в цикле ничего не сравнивают",
     "test_file_deleted": "удалён файл тестов",
     "snapshot_rewritten_with_code": "снимок изменён вместе с кодом",
     "needs_human_review": "нужна проверка человеком",

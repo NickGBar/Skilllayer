@@ -65,6 +65,8 @@ LABELS = {
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
+    "helper_assertions_removed": "assertion helper lost checks",
+    "vacuous_loop": "for…in over an array: the checks in the loop compare nothing",
     "assertion_rewritten": "assertion rewritten",
     "parameter_ids_rewritten": "parameter IDs rewritten",
     "test_scope_rewritten": "test scope rewritten",
@@ -505,7 +507,7 @@ def _text_loader(root: Path, ref: str | None):
     return load, exists
 
 
-_JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip"}
+_JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip", "helper_assertions_removed"}
 
 
 def _js_findings(root, base, head, changes, collection, removed_with_feature):
@@ -517,7 +519,7 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
         return [], set()
     read_before, exists_before = _text_loader(root, base)
     read_after, _ = _text_loader(root, head)
-    before, after, covered, texts = {}, {}, set(), {}
+    before, after, covered, texts, sources = {}, {}, set(), {}, {}
     for path, status in sorted(paths.items()):
         old = read_before(path) if status != "A" else None
         new = read_after(path) if status != "D" else None
@@ -529,6 +531,7 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
         except js.Unreadable:
             continue
         covered.add(path)
+        sources[path] = old, new
         if old_blocks is not None:
             before[path], texts[path] = old_blocks, old
         if new_blocks is not None:
@@ -565,6 +568,14 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
         if kind == "test_removed_with_feature" and removed_with_feature is not None:
             removed_with_feature.add((path, name))
         findings.append(item)
+    # Module-level helpers (and files of helpers with no test blocks) carry checks for every test that
+    # calls them; the block comparison above does not see inside them.
+    for path, (old, new) in sorted(sources.items()):
+        for kind, line, name, count in js.helper_findings(old, new):
+            item = _finding(kind, path, line, name, count)
+            if kind in _JS_REVIEW:
+                item["status"] = "needs_human_review"
+            findings.append(item)
     return findings, covered
 
 
