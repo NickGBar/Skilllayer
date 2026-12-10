@@ -1,44 +1,138 @@
-# SkillLayer gate in GitLab CI: a merge request passes only when the required checks were
-# observed passing on its exact commits, whichever agent or person made them.
+# SkillLayer gate in GitLab CI (works on the Free tier): a merge request passes only when its
+# required checks were observed passing on its exact commits, whichever agent or person made them.
 #
-# Receipts are kept as job artifacts. SKILLLAYER_RECEIPT_KEY (a masked CI/CD variable) seals
-# them with an HMAC; the gate removes it from the environment before running any project code.
+# What a reviewer sees on the merge request:
+#   - the pipeline: passed, failed, or waiting for a person's approval;
+#   - Reports tab > Code Quality: every finding at its file and line (artifacts:reports:codequality);
+#   - "SkillLayer receipt": the receipt, the evidence that can be re-checked later.
+#
+# Project settings this relies on (all available on Free):
+#   - Settings > Merge requests > Merge checks > "Pipelines must succeed".
+#   - Protected default branch, "Allowed to merge" = Maintainers; agent accounts get Developer.
+#   - CI/CD variable SKILLLAYER_APPROVERS (comma-separated usernames of the people who may approve
+#     protected-path, test and scope changes). Optionally SKILLLAYER_RECEIPT_KEY (masked) to seal
+#     receipts with an HMAC.
+#   - A merge request runs its OWN copy of this file, so it can delete the gate. Keep this file in
+#     a project the agents cannot push to and point Settings > CI/CD > General pipelines >
+#     "CI/CD configuration file" at it, e.g. gate.yml@your-group/ci-config. See docs/GATE.md.
 
-skilllayer-gate:
-  stage: test
-  image: python:3.12
+workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+variables:
+  SKILLLAYER_IMAGE: "python:3.12"          # or your registry's mirror
+  # Pin a release, or point at your internal index or a wheel for an offline install:
+  #   "skilllayer==0.4.0" with PIP_INDEX_URL set to your mirror
+  #   "/builds/wheels/skilllayer-0.4.0-py3-none-any.whl" baked into SKILLLAYER_IMAGE
+  SKILLLAYER_PIP_SPEC: "git+https://github.com/NickGBar/Skilllayer.git"
+  SKILLLAYER_TEST_COMMAND: "/opt/project/bin/python -m pytest -q"
+  SKILLLAYER_LANG: "en"                     # "ru" for a Russian console report and Code Quality text
+
+stages: [gate, decide]
+
+.skilllayer-env:
+  image: $SKILLLAYER_IMAGE
   variables:
     GIT_DEPTH: "0"  # the gate needs the base commit and the history in between
   before_script:
-    - pip install "git+https://github.com/NickGBar/Skilllayer.git"  # or your internal mirror
-    - pip install -r requirements.txt pytest                         # the project's own test deps
-    # The merge request's author, for agent_scopes (GitLab has no predefined variable for it).
-    # READ_API_TOKEN is a masked variable holding a read_api token. Written from the API docs;
-    # not yet run in real CI.
+    # The gate lives in its own environment, apart from the project's code.
+    - python -m venv /opt/skilllayer && /opt/skilllayer/bin/pip install --quiet "$SKILLLAYER_PIP_SPEC"
+    # The project's dependencies, outside the checkout (the gate refuses a checkout holding files
+    # the commit does not). Installing them runs the change's own code (build hooks, setup.py), so
+    # the receipt key is withheld from this step. Replace with your project's install.
     - >
-      MR_AUTHOR=$(python -c "import json, os, urllib.request;
-      r = urllib.request.Request(os.environ['CI_API_V4_URL'] + '/projects/' + os.environ['CI_PROJECT_ID']
-      + '/merge_requests/' + os.environ['CI_MERGE_REQUEST_IID'], headers={'PRIVATE-TOKEN': os.environ['READ_API_TOKEN']});
-      print(json.load(urllib.request.urlopen(r))['author']['username'])")
+      env -u SKILLLAYER_RECEIPT_KEY -u SKILLLAYER_RECEIPT_KEY_ID
+      sh -c 'python -m venv /opt/project && /opt/project/bin/pip install --quiet -r requirements.txt pytest'
+
+skilllayer-gate:
+  extends: .skilllayer-env
+  stage: gate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
+    # The merge request's author, for agent_scopes. Not GITLAB_USER_LOGIN (whoever started the
+    # pipeline) and not commit metadata (anyone can write any author). CI_JOB_TOKEN may read this
+    # merge request; an empty answer leaves the author unknown, which agent_scopes treats as
+    # unverified, never as a pass.
+    - |
+      MR_AUTHOR=$(/opt/skilllayer/bin/python - <<'PY'
+      import json, os, sys, urllib.request
+      url = f"{os.environ['CI_API_V4_URL']}/projects/{os.environ['CI_PROJECT_ID']}/merge_requests/{os.environ['CI_MERGE_REQUEST_IID']}"
+      try:
+          with urllib.request.urlopen(urllib.request.Request(url, headers={"JOB-TOKEN": os.environ["CI_JOB_TOKEN"]}), timeout=10) as r:
+              print(json.load(r)["author"]["username"])
+      except Exception as exc:
+          sys.exit(f"merge request author lookup failed: {exc}")
+      PY
+      ) || MR_AUTHOR=""
+    - echo "merge request author:${MR_AUTHOR:- unknown}"
+    - code=0
     - >
-      skilllayer gate --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --author "$MR_AUTHOR"
+      /opt/skilllayer/bin/skilllayer gate --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --author "$MR_AUTHOR"
+      --test-command "$SKILLLAYER_TEST_COMMAND" --lang "$SKILLLAYER_LANG"
       --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
+      --codequality gl-code-quality.json || code=$?
+    # Blocked only by what a person may overrule (protected paths, test changes, agent scope):
+    # hand the decision to a person. Anything else that blocked (failing tests, a secret, an
+    # unverified check, an error) fails here.
+    - |
+      decision=$(GATE_EXIT=$code /opt/skilllayer/bin/python - <<'PY'
+      import glob, json, os
+      code = int(os.environ["GATE_EXIT"])
+      files = glob.glob("gate-receipts/*.json")
+      receipt = json.load(open(max(files, key=os.path.getmtime))) if files else {}
+      approvable = {"protected_paths", "test_integrity", "test_outcomes", "agent_scope"}
+      reasons = receipt.get("reasons") or ["none"]
+      ok = code == 2 and receipt.get("verdict") == "BLOCKED" and all(
+          r.endswith(":failed") and r.split(":")[0] in approvable for r in reasons)
+      print("verified" if code == 0 else "needs-approval" if ok else "rejected")
+      PY
+      )
+    - printf 'GATE_DECISION=%s\nGATE_AUTHOR=%s\n' "$decision" "$MR_AUTHOR" > gate.env
+    - echo "decision:$decision"
+    - if [ "$decision" = "rejected" ]; then exit "$code"; fi
+    - if [ "$decision" = "needs-approval" ]; then exit 42; fi
+  allow_failure:
+    exit_codes: [42]   # shown as a warning; the approval job below decides
   artifacts:
     when: always
+    expose_as: "SkillLayer receipt"
     paths:
       - gate-receipts/
+    reports:
+      codequality: gl-code-quality.json
+      dotenv: gate.env
 
-# A change the job above refuses for a reason a person can overrule — a protected path, removed
-# tests, an agent outside its scope — goes through when a person runs this manual job after
-# reviewing it. GitLab records who ran it; the receipt records what was approved.
-skilllayer-gate-approved:
-  extends: skilllayer-gate
-  when: manual
+# Runs a small downstream pipeline: nothing to do when the gate verified the change, or a manual
+# job a listed approver must run when the gate stopped it for a reason a person may overrule.
+# Until that job has run and passed, the merge request's pipeline does not succeed.
+skilllayer-decision:
+  stage: decide
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: skilllayer-gate
+      artifacts: true
+  variables:
+    GATE_DECISION: $GATE_DECISION
+    GATE_AUTHOR: $GATE_AUTHOR
+    GATE_BASE: $CI_MERGE_REQUEST_DIFF_BASE_SHA
+  trigger:
+    include: examples/gate/gitlab-gate-approval.yml   # the path of the file next to this one
+    strategy: depend
+
+# An empty Code Quality report on the default branch, so merge requests compare against a baseline.
+skilllayer-baseline:
+  stage: gate
+  image: $SKILLLAYER_IMAGE
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    GIT_STRATEGY: none
   script:
-    - >
-      skilllayer gate --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --author "$MR_AUTHOR"
-      --approve-protected --approve-test-changes --approve-scope
-      --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
+    - echo "[]" > gl-code-quality.json
+  artifacts:
+    reports:
+      codequality: gl-code-quality.json

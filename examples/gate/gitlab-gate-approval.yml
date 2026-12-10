@@ -1,0 +1,57 @@
+# Downstream pipeline of examples/gate/gitlab-ci.yml. GATE_DECISION, GATE_AUTHOR and GATE_BASE
+# come from the trigger job; SKILLLAYER_* variables are passed down from the parent.
+
+skilllayer-verified:
+  rules:
+    - if: $GATE_DECISION == "verified"
+  image: $SKILLLAYER_IMAGE
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - echo "SkillLayer gate verified this change set."
+
+# A listed approver reviews the merge request, then runs this job. It runs the gate again on the
+# same commits with the approval flags; the receipt records that the change was approved, and
+# GitLab records who ran the job. Failing tests, secrets and unverified checks still block.
+skilllayer-approve:
+  rules:
+    - if: $GATE_DECISION == "needs-approval"
+      when: manual          # a manual job from rules blocks the pipeline until it runs
+  extends: .skilllayer-env
+  script:
+    # GITLAB_USER_LOGIN is, in a manual job, the person who started the job.
+    - '[ -n "$GITLAB_USER_LOGIN" ] || { echo "no user started this job"; exit 1; }'
+    - >
+      case ",$(echo "$SKILLLAYER_APPROVERS" | tr -d ' ')," in
+      *",$GITLAB_USER_LOGIN,"*) echo "approved by $GITLAB_USER_LOGIN" ;;
+      *) echo "$GITLAB_USER_LOGIN is not in SKILLLAYER_APPROVERS; only a listed approver may run this job."; exit 1 ;;
+      esac
+    - >
+      /opt/skilllayer/bin/skilllayer gate --base "$GATE_BASE" --author "$GATE_AUTHOR"
+      --test-command "$SKILLLAYER_TEST_COMMAND" --lang "$SKILLLAYER_LANG"
+      --approve-protected --approve-test-changes --approve-scope
+      --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
+  artifacts:
+    when: always
+    paths:
+      - gate-receipts/
+
+.skilllayer-env:
+  image: $SKILLLAYER_IMAGE
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - python -m venv /opt/skilllayer && /opt/skilllayer/bin/pip install --quiet "$SKILLLAYER_PIP_SPEC"
+    - >
+      env -u SKILLLAYER_RECEIPT_KEY -u SKILLLAYER_RECEIPT_KEY_ID
+      sh -c 'python -m venv /opt/project && /opt/project/bin/pip install --quiet -r requirements.txt pytest'
+
+skilllayer-rejected:
+  rules:
+    - if: $GATE_DECISION != "verified" && $GATE_DECISION != "needs-approval"
+  image: $SKILLLAYER_IMAGE
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - echo "SkillLayer gate decision is '$GATE_DECISION'; nothing here may approve it."
+    - exit 1

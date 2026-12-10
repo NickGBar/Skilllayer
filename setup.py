@@ -21,7 +21,7 @@ REQUIRED_RUNTIME_MODULES = frozenset({
     "__init__", "__main__", "claude_code_pricing", "cli", "cost_tracking",
     "demand_tracking", "mcp_config", "mcp_server", "security", "session_usage",
     "telemetry", "version", "diagnostics", "sanitization", "operations", "update_check", "policy",
-    "verify", "verify_hook", "gate", "gate_cases", "review_packet", "context_clean", "weakened_tests",
+    "verify", "verify_hook", "gate", "gate_cases", "codequality", "review_packet", "context_clean", "weakened_tests",
     "_js_test_integrity",
     "_python_test_integrity",
     "_verification_config",

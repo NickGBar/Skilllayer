@@ -270,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     gate_parser.add_argument("--receipt-dir", default=None, help="Directory for the receipt. Defaults to the per-user SkillLayer data directory, outside the repository.")
     gate_parser.add_argument("--no-receipt", action="store_true", help="Do not write a receipt.")
     gate_parser.add_argument("--event-log", default=None, help="Append one JSON line per run to this file, for a SIEM forwarder.")
+    gate_parser.add_argument("--codequality", default=None, metavar="FILE", help="Also write the findings as a GitLab Code Quality report (a JSON array) to FILE, for artifacts:reports:codequality. GitLab shows it in the merge request's Reports tab on every tier. Written on every verdict, including an empty array.")
     gate_parser.add_argument("--verify-receipt", default=None, metavar="FILE", help="Check a receipt's digest, and its HMAC when SKILLLAYER_RECEIPT_KEY is set, then exit.")
     gate_parser.add_argument("--lang", choices=list(gate_core.LANGUAGES), default=None, help="Language of the console report. Defaults to $SKILLLAYER_LANG, then en. Receipts, JSON and the event log keep English keys.")
     gate_parser.add_argument("--json", action="store_true", help="Print strict JSON only.")
@@ -782,6 +783,11 @@ def handle_gate(args: argparse.Namespace) -> int:
             path = gate_core.write_receipt(receipt, receipt_dir)
         if args.event_log:
             gate_core.append_event(receipt, Path(args.event_log).expanduser())
+        if args.codequality:
+            from .codequality import codequality_issues
+            report = Path(args.codequality).expanduser()
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text(json.dumps(codequality_issues(receipt, lang=lang), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except OSError as exc:
         print(f"skilllayer gate: could not record the evidence ({exc}); a run without a receipt is not accepted.", file=sys.stderr)
         return 1
