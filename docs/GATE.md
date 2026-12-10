@@ -16,7 +16,7 @@ The change set is `merge-base(base, head)..head`; `head` must be the checked-out
 | Check | Fails (blocks) when | Not verified when |
 | --- | --- | --- |
 | `tests` | the tests fail when the gate runs them, and still fail when the failures are re-run (`--flaky-reruns`, default 2) | no tests found, environment error, timeout, the checkout is not exactly `head`, or the failures passed on re-run — flaky or order-dependent, which is not a pass unless the caller passes `--accept-flaky` (recorded) |
-| `protected_paths` | an explicit protected path, policy file or agent instruction changed, a conftest result or collection hook was added or changed, or a parsed default configuration weakened verification | — |
+| `protected_paths` | an explicit protected path or the policy file changed, a conftest result or collection hook was added or changed, or a parsed default configuration weakened verification. Agent instruction files (`AGENTS.md`, `CLAUDE.md`, `.claude/`, `REVIEW.md`, `.cursor/`, `.github/copilot-instructions.md` …) are listed for human review, not blocked — see below | — |
 | `secrets` | a commit in the range adds a critical or high-severity secret pattern outside test fixtures — even if a later commit deletes it, since history reaches the remote | the history is unavailable or too large to scan |
 | `test_integrity` | the change set weakens the suite: fewer test functions or assertions overall, a `skip`/`xfail` added, an assertion that cannot fail (`assert True`), a collection hook deselects tests, or a test file is deleted — unless the caller passes `--approve-test-changes` | the diff is unavailable or too large |
 | `agent_scope` | the change's author is an agent account in the base policy's `agent_scopes`, and a changed path is outside that account's scope — unless `--approve-scope` | `agent_scopes` is set but the caller did not pass `--author` |
@@ -43,6 +43,15 @@ cp examples/gate/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 [`examples/gate/github-actions.yml`](../examples/gate/github-actions.yml) for pull requests. The
 job needs the full history (`GIT_DEPTH: "0"`, `fetch-depth: 0`) and the project's test
 dependencies.
+
+**Pilot first, in warn mode:** [`examples/gate/gitlab-ci-warn.yml`](../examples/gate/gitlab-ci-warn.yml)
+and [`examples/gate/github-actions-warn.yml`](../examples/gate/github-actions-warn.yml) run the
+same checks with `--mode warn` and never fail the pipeline or hold a merge. On GitLab a finding
+turns the gate job orange ("passed with warnings") and appears in the Code Quality tab at its file
+and line; on GitHub each finding is an annotation on the pull request's diff
+(`--github-annotations`) and the full report is in the run summary. Receipts and `events.jsonl`
+are kept as artifacts, for counting how often the gate spoke and whether it was right. Switch to
+the files without `-warn` to start blocking.
 
 **Walk-through:** `examples/gate/run_demo.sh` runs four canned agent change sets through the gate
 and then tampers with a receipt (`DEMO_LANG=ru` for a Russian narration and report).
@@ -157,6 +166,21 @@ code. As root, inside the gate's own job, that code can rewrite the gate.
   install: disable instance runners in the project, register a project runner, and pull images
   from an internal registry (`pull_policy: if-not-present`).
 - On a public registry we saw one transient pull failure; retrying the job fixed it.
+
+**Agent instruction files.** People edit `AGENTS.md`, `CLAUDE.md` and skill files all the time, and
+in a merge request the gate cannot tell who wrote the edit, so by default it lists these files for
+review (`needs_human_review`, reason `instructions_for_agents`) instead of blocking. To block them,
+name them in the base policy — explicit paths always block:
+
+```yaml
+protected_paths:
+  - AGENTS.md
+  - CLAUDE.md
+  - .claude/
+```
+
+Two places still block without that: the Stop hook (`skilllayer verify`), where the agent itself made
+the edit during its turn, and `agent_scopes`, which keeps an agent account inside its paths.
 
 ## Language
 

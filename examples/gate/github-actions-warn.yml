@@ -1,0 +1,49 @@
+# SkillLayer gate in WARN mode for GitHub Actions (.github/workflows/skilllayer-gate.yml): the gate
+# checks every pull request and reports what it finds, but never fails the run. Use it for the first
+# weeks of a pilot: see which findings are useful before anything is blocked.
+#
+# What a reviewer sees on the pull request:
+#   - Files changed: each finding as an annotation on its file and line (yellow: look here);
+#   - the run summary (Actions > this run): the full gate report;
+#   - artifact "gate-receipts": the receipts and events.jsonl, one line per run, for counting how
+#     often the gate spoke and whether it was right.
+#
+# To start blocking, use github-actions.yml instead (same checks, the run fails on a finding).
+name: skilllayer-gate
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the gate needs the base commit and the history in between
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "git+https://github.com/NickGBar/Skilllayer.git" pytest
+      - name: SkillLayer gate (warn mode, never fails the run)
+        # --mode warn exits 0 on any verdict; continue-on-error also keeps a gate error (exit 1) from
+        # failing the pull request: the step is marked failed, the run is not.
+        continue-on-error: true
+        run: |
+          code=0
+          skilllayer gate --mode warn --base "${{ github.event.pull_request.base.sha }}" \
+            --author "${{ github.event.pull_request.user.login }}" \
+            --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl \
+            --github-annotations > gate-report.txt || code=$?
+          grep -v '^::' gate-report.txt || true
+          grep '^::' gate-report.txt || true
+          { echo '```'; grep -v '^::' gate-report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+        env:
+          SKILLLAYER_RECEIPT_KEY: ${{ secrets.SKILLLAYER_RECEIPT_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-receipts
+          path: gate-receipts/
