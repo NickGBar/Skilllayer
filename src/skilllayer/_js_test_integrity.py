@@ -1377,10 +1377,24 @@ def helper_findings(old: str | None, new: str | None):
         after = _top_level_functions(new_toks, new_pairs)
     except (KeyError, IndexError, RecursionError):
         return
-    for name, (line, start, end) in after.items():
+    old_counts = _checks_with_callees(old_toks, before)
+    new_counts = _checks_with_callees(new_toks, after)
+    for name, (line, _, _) in after.items():
         if name not in before:
             continue
-        _, old_start, old_end = before[name]
-        lost = _assertions_in(old_toks, old_start, old_end) - _assertions_in(new_toks, start, end)
+        lost = old_counts[name] - new_counts[name]
         if lost > 0:
             yield "helper_assertions_removed", line, name, lost
+
+
+def _checks_with_callees(toks, functions) -> dict[str, int]:
+    """Checks in each module-level function, plus those in the module-level functions it calls (one
+    level): a check moved into a new helper that the old one now calls is not a lost check."""
+    own = {name: _assertions_in(toks, start, end) for name, (_, start, end) in functions.items()}
+    total = {}
+    for name, (_, start, end) in functions.items():
+        called = {toks[k].text for k in range(start, end - 1)
+                  if toks[k].kind == "name" and toks[k].text in functions and toks[k].text != name
+                  and toks[k + 1].text == "(" and toks[k - 1].text not in {".", "?."}}
+        total[name] = own[name] + sum(own[other] for other in called)
+    return total

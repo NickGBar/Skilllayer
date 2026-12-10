@@ -504,3 +504,14 @@ def test_vacuous_loop_findings_have_russian_labels():
     from skilllayer.weakened_tests import LABELS
     for kind in ("vacuous_loop", "helper_assertions_removed"):
         assert kind in LABELS and kind in _INTEGRITY_RU
+
+
+def test_check_moved_into_a_new_helper_that_is_called_passes(repo):
+    helper = ("const expectSum = (a, b, total) => {\n  expect(sum(a, b)).toBe(total)\n"
+              "  expect(sum(b, a)).toBe(total)\n}\n\n")
+    moved = ("const expectSwapped = (a, b, total) => {\n  expect(sum(b, a)).toBe(total)\n}\n\n"
+             "const expectSum = (a, b, total) => {\n  expect(sum(a, b)).toBe(total)\n"
+             "  expectSwapped(a, b, total)\n}\n\n")
+    header = "import { sum, scale, parse } from '../src/math'\n\n"
+    status, blocking, review = integrity(repo, suite(ADDS, header=header + helper), suite(ADDS, header=header + moved))
+    assert (status, blocking, review) == ("passed", [], [])
