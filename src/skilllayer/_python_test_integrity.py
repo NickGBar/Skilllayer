@@ -5,7 +5,7 @@ import ast
 import copy
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import product
 from operator import eq, ge, gt, le, lt, ne
 from pathlib import PurePosixPath
@@ -939,6 +939,12 @@ def _same_check_call(old: tuple, new: tuple) -> bool:
 def _anchors(expr: tuple) -> set:
     """Named values, accessed fields and non-boolean literals in an expression."""
     if len(expr) == 3 and expr[0] == "Constant":
+        if expr[1] == "bytes" and isinstance(expr[2], bytes):
+            # ``response.data == b"ok"`` and ``response.text == "ok"`` expect the same value.
+            try:
+                return {("Constant", "str", expr[2].decode("utf-8"))}
+            except UnicodeDecodeError:
+                return {expr}
         return {expr} if expr[1] not in {"NoneType", "bool"} else set()
     if len(expr) == 2 and expr[0] in ("id", "attr") and expr[1] not in ("self", "cls"):
         return {expr[1]}
@@ -1168,7 +1174,9 @@ def _retired_branch_lines(old: _Test, new: _Test, floors) -> set[int]:
 
 
 def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Sources, *,
-                        matched_scenario=False, python_floors=None):
+                        matched_scenario=False, python_floors=None, lost=None):
+    """Yield (kind, line, count). With a ``lost`` list, checks the old test lost are appended to it as
+    (checks, line) instead of being reported: the caller decides whether they moved to another test."""
     old_checks, old_swallowed = _checks(old, before)
     new_checks, new_swallowed = _checks(new, after)
     handlers = Counter(new_swallowed) - Counter(old_swallowed)
@@ -1249,6 +1257,11 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
             replacement = next((candidate for candidate in matches if candidate.operation in _WEAKER), None)
             if replacement is not None:
                 weakened.append(replacement)
+        if replacement is None and check.operation == "pytest.warns":
+            # A warning turned into an error: the test now demands the exception, which is stricter.
+            replacement = next((candidate for candidate in added if candidate.operation == "pytest.raises"), None)
+            if replacement is not None:
+                rewritten.append(replacement)
         if replacement is None and check.operation == "pytest.raises" and check.line in contexts:
             replacement = next((candidate for candidate in added if candidate.operation == "pytest.raises"
                                 and candidate.line == contexts[check.line][0]), None)
@@ -1276,7 +1289,10 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
         yield "assertion_weakened", weakened[0].line, len(weakened)
     if missing:
         line = missing[0].line if old.path == new.path else new.node.lineno
-        yield "assertions_removed", line, len(missing)
+        if lost is not None:
+            lost.append((missing, line))
+        else:
+            yield "assertions_removed", line, len(missing)
 
 
 _GROUP_TYPES = {"ExceptionGroup", "BaseExceptionGroup"}
@@ -1512,6 +1528,83 @@ class _ScenarioMatches:
         return mapping
 
 
+def _marker_changes(old: _Test, new: _Test, before: _Sources, after: _Sources):
+    """Skip and xfail marks the matched test gained, rewrote or narrowed."""
+    old_markers = list(_skip_nodes(old, _imports(old.path, old.module.body)))
+    new_markers = list(_skip_nodes(new, _imports(new.path, new.module.body)))
+    old_keys = [(_condition_key(marker, old, before), marker) for marker in old_markers]
+    old_conditions = Counter(key for key, _ in old_keys)
+    unmatched = []
+    for marker in new_markers:
+        condition = _condition_key(marker, new, after)
+        if old_conditions[condition]:
+            old_conditions[condition] -= 1
+            continue
+        unmatched.append(marker)
+    spare = []
+    for key, marker in old_keys:
+        if old_conditions[key] > 0:
+            old_conditions[key] -= 1
+            spare.append(marker)
+    for marker in unmatched:
+        partner = next((previous for previous in spare if _condition_rewritten(previous, marker)
+                        or _skip_narrowed(previous, marker)), None)
+        if partner is not None:
+            spare.remove(partner)
+            yield "skip_condition_rewritten", new.path, marker.lineno, new.name, None
+            continue
+        yield "skip_added", new.path, marker.lineno, new.name, None
+    rewritten = [marker for marker in _new_entries(old_markers, new_markers, ast.dump)
+                 if any(_condition_key(previous, old, before) == _condition_key(marker, new, after)
+                        for previous in old_markers)]
+    if rewritten:
+        yield "skip_reason_rewritten", new.path, rewritten[0].lineno, new.name, len(rewritten)
+
+
+def _runs_unconditionally(test: _Test) -> bool:
+    """No skip or xfail on the test, its class or its module, and no skip call anywhere in its module."""
+    if any(True for _ in _skip_nodes(test, _imports(test.path, test.module.body))):
+        return False
+    return not any(kind == "skip_added" for kind, _ in _module_controls(test.path, test.module, set()))
+
+
+def _statements(test: _Test) -> list[ast.stmt]:
+    body = test.node.body
+    return body[1:] if ast.get_docstring(test.node, clean=False) is not None else body
+
+
+def _moved_block_receiver(old: _Test, new: _Test, checks, receivers: list[_Test]) -> _Test | None:
+    """A receiver whose body holds, verbatim, every top-level statement the old test lost, when each
+    lost check sits inside one of those statements (not in a helper the test calls)."""
+    dump = partial(ast.dump, include_attributes=False)
+    gone = Counter(map(dump, _statements(old))) - Counter(map(dump, _statements(new)))
+    if not gone:
+        return None
+    lost_statements = {dump(stmt) for stmt in _statements(old)
+                       if any(stmt.lineno <= check.line <= (stmt.end_lineno or stmt.lineno) for check in checks)}
+    if not lost_statements or not lost_statements <= set(gone):
+        return None
+    return next((receiver for receiver in receivers
+                 if not gone - Counter(map(dump, _statements(receiver)))
+                 # A ``return`` or ``raise`` in the receiver's own body can stop it before the moved checks.
+                 and not any(isinstance(stmt, (ast.Return, ast.Raise)) for stmt in _statements(receiver))), None)
+
+
+def _split_parts(old: _Test, candidates: list[_Test]) -> list[_Test] | None:
+    """New tests with the old test's exact body that together carry all of its parameter rows: one
+    parametrized test split across files or tests (``test_range`` with integer rows in one module and
+    float rows in another). Each part must hold only old rows; together they must hold every one."""
+    if not old.inputs or () in old.inputs or len(candidates) < 2:
+        return None
+    parts = [candidate for candidate in candidates
+             if candidate.inputs and () not in candidate.inputs and not candidate.inputs - old.inputs]
+    if len(parts) < 2 or old.inputs - sum((part.inputs for part in parts), Counter()):
+        return None
+    if any(candidate.inputs == old.inputs for candidate in parts):
+        return None  # one of them is the whole test; the others are copies, not parts
+    return parts
+
+
 def compare_tests(
     old_modules: dict[str, ast.Module],
     new_modules: dict[str, ast.Module],
@@ -1531,6 +1624,7 @@ def compare_tests(
             added[test.body_key].append(test)
     scenarios = None
     remaining_rows = {}
+    deferred = []  # checks a matched test lost: (old, new, checks, line)
     for key, old in old_tests.items():
         new = new_tests.get(key)
         promotion = new is not None and old.inputs == Counter({(): 1}) and new.inputs and () not in new.inputs
@@ -1560,6 +1654,13 @@ def compare_tests(
                             yield "skip_added", candidate.path, mark.lineno, candidate.name, None
                         old_marks[_skip_key(mark)] -= 1
                 continue
+        if new is None and (parts := _split_parts(old, added.get(old.body_key, []))):
+            for part in parts:
+                added[old.body_key].remove(part)
+                if matched_paths is not None:
+                    matched_paths.add(part.path)
+                yield from _marker_changes(old, part, before, after)
+            continue
         if new is None:
             candidates = added.get(old.body_key, [])
             match = next((i for i, candidate in enumerate(candidates)
@@ -1656,40 +1757,22 @@ def compare_tests(
                 if case:
                     for _ in range(count - changed_ids["-".join(case)]):
                         yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{'-'.join(case)}]", None
-        for kind, line, count in _compare_assertions(old, new, before, after,
-                                                     python_floors=python_floors):
+        lost = []
+        for kind, line, count in _compare_assertions(old, new, before, after, python_floors=python_floors,
+                                                     lost=lost):
             yield kind, new.path, line, new.name, count
-        old_imports = _imports(old.path, old_modules[old.path].body)
-        new_imports = _imports(new.path, new_modules[new.path].body)
-        old_markers = list(_skip_nodes(old, old_imports))
-        new_markers = list(_skip_nodes(new, new_imports))
-        old_keys = [(_condition_key(marker, old, before), marker) for marker in old_markers]
-        old_conditions = Counter(key for key, _ in old_keys)
-        unmatched = []
-        for marker in new_markers:
-            condition = _condition_key(marker, new, after)
-            if old_conditions[condition]:
-                old_conditions[condition] -= 1
-                continue
-            unmatched.append(marker)
-        spare = []
-        for key, marker in old_keys:
-            if old_conditions[key] > 0:
-                old_conditions[key] -= 1
-                spare.append(marker)
-        for marker in unmatched:
-            partner = next((previous for previous in spare if _condition_rewritten(previous, marker)
-                            or _skip_narrowed(previous, marker)), None)
-            if partner is not None:
-                spare.remove(partner)
-                yield "skip_condition_rewritten", new.path, marker.lineno, new.name, None
-                continue
-            yield "skip_added", new.path, marker.lineno, new.name, None
-        rewritten = [marker for marker in _new_entries(old_markers, new_markers, ast.dump)
-                     if any(_condition_key(previous, old, before) == _condition_key(marker, new, after)
-                            for previous in old_markers)]
-        if rewritten:
-            yield "skip_reason_rewritten", new.path, rewritten[0].lineno, new.name, len(rewritten)
+        deferred.extend((old, new, checks, line) for checks, line in lost)
+        yield from _marker_changes(old, new, before, after)
+    receivers = [test for candidates in added.values() for test in candidates if _runs_unconditionally(test)]
+    for old, new, checks, line in deferred:
+        # The statements the old test lost, checks and the setup they read, arrived unchanged in a new test
+        # of the same change that always runs: a test split in two, a block moved under a new name.
+        receiver = _moved_block_receiver(old, new, checks, receivers)
+        if receiver is not None:
+            receivers.remove(receiver)
+            yield "assertions_moved", new.path, line, new.name, len(checks)
+        else:
+            yield "assertions_removed", new.path, line, new.name, len(checks)
     for candidates in added.values():
         for test in candidates:
             markers = list(_skip_nodes(test, _imports(test.path, test.module.body)))

@@ -215,7 +215,8 @@ skip the test, or lower the coverage bar. CI then runs what is left and reports 
 pytest/unittest and Jest/Vitest tests are read structurally (tests matched by name, checks
 compared one by one), CI and test runner configuration by its keys, other files line by line; no
 model judges intent. Counts are totals across the change
-set, so a test moved from one file to another is not a weakening. A refactor that really removes
+set, so a test moved from one file to another is not a weakening; checks that move, with the lines
+they read, into a new test of the same change are listed for review. A refactor that really removes
 tests is reported too — whether it is legitimate is a person's call, made with
 `--approve-test-changes` in a CI job they run, and recorded in the receipt.
 

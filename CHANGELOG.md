@@ -1,6 +1,36 @@
 # Changelog
 
-## 0.4.0 — 2026-12-11
+## Unreleased
+
+### Fixed (noise round 7)
+
+- **Python: checks moved into a new test are listed for review, not blocked.** When a test loses checks and
+  the same statements (the checks and the lines they read) arrive unchanged in a new test of the same
+  change, the gate reports `assertions_moved` (`needs_human_review`). The receiving test must run
+  unconditionally: no skip or xfail, no `return` or `raise` in its body.
+- **Python: a parametrized test split across files or tests is matched.** Several new tests with the old
+  test's exact body that hold only old rows, and together hold all of them, replace it. A skip on any part
+  still blocks.
+- **Python: `pytest.warns` replaced by `pytest.raises` is a rewrite** (listed for review), and `b"x"` and
+  `"x"` count as the same expected value when deciding whether a check was rewritten.
+- **JS/TS: a check after a line ending in `as const` is read.** The reader took `as const` for a
+  declaration and skipped the next `expect` or test.
+- **Fewer package.json review notes.** An edit to `package.json` is listed only when it changes a test
+  script, a runner or coverage section (`jest`, `vitest`, `nyc`, `c8`, `mocha`, `ava`) or `workspaces`.
+  Adding a test script is not listed. A runner config or `package.json` in a folder that is new in the
+  change (or removed with its whole folder) is not listed either: it configures only new tests.
+
+### Measured (development sample, already seen; not an acceptance result)
+
+On the 600-change sample of the 0.4.0 precision study, which these fixes were written against:
+- blocks 17 → 12 (Python 11 → 8, JS 6 → 4, plus one JS change now unverified because its diff is too
+  large; 0.4.0 blocked it only for `package.json` edits). Useful blocks 2 of 12 (0.4.0: 2 of 17);
+- JS review notes 1,934 → 563, of which `package.json`/config notes 1,538 → 97. 99 of the 563 come from one
+  change that timed out under 0.4.0 and is now read;
+- all 11 changes labelled review-worthy are still blocked (2) or listed for review (9);
+- the synthetic tamper corpus is unchanged: 88 of 96 caught, 0 of 57 honest cases blocked.
+A new held-out sample is needed before these numbers mean anything outside this sample.
+
 
 ### Highlights
 

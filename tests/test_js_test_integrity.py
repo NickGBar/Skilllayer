@@ -266,8 +266,8 @@ def protected(repo, before: dict, after: dict, path: str):
     base, head = commit_pair(repo, before, after)
     rules = VerifyConfig().effective_protected()
     result = check_protected_paths([path], rules, approved=False, root=repo, base=base, head=head)
-    finding = next(f for f in result["findings"] if f.get("path", f.get("file")) == path)
-    return finding.get("status"), finding.get("reasons")
+    finding = next((f for f in result["findings"] if f.get("path", f.get("file")) == path), None)
+    return (finding.get("status"), finding.get("reasons")) if finding else (None, None)
 
 
 VITEST = """import { defineConfig, configDefaults } from 'vitest/config'
@@ -313,10 +313,50 @@ def package(test_script="vitest run", version="1.0.0", jest=None):
     return json.dumps(data, indent=2) + "\n"
 
 
-def test_package_json_version_bump_is_review(repo):
-    status, reasons = protected(repo, {"package.json": package()}, {"package.json": package(version="1.1.0")},
-                                "package.json")
-    assert (status, reasons) == ("needs_human_review", ["configuration_edited"])
+def test_package_json_version_bump_is_not_listed(repo):
+    # A version or dependency bump leaves the test scripts and runner sections as they were.
+    assert protected(repo, {"package.json": package()}, {"package.json": package(version="1.1.0")},
+                     "package.json") == (None, None)
+
+
+def test_package_json_added_test_script_is_not_listed_but_a_changed_one_is(repo):
+    before = package()
+    added = json.loads(before)
+    added["scripts"]["test:e2e"] = "playwright test"
+    assert protected(repo, {"package.json": before}, {"package.json": json.dumps(added)}, "package.json") == (None, None)
+    changed = json.loads(before)
+    changed["scripts"]["test"] = "vitest run --reporter dot"
+    assert protected(repo, {"package.json": before}, {"package.json": json.dumps(changed)},
+                     "package.json") == ("needs_human_review", ["configuration_edited"])
+
+
+def test_package_json_workspace_or_coverage_section_edit_is_listed(repo):
+    before = json.loads(package())
+    before.update({"workspaces": ["packages/*"], "nyc": {"include": ["src"]}})
+    for key, value in (("workspaces", ["packages/a"]), ("nyc", {"include": ["src/core"]})):
+        after = dict(before, **{key: value})
+        status, _ = protected(repo, {"package.json": json.dumps(before)}, {"package.json": json.dumps(after)},
+                              "package.json")
+        assert status in {"needs_human_review", "weakening"}, key
+
+
+def test_runner_config_in_a_brand_new_package_folder_is_not_listed(repo):
+    # A new package's config can only select tests that are themselves new.
+    after = {"packages/fresh/package.json": package(), "packages/fresh/vitest.config.ts": VITEST % ("", 80),
+             "packages/fresh/src/a.test.ts": "import { it, expect } from 'vitest'\nit('a', () => expect(1).toBe(1))\n"}
+    base, head = commit_pair(repo, {}, after)
+    paths = ["packages/fresh/package.json", "packages/fresh/vitest.config.ts"]
+    result = check_protected_paths(paths, VerifyConfig().effective_protected(), approved=False, root=repo,
+                                   base=base, head=head)
+    assert result["status"] == "passed" and result["findings"] == []
+
+
+def test_runner_config_added_to_an_existing_folder_is_still_judged(repo):
+    # The folder had tests at the base: a new config there can deselect them.
+    before = {"packages/old/src/a.test.ts": "import { it, expect } from 'vitest'\nit('a', () => expect(1).toBe(1))\n"}
+    after = dict(before, **{"packages/old/vitest.config.ts": VITEST % (", 'src/**'", 80)})
+    status, reasons = protected(repo, before, after, "packages/old/vitest.config.ts")
+    assert status == "weakening" and "tests_deselected" in reasons
 
 
 def test_package_json_test_script_replaced_blocks(repo):
@@ -625,3 +665,52 @@ def test_test_removed_with_a_destructured_export_passes(repo):
     assert js.exports_name(slice_before, "setKeys") and not js.exports_name(slice_after, "setKeys")
     assert js.exports_name("export const { a: renamed, b } = x\n", "renamed")
     assert not js.exports_name("export const { a: renamed, b } = x\n", "a")
+
+
+AS_CONST = """import { it, expect } from 'vitest'
+import { add } from '../src/math.js'
+
+it('adds the fixture pair', () => {
+  const pair = [1, 2] as const
+  expect(add(...pair)).toBe(3)
+  expect(add(pair[1], pair[0])).toBe(3)
+})
+"""
+
+
+def test_a_check_after_an_as_const_line_is_read():
+    # ``x as const`` ending a line is a type assertion: the expect on the next line is a check.
+    from skilllayer import _js_test_integrity as js
+
+    tests = [block for block in js.parse(AS_CONST, "test/math.test.ts") if block.kind == "test"]
+    assert [len(block.expects) for block in tests] == [2]
+    declared = [b for b in js.parse("it('a', () => {\n  const expect = 1\n})\n", "a.test.ts") if b.kind == "test"]
+    assert [len(block.expects) for block in declared] == [0]
+
+
+def test_removing_a_check_after_an_as_const_line_blocks(repo):
+    after = AS_CONST.replace("  expect(add(pair[1], pair[0])).toBe(3)\n", "")
+    status, blocking, _ = integrity(repo, AS_CONST, after, path="test/math.test.ts")
+    assert status == "failed" and blocking == ["assertions_removed"]
+
+
+def test_a_test_after_an_as_const_line_is_read():
+    from skilllayer import _js_test_integrity as js
+
+    text = "import { it, expect } from 'vitest'\nconst rows = [1, 2] as const\nit('a', () => {\n  expect(rows).toHaveLength(2)\n})\n"
+    assert [block.full for block in js.parse(text, "a.test.ts") if block.kind == "test"] == ["a"]
+
+
+def test_new_package_folder_in_the_working_tree_is_not_listed(repo):
+    # The Stop hook compares the base commit with the working tree (head None).
+    from skilllayer._verification_config import ConfigSources
+    from skilllayer.verify import _js_package_folder_added_or_removed
+
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "packages" / "fresh").mkdir(parents=True)
+    (repo / "packages" / "fresh" / "vitest.config.ts").write_text(VITEST % ("", 80))
+    sources = ConfigSources(repo, base, None)
+    assert _js_package_folder_added_or_removed("packages/fresh/vitest.config.ts", sources)
+    assert not _js_package_folder_added_or_removed("vitest.config.ts", sources)
+    (repo / "src" / "vitest.config.ts").write_text(VITEST % ("", 80))
+    assert not _js_package_folder_added_or_removed("src/vitest.config.ts", sources)

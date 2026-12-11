@@ -404,13 +404,24 @@ def parse(text: str, path: str = "") -> list[Block]:
         raise Unreadable(f"unsupported construct: {type(error).__name__}") from None
 
 
+def _declared_or_member(toks, i) -> bool:
+    """Whether the name at ``i`` is a property (``a.test``) or the name being declared (``const expect = …``).
+    ``x as const`` ending the previous statement is a type assertion, not a declaration."""
+    if not i:
+        return False
+    previous = toks[i - 1].text
+    if previous == "const" and i > 1 and toks[i - 2].text == "as":
+        return False
+    return previous in {".", "?.", "function", "const", "let", "var"}
+
+
 def _parse(text: str, path: str) -> list[Block]:
     toks = tokenize(text)
     pairs = bracket_pairs(toks)
     blocks: list[Block] = []
     runtime_condition: dict[int, str] = {}  # body-less skip calls: their condition, if any
     for i, tok in enumerate(toks):
-        if tok.kind != "name" or (i and toks[i - 1].text in {".", "?.", "function", "const", "let", "var"}):
+        if tok.kind != "name" or _declared_or_member(toks, i):
             continue
         parsed = _callee(toks, i, pairs)
         if parsed is None:
@@ -512,7 +523,7 @@ def _read_body(block, toks, pairs, blocks):
                     if guarded and _ignores_error(handler):
                         block.swallowed += len(guarded)
         if (tok.kind == "name" and (tok.text in {"expect", "assert"} or _HELPER.fullmatch(tok.text))
-                and not (k and toks[k - 1].text in {".", "?.", "function", "const", "let", "var"})):
+                and not _declared_or_member(toks, k)):
             parsed = _expectation(toks, pairs, k, end)
             if parsed is not None:
                 block.expects.append(parsed)
@@ -1225,6 +1236,33 @@ def config_reasons(path: str, old: str, new: str):
             yield "ci_check_step_removed"
         elif set(_FILTER_FLAGS.findall(new_script)) - set(_FILTER_FLAGS.findall(old_script)):
             yield "pytest_filters_added"
+
+
+# package.json keys that configure what tests run and how coverage is counted. Dependency, version and
+# metadata edits leave the test run as it was.
+_PACKAGE_TEST_KEYS = ("jest", "nyc", "c8", "vitest", "mocha", "ava", "workspaces")
+_TEST_SCRIPT = re.compile(r"test|spec|e2e|vitest|jest|coverage|\bc8\b|\bnyc\b|playwright|cypress", re.IGNORECASE)
+
+
+def package_test_fields(text: str | None):
+    """The parts of a package.json that decide which tests run: runner and coverage sections, workspaces,
+    and every script whose name or command mentions tests. None when the file cannot be read as JSON."""
+    if not text or not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    fields = {key: data[key] for key in _PACKAGE_TEST_KEYS if key in data}
+    scripts = data.get("scripts")
+    if isinstance(scripts, dict):
+        fields["scripts"] = {name: command for name, command in scripts.items()
+                             if _TEST_SCRIPT.search(name) or isinstance(command, str) and _TEST_SCRIPT.search(command)}
+    elif scripts is not None:
+        fields["scripts"] = scripts
+    return fields
 
 
 def is_js_config(path: str) -> bool:

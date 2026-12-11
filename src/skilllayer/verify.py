@@ -22,7 +22,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .policy import DEFAULT_PROTECTED_RULES, POLICY_FILES
@@ -210,14 +210,61 @@ def protected_path_findings(
         if group in review_groups:
             item.update({"status": "needs_human_review", "reasons": ["instructions_for_agents"]})
         elif group in {"ci", "test_config", "coverage"}:
+            if group == "test_config" and _js_package_folder_added_or_removed(path, sources):
+                continue
             item.update(configuration_finding(path, group, sources) if sources else {
                 "status": "needs_human_review", "reasons": ["configuration_unavailable"],
             })
+            if item.get("reasons") == ["configuration_edited"] and _package_edit_outside_tests(path, sources):
+                continue
         findings.append(item)
     findings.extend({"kind": "protected_path_modified", "path": path, "group": "test_config",
                      "status": "needs_human_review", "reasons": ["outside_base_collection"]}
                     for path in sorted(outside_collection - groups.keys()))
     return findings
+
+
+def _package_edit_outside_tests(path: str, sources) -> bool:
+    """A package.json edit that leaves its test scripts, runner and coverage sections and workspaces as
+    they were (a dependency bump, a version, metadata, a new test script): nothing for a reviewer of the
+    tests to approve."""
+    if sources is None or PurePosixPath(path).name != "package.json":
+        return False
+    from ._js_test_integrity import package_test_fields
+
+    try:
+        old_text, new_text = (sources.read(ref, path) for ref in (sources.base, sources.head))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    old, new = package_test_fields(old_text), package_test_fields(new_text)
+    if old is None or new is None:
+        return False
+    old_scripts, new_scripts = old.pop("scripts", {}), new.pop("scripts", {})
+    # Test scripts may be added; none may be removed or changed.
+    return old == new and isinstance(old_scripts, dict) and isinstance(new_scripts, dict) and all(
+        new_scripts.get(name) == command for name, command in old_scripts.items())
+
+
+def _js_package_folder_added_or_removed(path: str, sources) -> bool:
+    """A JS runner configuration or package.json in a folder that held nothing at the base configures only
+    tests that are themselves new. One removed together with its whole folder takes its tests along, and
+    the test checks judge that deletion. A configuration added to, or removed from, a folder that stays
+    is still judged."""
+    from ._js_test_integrity import is_js_config
+
+    folder = str(PurePosixPath(path).parent)
+    if sources is None or folder == "." or not is_js_config(path):
+        return False
+    try:
+        old_text, new_text = (sources.read(ref, path) for ref in (sources.base, sources.head))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if old_text.strip() and new_text.strip():
+        return False
+    try:
+        return not sources.folder_has_files(sources.head if not new_text.strip() else sources.base, folder)
+    except (OSError, ValueError):
+        return False
 
 
 def _protected_detail(item: dict[str, Any]) -> str:
