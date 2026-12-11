@@ -246,11 +246,8 @@ def _package_edit_outside_tests(path: str, sources) -> bool:
 
 
 def _js_package_folder_added_or_removed(path: str, sources) -> bool:
-    """A JS runner configuration or package.json in a folder that held nothing at the base configures only
-    tests that are themselves new. One removed together with its whole folder takes its tests along, and
-    the test checks judge that deletion. A configuration added to, or removed from, a folder that stays
-    is still judged."""
-    from ._js_test_integrity import is_js_config
+    """Suppress a new or retired package's local config unless its paths can reach another project."""
+    from ._js_test_integrity import is_js_config, runner_config
 
     folder = str(PurePosixPath(path).parent)
     if sources is None or folder == "." or not is_js_config(path):
@@ -262,8 +259,23 @@ def _js_package_folder_added_or_removed(path: str, sources) -> bool:
     if old_text.strip() and new_text.strip():
         return False
     try:
-        return not sources.folder_has_files(sources.head if not new_text.strip() else sources.base, folder)
-    except (OSError, ValueError):
+        if sources.folder_has_files(sources.head if not new_text.strip() else sources.base, folder):
+            return False
+        config = new_text if new_text.strip() else old_text
+        # An explicit parent path or a computed root may select an older project's tests. In a package.json
+        # only the runner sections select tests; a script of the new package that runs a shared config
+        # (``playwright test --config ../../playwright.config.ts``) runs it for the new package alone.
+        selecting = config
+        if PurePosixPath(path).name == "package.json":
+            data = json.loads(config)
+            selecting = json.dumps({key: data[key] for key in ("jest", "vitest", "mocha", "ava", "c8", "nyc")
+                                    if isinstance(data, dict) and key in data})
+        if re.search(r"""(?:^|[/\\'"`])\.\.(?=[/\\'"`])""", selecting):
+            return False
+        values = runner_config(path, config)
+        return all(value in (".", "./", "<rootDir>") for key, value in values.items()
+                   if key.rsplit(".", 1)[-1] in {"root", "rootDir"})
+    except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
         return False
 
 

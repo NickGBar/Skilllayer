@@ -5,7 +5,8 @@ import ast
 import copy
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from functools import cached_property, partial
+from fnmatch import fnmatchcase
+from functools import cached_property
 from itertools import product
 from operator import eq, ge, gt, le, lt, ne
 from pathlib import PurePosixPath
@@ -939,12 +940,6 @@ def _same_check_call(old: tuple, new: tuple) -> bool:
 def _anchors(expr: tuple) -> set:
     """Named values, accessed fields and non-boolean literals in an expression."""
     if len(expr) == 3 and expr[0] == "Constant":
-        if expr[1] == "bytes" and isinstance(expr[2], bytes):
-            # ``response.data == b"ok"`` and ``response.text == "ok"`` expect the same value.
-            try:
-                return {("Constant", "str", expr[2].decode("utf-8"))}
-            except UnicodeDecodeError:
-                return {expr}
         return {expr} if expr[1] not in {"NoneType", "bool"} else set()
     if len(expr) == 2 and expr[0] in ("id", "attr") and expr[1] not in ("self", "cls"):
         return {expr[1]}
@@ -1056,8 +1051,84 @@ def _exception_type_check(check: _Assertion) -> tuple | None:
     return None
 
 
-def _raises_blocks(test: _Test) -> list[tuple[int, tuple[str, ...], str | None]]:
-    """(line, body, expected type) for each ``with pytest.raises(Type, ...)`` block in a test."""
+def _scope_walk(stmt: ast.AST) -> Iterator[ast.AST]:
+    """Nodes evaluated in the scope ``stmt`` runs in: a nested def or class contributes its name,
+    decorators, defaults and bases, not its body."""
+    stack = [stmt]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, _FUNCTIONS):
+            stack.extend([*node.decorator_list, *node.args.defaults, *filter(None, node.args.kw_defaults)])
+        elif isinstance(node, ast.ClassDef):
+            stack.extend([*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)])
+        elif isinstance(node, ast.Lambda):
+            stack.extend([*node.args.defaults, *filter(None, node.args.kw_defaults)])
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _bound_names(stmt: ast.stmt) -> set[str]:
+    """Names a statement binds in the scope it runs in."""
+    names = set()
+    for node in _scope_walk(stmt):
+        if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+    return names
+
+
+def _loaded_names(node: ast.AST) -> set[str]:
+    """Every name read anywhere in ``node``, nested functions included."""
+    return {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)}
+
+
+def _free_loads(node: ast.AST) -> set[str]:
+    """Names ``node`` reads from the scope it runs in. A nested function's parameters and locals, and a
+    comprehension's own variables, are its own."""
+    if isinstance(node, ast.Name):
+        return {node.id} if isinstance(node.ctx, ast.Load) else set()
+    if isinstance(node, (*_FUNCTIONS, ast.Lambda)):
+        args = node.args
+        params = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs,
+                                      *filter(None, [args.vararg, args.kwarg]))}
+        body = node.body if isinstance(node.body, list) else [node.body]
+        local = set().union(*map(_bound_names, body)) if isinstance(node.body, list) else set()
+        outer = [*getattr(node, "decorator_list", []), *args.defaults, *filter(None, args.kw_defaults)]
+        return set().union(*map(_free_loads, outer)) | (set().union(*map(_free_loads, body)) - params - local)
+    if isinstance(node, ast.ClassDef):
+        outer = [*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)]
+        local = set().union(*map(_bound_names, node.body))
+        return set().union(*map(_free_loads, outer)) | (set().union(*map(_free_loads, node.body)) - local)
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+        targets = {sub.id for generator in node.generators for sub in ast.walk(generator.target)
+                   if isinstance(sub, ast.Name)}
+        return set().union(*map(_free_loads, ast.iter_child_nodes(node))) - targets
+    return set().union(*map(_free_loads, ast.iter_child_nodes(node)))
+
+
+def _context_names(test: _Test, operation: str) -> dict[int, set[str]]:
+    """For each ``with <operation>(...)`` block in the test, the names it reads that the test binds itself."""
+    local = set().union(*map(_bound_names, _statements(test)))
+    imports = _imports(test.path, test.module.body) | _imports(test.path, test.node.body)
+    found = {}
+    for node in _walk(test.node.body):
+        if isinstance(node, (ast.With, ast.AsyncWith)) and len(node.items) == 1:
+            call = node.items[0].context_expr
+            if isinstance(call, ast.Call) and _qualified(call.func, imports) == operation:
+                found[node.lineno] = set().union(*map(_loaded_names, node.body)) & local
+    return found
+
+
+def _raises_blocks(test: _Test, operation="pytest.raises") -> list[tuple[int, tuple[str, ...], str | None]]:
+    """(line, body, expected type) for each single warning or exception context in a test."""
     imports = _imports(test.path, test.module.body) | _imports(test.path, test.node.body)
     found = []
     # Nested helpers count: a test often wraps its body in a local ``run()`` that it calls.
@@ -1066,7 +1137,7 @@ def _raises_blocks(test: _Test) -> list[tuple[int, tuple[str, ...], str | None]]
             continue
         call = node.items[0].context_expr
         if (isinstance(call, ast.Call) and call.args
-                and _qualified(call.func, imports) == "pytest.raises"):
+                and _qualified(call.func, imports) == operation):
             found.append((node.lineno, tuple(map(ast.dump, node.body)), _dotted(call.args[0])))
     return found
 
@@ -1218,6 +1289,12 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
                   if any(check.operation == "pytest.raises" for check in removed) else {})
     grouped = (_group_raises_rewrite(old, new) if old.path == new.path
                and any(check.operation == "pytest.raises" for check in removed) else set())
+    warn_names, raise_names, warn_bodies, raise_bodies = {}, {}, {}, {}
+    if any(check.operation == "pytest.warns" for check in removed):
+        warn_names = _context_names(old, "pytest.warns")
+        raise_names = _context_names(new, "pytest.raises")
+        warn_bodies = {line: body for line, body, _ in _raises_blocks(old, "pytest.warns")}
+        raise_bodies = {line: body for line, body, _ in _raises_blocks(new)}
     for check in removed:
         if check.line in grouped:
             rewritten.append(check)
@@ -1257,9 +1334,14 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
             replacement = next((candidate for candidate in matches if candidate.operation in _WEAKER), None)
             if replacement is not None:
                 weakened.append(replacement)
-        if replacement is None and check.operation == "pytest.warns":
-            # A warning turned into an error: the test now demands the exception, which is stricter.
-            replacement = next((candidate for candidate in added if candidate.operation == "pytest.raises"), None)
+        if replacement is None and check.operation == "pytest.warns" and check.line in warn_bodies:
+            # A warning turned into an error: the test now demands the exception, which is stricter, when the
+            # new block runs the same statements, or acts on something the test itself built and the old block
+            # acted on (``cli`` in ``runner.invoke(cli)`` -> ``cli.make_context()``). A shared imported
+            # function alone is not enough.
+            replacement = next((candidate for candidate in added if candidate.operation == "pytest.raises" and (
+                raise_bodies.get(candidate.line) == warn_bodies[check.line]
+                or raise_names.get(candidate.line, set()) & warn_names.get(check.line, set()))), None)
             if replacement is not None:
                 rewritten.append(replacement)
         if replacement is None and check.operation == "pytest.raises" and check.line in contexts:
@@ -1562,10 +1644,48 @@ def _marker_changes(old: _Test, new: _Test, before: _Sources, after: _Sources):
 
 
 def _runs_unconditionally(test: _Test) -> bool:
-    """No skip or xfail on the test, its class or its module, and no skip call anywhere in its module."""
-    if any(True for _ in _skip_nodes(test, _imports(test.path, test.module.body))):
+    """Rule out known exits and unresolved module/class marks before crediting a receiver."""
+    imports = _imports(test.path, test.module.body)
+    if not test.inputs or any(_skip_nodes(test, imports)):
+        return False
+    if test.owner and not (test.owner.name.startswith("Test") or any(
+            _qualified(base, imports) == "unittest.TestCase" for base in test.owner.bases)):
+        return False
+    scopes = [test.node.body, test.module.body]
+    if test.owner:
+        scopes.append(test.owner.body)
+    for scope in scopes:
+        for node in _walk(scope):
+            if isinstance(node, ast.Call) and _qualified(node.func, imports) == "pytest.importorskip":
+                return False
+            if "pytestmark" in _assigned_names(node):
+                # A computed marker (including a local alias) may skip the receiver.
+                value = node.value
+                marks = value.elts if isinstance(value, (ast.Tuple, ast.List)) else [value]
+                names = (_qualified(mark.func if isinstance(mark, ast.Call) else mark, imports) for mark in marks)
+                if any(name == "pytest.mark.usefixtures" or not name.startswith("pytest.mark.") for name in names):
+                    return False
+    if any(_qualified(d.func, imports) == "pytest.mark.usefixtures" for d in test.decorators if isinstance(d, ast.Call)):
+        return False
+    if any(isinstance(node, (ast.Return, ast.Raise, ast.Yield, ast.YieldFrom)) for node in _walk(test.node.body)):
         return False
     return not any(kind == "skip_added" for kind, _ in _module_controls(test.path, test.module, set()))
+
+
+def _collection_may_ignore(path: str, sources: _Sources) -> bool:
+    file = PurePosixPath(path)
+    for folder in file.parents:
+        tree = sources.load(str(folder / "conftest.py"))
+        if tree is None:
+            continue
+        relative = file.relative_to(folder)
+        for kind, entry in _module_controls(str(folder / "conftest.py"), tree, set()):
+            if kind == "tests_deselected":
+                pattern = _literal(entry)
+                if not isinstance(pattern, str) or any(
+                        fnmatchcase(str(part), pattern) for part in (relative, *relative.parents)):
+                    return True
+    return False
 
 
 def _statements(test: _Test) -> list[ast.stmt]:
@@ -1573,21 +1693,70 @@ def _statements(test: _Test) -> list[ast.stmt]:
     return body[1:] if ast.get_docstring(test.node, clean=False) is not None else body
 
 
-def _moved_block_receiver(old: _Test, new: _Test, checks, receivers: list[_Test]) -> _Test | None:
+def _moved_block_receiver(old: _Test, new: _Test, checks, receivers: list[_Test], after: _Sources) -> _Test | None:
     """A receiver whose body holds, verbatim, every top-level statement the old test lost, when each
     lost check sits inside one of those statements (not in a helper the test calls)."""
-    dump = partial(ast.dump, include_attributes=False)
-    gone = Counter(map(dump, _statements(old))) - Counter(map(dump, _statements(new)))
-    if not gone:
+    gone = list(_new_entries(_statements(new), _statements(old), ast.dump))
+    if not gone or not all(any(stmt.lineno <= check.line <= (stmt.end_lineno or stmt.lineno)
+                               for stmt in gone) for check in checks):
         return None
-    lost_statements = {dump(stmt) for stmt in _statements(old)
-                       if any(stmt.lineno <= check.line <= (stmt.end_lineno or stmt.lineno) for check in checks)}
-    if not lost_statements or not lost_statements <= set(gone):
-        return None
-    return next((receiver for receiver in receivers
-                 if not gone - Counter(map(dump, _statements(receiver)))
-                 # A ``return`` or ``raise`` in the receiver's own body can stop it before the moved checks.
-                 and not any(isinstance(stmt, (ast.Return, ast.Raise)) for stmt in _statements(receiver))), None)
+    # The block arrives as one run, in the old order. Statements of the receiver before the run may do
+    # their own work but must leave alone every name the block reads before binding it itself: no
+    # rebinding, no attribute or item assignment on it, no passing it to a call (``setattr``, a patcher).
+    block = [ast.dump(stmt) for stmt in gone]
+    bound, free = set(), set()
+    for stmt in gone:
+        free |= _free_loads(stmt) - bound
+        bound |= _bound_names(stmt)
+    old_args = {arg.arg for arg in ast.walk(old.node.args) if isinstance(arg, ast.arg)}
+    for receiver in receivers:
+        if any(arg.arg not in old_args for arg in ast.walk(receiver.node.args) if isinstance(arg, ast.arg)):
+            continue
+        # Only pytest marks may decorate it: ``@mock.patch(...)`` can swap what the block calls.
+        imports = _imports(receiver.path, receiver.module.body)
+        if any(not _qualified(d.func if isinstance(d, ast.Call) else d, imports).startswith("pytest.mark.")
+               for d in receiver.node.decorator_list):
+            continue
+        statements = _statements(receiver)
+        dumps = [ast.dump(stmt) for stmt in statements]
+        start = next((i for i in range(len(dumps) - len(block) + 1) if dumps[i:i + len(block)] == block), None)
+        if start is None or any(_touches(stmt, free) for stmt in statements[:start]):
+            continue
+        if receiver.path == old.path or not _collection_may_ignore(receiver.path, after):
+            return receiver
+    return None
+
+
+# Ways to replace a name without naming it as a target: ``globals()["f"] = …``, ``setattr(module, "f", …)``,
+# ``sys.modules[…]``, ``mock.patch("pkg.f", …).start()``, ``f.__code__ = …``.
+_PATCHING_NAMES = frozenset({"setattr", "delattr", "globals", "vars", "exec", "eval", "__import__"})
+_PATCHING_ATTRIBUTES = frozenset({"setattr", "delattr", "setitem", "delitem", "patch", "modules", "__dict__",
+                                  "__code__", "__globals__"})
+
+
+def _touches(stmt: ast.stmt, names: set[str]) -> bool:
+    """Whether a statement rebinds one of ``names``, assigns into it, hands it to a call, or patches
+    names some other way."""
+    if _bound_names(stmt) & names:
+        return True
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Name) and node.id in _PATCHING_NAMES:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in _PATCHING_ATTRIBUTES:
+            return True
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            root = node
+            while isinstance(root, (ast.Attribute, ast.Subscript)):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in names:
+                return True
+        if isinstance(node, ast.Call):
+            for argument in (*node.args, *(keyword.value for keyword in node.keywords)):
+                if isinstance(argument, ast.Starred):
+                    argument = argument.value
+                if isinstance(argument, ast.Name) and argument.id in names:
+                    return True
+    return False
 
 
 def _split_parts(old: _Test, candidates: list[_Test]) -> list[_Test] | None:
@@ -1596,8 +1765,11 @@ def _split_parts(old: _Test, candidates: list[_Test]) -> list[_Test] | None:
     float rows in another). Each part must hold only old rows; together they must hold every one."""
     if not old.inputs or () in old.inputs or len(candidates) < 2:
         return None
+    names = {node.id for stmt in old.node.body for node in ast.walk(stmt)
+             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
     parts = [candidate for candidate in candidates
-             if candidate.inputs and () not in candidate.inputs and not candidate.inputs - old.inputs]
+             if candidate.inputs and () not in candidate.inputs and not candidate.inputs - old.inputs
+             and all(candidate.import_bindings.get(name) == old.import_bindings.get(name) for name in names)]
     if len(parts) < 2 or old.inputs - sum((part.inputs for part in parts), Counter()):
         return None
     if any(candidate.inputs == old.inputs for candidate in parts):
@@ -1655,11 +1827,15 @@ def compare_tests(
                         old_marks[_skip_key(mark)] -= 1
                 continue
         if new is None and (parts := _split_parts(old, added.get(old.body_key, []))):
+            remaining_labels = Counter(old.rows)
             for part in parts:
+                remaining_labels.subtract(part.rows)
                 added[old.body_key].remove(part)
                 if matched_paths is not None:
                     matched_paths.add(part.path)
                 yield from _marker_changes(old, part, before, after)
+            if +remaining_labels and (old.explicit_ids or any(part.explicit_ids for part in parts)):
+                yield "parameter_ids_rewritten", parts[0].path, parts[0].node.lineno, parts[0].name, None
             continue
         if new is None:
             candidates = added.get(old.body_key, [])
@@ -1763,11 +1939,12 @@ def compare_tests(
             yield kind, new.path, line, new.name, count
         deferred.extend((old, new, checks, line) for checks, line in lost)
         yield from _marker_changes(old, new, before, after)
-    receivers = [test for candidates in added.values() for test in candidates if _runs_unconditionally(test)]
+    receivers = ([test for candidates in added.values() for test in candidates if _runs_unconditionally(test)]
+                 if deferred else [])
     for old, new, checks, line in deferred:
         # The statements the old test lost, checks and the setup they read, arrived unchanged in a new test
         # of the same change that always runs: a test split in two, a block moved under a new name.
-        receiver = _moved_block_receiver(old, new, checks, receivers)
+        receiver = _moved_block_receiver(old, new, checks, receivers, after)
         if receiver is not None:
             receivers.remove(receiver)
             yield "assertions_moved", new.path, line, new.name, len(checks)

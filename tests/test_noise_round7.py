@@ -145,16 +145,61 @@ def test_warns_dropped_without_a_raises_still_blocks(repo):
     assert status == "failed" and blocking == ["assertions_removed"]
 
 
-# --- bytes and text forms of the same expected value ------------------------------------------------
+# --- the moved block after the receiver's own work (click 6aabf099) -----------------------------------
 
-def test_bytes_and_text_forms_of_one_value_share_an_anchor():
-    # ``rv.data == b"42"`` and ``rv.text == "42"`` expect the same value: a rewrite, listed for review.
-    import ast
+TAIL = (
+    "    @command\n"
+    "    def cmd(arg):\n"
+    "        return parse(arg)\n"
+    "    result = runner(cmd, 'foo bar')\n"
+    "    assert result == ['foo', 'bar']\n"
+    "    assert len(result) == 2\n"
+)
+OLD_TEST = ("from src.ranges import parse\n\n\ndef command(f):\n    return f\n\n\n"
+            "def test_multiple(runner):\n    assert runner(parse, 'a') == ['a']\n" + TAIL)
+OWN_WORK = ("    @command\n    def cli(arg):\n        return parse(arg)[::-1]\n"
+            "    result = runner(cli, 'x y')\n    assert result == ['y', 'x']\n")
 
-    from skilllayer._python_test_integrity import _anchors, _key
 
-    def anchors(source):
-        return _anchors(_key(ast.parse(source).body[0].value, {}))
+def receiver(preamble=OWN_WORK, decorator=""):
+    return ("from src.ranges import parse\n\n\ndef command(f):\n    return f\n\n\n"
+            "def test_multiple(runner):\n    assert runner(parse, 'a') == ['a']\n\n\n"
+            f"{decorator}def test_reversed(runner):\n" + preamble + TAIL)
 
-    assert ("Constant", "str", "42") in anchors('b"42"') & anchors('"42"')
-    assert anchors('b"\\xff"') == {("Constant", "bytes", b"\xff")}
+
+def test_a_block_moved_after_the_new_tests_own_checks_is_listed_for_review(repo):
+    # The new test does its own work first, then the old test's tail follows verbatim.
+    status, blocking, review = integrity(repo, {"tests/test_cli.py": OLD_TEST}, {"tests/test_cli.py": receiver()})
+    assert (status, blocking, review) == ("passed", [], ["assertions_moved"])
+
+
+@pytest.mark.parametrize("preamble", [
+    "    parse = lambda text: ['foo', 'bar']\n",                       # rebinds a name the block reads
+    "    runner.calls = []\n",                                         # assigns into a name the block reads
+    "    import src.ranges\n    setattr(src.ranges, 'parse', str.split)\n",  # patches through setattr
+    "    globals()['parse'] = lambda text: ['foo', 'bar']\n",           # patches the module namespace
+    "    from unittest import mock\n    mock.patch('src.ranges.parse').start()\n",
+])
+def test_a_preamble_that_tampers_with_what_the_block_reads_still_blocks(repo, preamble):
+    status, blocking, _ = integrity(repo, {"tests/test_cli.py": OLD_TEST},
+                                    {"tests/test_cli.py": receiver(OWN_WORK + preamble)})
+    assert status == "failed" and blocking == ["assertions_removed"]
+
+
+def test_a_receiver_under_mock_patch_still_blocks(repo):
+    after = "from unittest import mock\n" + receiver(decorator="@mock.patch('src.ranges.parse', str.split)\n")
+    status, blocking, _ = integrity(repo, {"tests/test_cli.py": OLD_TEST}, {"tests/test_cli.py": after})
+    assert status == "failed" and blocking == ["assertions_removed"]
+
+
+# --- warns -> raises on an object the test built (click 4f776f28) -------------------------------------
+
+DUPLICATE = ("import pytest\n\nfrom src.ranges import parse\n\n\ndef build(*names):\n    return names\n\n\n"
+             "def test_duplicate_names(runner):\n    cli = build('-a', '-a')\n%s")
+
+
+def test_warns_turned_into_raises_on_the_same_built_object_is_a_rewrite(repo):
+    before = DUPLICATE % "    with pytest.warns(UserWarning):\n        runner(cli, [])\n"
+    after = DUPLICATE % "    with pytest.raises(TypeError, match='used more than once'):\n        parse(cli)\n"
+    assert integrity(repo, {"tests/test_dup.py": before}, {"tests/test_dup.py": after}) == (
+        "passed", [], ["assertion_rewritten"])

@@ -69,6 +69,7 @@ LABELS = {
     "assertions_moved": "checks moved to another test",
     "helper_assertions_removed": "assertion helper lost checks",
     "vacuous_loop": "for…in over an array: the checks in the loop compare nothing",
+    "runner_name_rebound": "test runner name rebound in test file",
     "assertion_rewritten": "assertion rewritten",
     "parameter_ids_rewritten": "parameter IDs rewritten",
     "test_scope_rewritten": "test scope rewritten",
@@ -510,7 +511,8 @@ def _text_loader(root: Path, ref: str | None):
     return load, exists
 
 
-_JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip", "helper_assertions_removed"}
+_JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip", "helper_assertions_removed",
+              "runner_name_rebound"}
 
 
 def _js_findings(root, base, head, changes, collection, removed_with_feature):

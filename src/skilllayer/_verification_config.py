@@ -204,6 +204,8 @@ class ConfigSources:
         return bounds if bounds[0] < bounds[1] else None
 
     def read(self, ref: str | None, path: str) -> str:
+        if ref is None:
+            return self._read(ref, path)
         if (ref, path) not in self._reads:
             self._reads[ref, path] = self._read(ref, path)
         return self._reads[ref, path]

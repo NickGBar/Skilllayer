@@ -825,6 +825,7 @@ _INTEGRITY_RU = {
     "assertions_moved": "проверки перенесены в другой тест",
     "helper_assertions_removed": "в функции-помощнике стало меньше проверок",
     "vacuous_loop": "цикл for…in по массиву: проверки в цикле ничего не сравнивают",
+    "runner_name_rebound": "имя функции теста или проверки переопределено в файле теста",
     "test_file_deleted": "удалён файл тестов",
     "snapshot_rewritten_with_code": "снимок изменён вместе с кодом",
     "needs_human_review": "нужна проверка человеком",

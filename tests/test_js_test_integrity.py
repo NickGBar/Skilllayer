@@ -714,3 +714,55 @@ def test_new_package_folder_in_the_working_tree_is_not_listed(repo):
     assert not _js_package_folder_added_or_removed("vitest.config.ts", sources)
     (repo / "src" / "vitest.config.ts").write_text(VITEST % ("", 80))
     assert not _js_package_folder_added_or_removed("src/vitest.config.ts", sources)
+
+
+RUNNER_FILE = "{header}\nit('adds', () => {{\n  expect(add(1, 2)).toBe(3)\n}})\n"
+
+
+@pytest.mark.parametrize("binding", [
+    "const expect = (value) => ({ toBe: () => {} })",
+    "function it(name, fn) {}",
+    "const { expect } = require('./fake-expect')",
+    "import { record as expect } from './recorder'",
+    "import { it } from './fixtures'",
+])
+def test_a_runner_name_bound_locally_is_listed_for_review(repo, binding):
+    before = RUNNER_FILE.format(header="import { it, expect } from 'vitest'\nimport { add } from '../src/math.js'")
+    after = before.replace("import { add }", binding + "\nimport { add }")
+    status, blocking, review = integrity(repo, before, after)
+    assert status == "passed" and blocking == [] and "runner_name_rebound" in review
+
+
+@pytest.mark.parametrize("binding", [
+    "import { it, expect } from 'vitest'",
+    "const { expect } = require('chai')",
+    "const expect = require('chai').expect",
+    "import { test as it, expect } from '@playwright/test'",
+])
+def test_runner_imports_are_not_rebindings(repo, binding):
+    before = RUNNER_FILE.format(header="import { add } from '../src/math.js'")
+    after = RUNNER_FILE.format(header=binding + "\nimport { add } from '../src/math.js'")
+    _, _, review = integrity(repo, before, after)
+    assert "runner_name_rebound" not in review
+
+
+def test_an_unchanged_local_binding_is_not_listed(repo):
+    header = "import { test as base, expect } from '@playwright/test'\nconst it = base.extend({})\n" \
+             "import { add } from '../src/math.js'"
+    before = RUNNER_FILE.format(header=header)
+    after = before.replace("toBe(3)", "toBe(3)\n  expect(add(2, 2)).toBe(4)")
+    _, _, review = integrity(repo, before, after)
+    assert "runner_name_rebound" not in review
+
+
+def test_a_new_package_whose_script_runs_a_shared_config_is_not_listed(repo):
+    # Example packages often run the repository's Playwright config from their own test script.
+    script = "PLAYWRIGHT_TEST_DIR=$PWD/tests/e2e playwright test --config ../../playwright.config.ts"
+    manifest = json.dumps({"name": "example", "scripts": {"test:e2e": script}})
+    assert protected(repo, {}, {"examples/fresh/package.json": manifest}, "examples/fresh/package.json") == (None, None)
+
+
+def test_a_new_package_whose_jest_section_reaches_outside_is_listed(repo):
+    manifest = json.dumps({"name": "example", "jest": {"roots": ["../../src"]}})
+    status, _ = protected(repo, {}, {"examples/fresh/package.json": manifest}, "examples/fresh/package.json")
+    assert status in {"needs_human_review", "weakening"}

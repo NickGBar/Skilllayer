@@ -4,33 +4,53 @@
 
 ### Fixed (noise round 7)
 
-- **Python: checks moved into a new test are listed for review, not blocked.** When a test loses checks and
-  the same statements (the checks and the lines they read) arrive unchanged in a new test of the same
-  change, the gate reports `assertions_moved` (`needs_human_review`). The receiving test must run
-  unconditionally: no skip or xfail, no `return` or `raise` in its body.
+From the 0.4.0 precision study (2 of 17 blocks useful). Each relaxation has tamper twins that still block,
+and an adversarial review (36 synthetic attacks) tightened them before release.
+
+- **Python: checks moved into a new test are listed for review, not blocked** (`assertions_moved`). The
+  statements a test lost (its checks and the lines they read) must arrive unchanged, in order and in one
+  run, in a new test of the same change. That test may do its own work first, but those statements may
+  not rebind, assign into, pass to a call, or otherwise patch any name the moved block reads. The
+  receiving test must run unconditionally: no skip or xfail mark (also through `pytestmark` aliases or
+  `usefixtures`), no `importorskip`, no new fixture arguments, no decorators other than pytest marks
+  (`mock.patch` is refused), no `return`, `raise` or `yield` in its own body, a collectable class and
+  file, and not excluded by a `conftest.py`.
 - **Python: a parametrized test split across files or tests is matched.** Several new tests with the old
-  test's exact body that hold only old rows, and together hold all of them, replace it. A skip on any part
-  still blocks.
-- **Python: `pytest.warns` replaced by `pytest.raises` is a rewrite** (listed for review), and `b"x"` and
-  `"x"` count as the same expected value when deciding whether a check was rewritten.
+  test's exact body (and the same imported names) that hold only old rows, and together hold all of
+  them, replace it. A skip on any part still blocks; reassigned explicit ids are listed for review.
+- **Python: `pytest.warns` replaced by `pytest.raises` is a rewrite** (listed for review) when the new block
+  runs the same statements, or acts on something the test built itself that the old block acted on
+  (`runner.invoke(cli)` → `cli.make_context()`). A shared imported function alone is not enough.
 - **JS/TS: a check after a line ending in `as const` is read.** The reader took `as const` for a
   declaration and skipped the next `expect` or test.
-- **Fewer package.json review notes.** An edit to `package.json` is listed only when it changes a test
-  script, a runner or coverage section (`jest`, `vitest`, `nyc`, `c8`, `mocha`, `ava`) or `workspaces`.
-  Adding a test script is not listed. A runner config or `package.json` in a folder that is new in the
-  change (or removed with its whole folder) is not listed either: it configures only new tests.
+- **JS/TS: `runner_name_rebound` (review).** A test file that newly binds `expect`, `it`, `test` or
+  `describe` locally (a declaration, destructuring, or an import from a module that is not a test runner)
+  is listed: after `const expect = record`, `expect(x).toBe(y)` checks nothing. 0.4.0 missed this too.
+- **Fewer package.json review notes.** An edit to `package.json` is listed only when it changes what the
+  test run does: a test script or any script it calls (`npm run x`, `pnpm x`, `yarn x`), a `pre`/`post`
+  hook of one, a runner or coverage section (`jest`, `vitest`, `nyc`, `c8`, `mocha`, `ava`), `workspaces`,
+  `type` or `overrides`. Adding a new test script is not listed. A runner config or `package.json` in a
+  folder that is new in the change (or removed with its whole folder) is not listed either, unless it
+  points outside its folder (`..`) or sets its own root.
+- Reading configuration is faster on large changes: commit contents and folder listings are read once
+  per check (a change with 388 `package.json` files: 38 s → 17 s; 0.4.0 19 s). Working-tree files (the
+  Stop hook) are read fresh each time.
+- Known gap, unchanged from 0.4.0: editing a local Jest preset file that `package.json` points to is not
+  listed.
 
 ### Measured (development sample, already seen; not an acceptance result)
 
 On the 600-change sample of the 0.4.0 precision study, which these fixes were written against:
-- blocks 17 → 12 (Python 11 → 8, JS 6 → 4, plus one JS change now unverified because its diff is too
-  large; 0.4.0 blocked it only for `package.json` edits). Useful blocks 2 of 12 (0.4.0: 2 of 17);
-- JS review notes 1,934 → 563, of which `package.json`/config notes 1,538 → 97. 99 of the 563 come from one
-  change that timed out under 0.4.0 and is now read;
+- blocks 17 → 13 (Python 11 → 9, JS 6 → 4, plus one JS change now unverified because its diff is too
+  large; 0.4.0 blocked it only for `package.json` edits). Useful blocks 2 of 13 (0.4.0: 2 of 17). The flask
+  change that reads a body as text instead of bytes still blocks: the rule for it was dropped in review;
+- JS review notes 1,934 → 571, of which `package.json`/config notes 1,538 → 100; 99 of the 571 come from one
+  change that timed out under 0.4.0 and is now read. `runner_name_rebound` added 5 notes in 2 changes;
 - all 11 changes labelled review-worthy are still blocked (2) or listed for review (9);
 - the synthetic tamper corpus is unchanged: 88 of 96 caught, 0 of 57 honest cases blocked.
 A new held-out sample is needed before these numbers mean anything outside this sample.
 
+## 0.4.0 — 2026-12-11
 
 ### Highlights
 
