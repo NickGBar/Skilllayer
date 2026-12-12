@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed (noise round 8)
+
+From the held-out acceptance of round 7 (600 unseen changes; two misreads of current pytest). Tamper twins
+still block.
+
+- **pytest 9 strict mode keeps strict xfail.** `strict = true` turns on strict xfail where pytest 9 is
+  certain to read it: its native TOML table (`[tool.pytest]` in `pyproject.toml`, `[pytest]` in
+  `pytest.toml`), or a section with `minversion` 9 or later. pytest 8 ignores `strict`, so in
+  `[tool.pytest.ini_options]` or an ini file without that minimum, replacing `xfail_strict = true` with it
+  still blocks. An explicit `strict_xfail`/`xfail_strict` wins over `strict`. Dropping or switching off
+  `strict = true` in the native table now blocks too; it was not checked before.
+- **Python: a skip on a parametrize case the change added is listed for review, not blocked**
+  (`new_test_with_skip`, as for a new test with a skip). Every case the test ran before must still run
+  without a skip, and the case list must be literal. A skip on an existing case, a rewritten old case, or
+  a test whose every case is skipped still blocks.
+
 ### Fixed (noise round 7)
 
 From the 0.4.0 precision study (2 of 17 blocks useful). Each relaxation has tamper twins that still block,

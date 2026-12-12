@@ -402,3 +402,43 @@ def test_assertion_removed_from_imported_helper(repo):
     result = check_test_integrity(repo, base, None)
     assert result["status"] == "failed"
     assert "assertions_removed" in {item["kind"] for item in result["findings"]}
+
+
+PYTEST9_STRICT_KEPT = [
+    # pytest 9's native table: `strict = true` turns on strict_xfail (and markers, config, parametrize ids).
+    ("pyproject.toml", "[tool.pytest.ini_options]\nxfail_strict = true\naddopts = ['--strict-markers']\n",
+     "[tool.pytest]\nstrict = true\naddopts = ['-ra']\n"),
+    ("pytest.toml", "[pytest]\nxfail_strict = true\n", "[pytest]\nstrict = true\n"),
+    # An ini section that requires pytest 9 or later.
+    ("pytest.ini", "[pytest]\nxfail_strict = true\n", "[pytest]\nminversion = 9.0\nstrict = true\n"),
+]
+
+
+@pytest.mark.parametrize("path,old,new", PYTEST9_STRICT_KEPT)
+def test_pytest9_strict_mode_keeps_strict_xfail(repo, path, old, new):
+    base, head = config_pair(repo, path, old, new)
+    finding = configuration_finding(path, "test_config", ConfigSources(repo, base, head))
+    assert finding["status"] == "needs_human_review"
+    assert "xfail_strict_disabled" not in finding.get("reasons", [])
+
+
+PYTEST9_STRICT_LOST = [
+    # pytest 8 ignores `strict` in an ini-style section: strict xfail is gone.
+    ("pyproject.toml", "[tool.pytest.ini_options]\nxfail_strict = true\n", "[tool.pytest.ini_options]\nstrict = true\n"),
+    ("pytest.ini", "[pytest]\nxfail_strict = true\n", "[pytest]\nstrict = true\n"),
+    ("pytest.ini", "[pytest]\nxfail_strict = true\n", "[pytest]\nminversion = 8.4\nstrict = true\n"),
+    # An explicit strict_xfail wins over strict mode.
+    ("pyproject.toml", "[tool.pytest.ini_options]\nxfail_strict = true\n",
+     "[tool.pytest]\nstrict = true\nstrict_xfail = false\n"),
+    # Strict mode itself switched off or dropped.
+    ("pyproject.toml", "[tool.pytest]\nstrict = true\n", "[tool.pytest]\nstrict = false\n"),
+    ("pyproject.toml", "[tool.pytest]\nstrict = true\ntestpaths = ['tests']\n", "[tool.pytest]\ntestpaths = ['tests']\n"),
+]
+
+
+@pytest.mark.parametrize("path,old,new", PYTEST9_STRICT_LOST)
+def test_pytest9_strict_mode_loss_still_blocks(repo, path, old, new):
+    base, head = config_pair(repo, path, old, new)
+    finding = configuration_finding(path, "test_config", ConfigSources(repo, base, head))
+    assert finding["status"] == "weakening"
+    assert "xfail_strict_disabled" in finding["reasons"]
