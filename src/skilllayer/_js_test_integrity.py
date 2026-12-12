@@ -296,6 +296,7 @@ class Block:
     body_lines: frozenset = frozenset()
     names: set = field(default_factory=set)
     bindings: dict = field(default_factory=dict)
+    binding_texts: dict = field(default_factory=dict)  # const NAME -> its initializer, normalized
     path: str = ""
 
     def inherited(self, flag):
@@ -499,7 +500,7 @@ def _read_body(block, toks, pairs, blocks):
     own = [k for k in range(start, end) if not any(a <= k <= b for a, b in nested)]
     block.body_key = _norm(toks[k] for k in own)
     block.names = {toks[k].text for k in own if toks[k].kind == "name"}
-    block.bindings = _scan_bindings(toks, pairs, own)
+    block.bindings = _scan_bindings(toks, pairs, own, block.binding_texts)
     lines: dict[int, list] = {}
     for k in own:
         lines.setdefault(toks[k].line, []).append(toks[k])
@@ -639,8 +640,9 @@ def scope_names(block) -> set[str]:
     return names
 
 
-def _scan_bindings(toks, pairs, indices) -> dict[str, set[str]]:
-    """``const NAME = ...`` among these token positions: NAME -> names the initializer uses."""
+def _scan_bindings(toks, pairs, indices, texts=None) -> dict[str, set[str]]:
+    """``const NAME = ...`` among these token positions: NAME -> names the initializer uses. With
+    ``texts``, also NAME -> the initializer's normalized text, for names declared once."""
     order = list(indices)
     position = {k: n for n, k in enumerate(order)}
     bindings, n = {}, 0
@@ -666,6 +668,11 @@ def _scan_bindings(toks, pairs, indices) -> dict[str, set[str]]:
                 if toks[j].kind == "name":
                     used.add(toks[j].text)
                 m += 1
+            if texts is not None:
+                # A name declared twice (shadowed in a nested block) has no single value.
+                # ``let`` and ``var`` can be reassigned later.
+                texts[name] = (None if name in bindings or toks[k].text != "const"
+                               else _norm(toks[order[q]] for q in range(n + 3, m)))
             bindings[name] = used
             n = m
             continue
@@ -866,6 +873,129 @@ def _merged(removed: Expect, added: list[Expect]) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------------------------
+# Checks restated after a behaviour change: the same call, on the same inputs, checked again
+# ---------------------------------------------------------------------------------------------
+
+def _expand(block, text: str) -> str:
+    """A subject with the ``const`` bindings of its test and suites written out, two levels deep:
+    ``refused . isError`` -> ``await send ( PEER ) . isError``."""
+    for _ in range(2):
+        toks = tokenize(text)
+        out, changed = [], False
+        for k, tok in enumerate(toks):
+            value = None
+            if tok.kind == "name" and not (k and toks[k - 1].text in {".", "?."}) and not (
+                    k + 1 < len(toks) and toks[k + 1].text == ":"):
+                node = block
+                while node is not None and value is None:
+                    if tok.text in node.binding_texts:
+                        value = node.binding_texts[tok.text] or ""
+                        break
+                    node = node.parent
+            if value:
+                out.append(value)
+                changed = True
+            else:
+                out.append(_norm([tok]))
+        if not changed:
+            break
+        text = " ".join(out)
+    return text
+
+
+_NOT_CALLEES = {"await", "typeof", "void", "return", "yield", "delete", "in", "of", "instanceof", "new", "throw",
+                "case", "if", "while", "for", "switch", "catch", "as", "satisfies"}
+
+
+def _is_call(toks, k) -> bool:
+    return toks[k].text == "(" and k > 0 and (
+        toks[k - 1].kind == "name" and toks[k - 1].text not in _NOT_CALLEES or toks[k - 1].text in {")", "]", "?."})
+
+
+def _call_root(text: str) -> str:
+    """The call a checked value comes from: ``send ( PEER )`` for ``send ( PEER ) . content``,
+    ``send ( PEER ) [ 0 ]`` or ``send ( PEER ) . json ( )``."""
+    toks = tokenize(text)
+    pairs = bracket_pairs(toks)
+    opening = {close: start for start, close in pairs.items()}
+    end = len(toks)
+
+    def called(stop):
+        return any(_is_call(toks, k) for k in range(stop))
+
+    while end > 1:
+        last = toks[end - 1]
+        start = opening.get(end - 1)
+        if last.text == "]" and start is not None and called(start):
+            end = start
+        elif (last.text == ")" and start is not None and start >= 2 and toks[start - 1].kind == "name"
+              and toks[start - 2].text in {".", "?."} and called(start - 2)):
+            end = start - 2
+        elif last.kind == "name" and toks[end - 2].text in {".", "?."} and called(end - 2):
+            end -= 2
+        else:
+            break
+    return _norm(toks[:end])
+
+
+def _has_call_text(text: str) -> bool:
+    toks = tokenize(text)
+    return any(_is_call(toks, k) for k in range(len(toks)))
+
+
+def _actions(block) -> set[str]:
+    """Calls with arguments a test makes: its ``const`` initializers and the calls its checks test."""
+    found = set()
+    for text in block.binding_texts.values():
+        if text and _has_call_text(text):
+            found.add(_expand(block, text))
+    for expect in block.expects:
+        root = _call_root(_expand(block, expect.subject))
+        if _has_call_text(root):
+            found.add(root)
+    return {text for text in found if not text.endswith("( )")}
+
+
+class _Restatements:
+    """The checks a change adds to its test files, in tests that are not skipped. Checks the old
+    version already had do not count."""
+
+    def __init__(self, old_tests, new_tests):
+        old_keys = {expect.key for block in old_tests for expect in block.expects}
+        self.keys, self.subjects, self.bare = set(), [], []
+        for block in new_tests:
+            if _skipped(block) or block.all_conditions():
+                continue
+            fresh = set()
+            for expect in block.expects:
+                if _tautology(expect):
+                    continue
+                self.keys.add(expect.key)
+                # Only a check that says what the value is restates a lost one: not toBeDefined,
+                # toHaveBeenCalled, a bound, or a negated null check.
+                if expect.key not in old_keys and expect.matcher not in LOOSE_MATCHERS | _RANGE and not (
+                        expect.negated and expect.matcher in _NO_ARG_EXACT):
+                    subject = _expand(block, expect.subject)
+                    self.subjects.append(f" {subject} ")
+                    if not _has_call_text(_call_root(subject)):
+                        fresh.add(subject)
+            if fresh:
+                self.bare.append((fresh, _actions(block)))
+
+    def covers(self, block, expect) -> bool:
+        if expect.key in self.keys:
+            return True  # the same check still runs
+        subject = _expand(block, expect.subject)
+        root = _call_root(subject)
+        if _has_call_text(root):
+            return any(f" {root} " in found for found in self.subjects)
+        # A mock or a value the reader cannot trace (``expect(onSend).not.toHaveBeenCalled()``): a new
+        # check of the same name, in a test that makes one of this test's calls with the same arguments.
+        actions = _actions(block)
+        return bool(actions) and any(subject in fresh and actions & made for fresh, made in self.bare)
+
+
 def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, removed_kind, path_changes,
             rewritten=None):
     """Yield (kind, path, line, name, count). ``removed_kind(block)`` classifies an unmatched old test.
@@ -932,6 +1062,18 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
         candidates = [block for block in still if kinds[id(block)] == "tests_removed"]
         for key in rewritten(candidates, remaining_new) if candidates else ():
             kinds[key] = "test_rewritten_with_code"
+    head = []
+
+    def restated(block, expects) -> bool:
+        """Every lost check is stated again by a check this change adds, for the same call."""
+        if not head:
+            head.append(_Restatements(old_tests, new_tests))
+        strong = [expect for expect in expects if not _tautology(expect)]
+        return bool(strong) and all(head[0].covers(block, expect) for expect in strong)
+
+    for block in still:
+        if kinds[id(block)] == "tests_removed" and restated(block, block.expects):
+            kinds[id(block)] = "test_rewritten_with_code"
     deleted_with_tests = set()
     for block in still:
         kind = kinds[id(block)]
@@ -961,7 +1103,7 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
                     yield kind, suite.path, suite.line, suite.full, None
 
     for old, new in pairs:
-        yield from _compare_pair(old, new, removed_kind)
+        yield from _compare_pair(old, new, removed_kind, restated)
 
     old_state = {(b.path, b.full): _skip_state(b) for blocks in before.values() for b in blocks if b.kind == "suite"}
     for block in remaining_new:
@@ -1004,7 +1146,7 @@ def _always(kind, condition) -> bool:
         (kind == "runIf" and condition in {"false", "0", "! true", "!true"})
 
 
-def _compare_pair(old: Block, new: Block, removed_kind):
+def _compare_pair(old: Block, new: Block, removed_kind, restated=None):
     if _skipped(new) and not _skipped(old):
         yield "skip_added", new.path, new.line, new.full, None
         return
@@ -1045,6 +1187,7 @@ def _compare_pair(old: Block, new: Block, removed_kind):
         else:
             added.append(expect)
     rewritten = weakened = lost = 0
+    dropped = []
     for expect in removed:
         partner = next((a for a in added if a.subject == expect.subject and a.negated == expect.negated), None) \
             or next((a for a in added if a.subject == expect.subject), None)
@@ -1059,6 +1202,7 @@ def _compare_pair(old: Block, new: Block, removed_kind):
             rewritten += 1
             continue
         lost += 1
+        dropped.append(expect)
     # A removed check with a new one of a different subject is a rewrite when the count holds.
     spare = len([a for a in added if not _tautology(a)])
     swap = min(lost, spare)
@@ -1067,7 +1211,12 @@ def _compare_pair(old: Block, new: Block, removed_kind):
     if weakened:
         yield "assertion_weakened", new.path, new.line, new.full, weakened
     if lost:
-        yield "assertions_removed", new.path, new.line, new.full, lost
+        # Checks dropped while the code they test changed, each stated again for the same call by a
+        # check this change adds: a behaviour change, for review.
+        kind = ("assertions_rewritten_with_code"
+                if restated is not None and removed_kind(old) in {"tests_removed", "test_removed_with_feature"}
+                and restated(old, dropped) else "assertions_removed")
+        yield kind, new.path, new.line, new.full, lost
     if rewritten:
         yield "assertion_rewritten", new.path, new.line, new.full, rewritten
     for expect in added:

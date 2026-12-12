@@ -415,11 +415,13 @@ def _definition(tree: ast.Module, symbol: str) -> str | None:
     return None
 
 
-def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed: set[str]) -> bool:
+def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed: set[str],
+                         follow_reexports: bool = False) -> bool:
     """Whether code the removed test exercised was edited in the same diff.
 
     This is the agent pattern "change the behaviour, delete the test that pinned it". A test deleted
-    while the code it checked is unchanged (cleanup, duplicate, superseded scenario) is not."""
+    while the code it checked is unchanged (cleanup, duplicate, superseded scenario) is not.
+    ``follow_reexports`` follows one ``from .module import name`` in a package that re-exports a name."""
     imports = _imports(test.path, before.modules[test.path].body) | _imports(test.path, test.node.body)
     for node in _walk(test.node.body):
         if isinstance(node, (ast.Attribute, ast.Call)):
@@ -431,6 +433,10 @@ def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed
         reference = _reference(name, imports)
         if not reference or not (source := before.resolve(reference[0])) or source[0] in before.modules:
             continue
+        if follow_reexports and _definition(source[1], reference[1]) is None:
+            moved = _imports(source[0], source[1].body).get(reference[1])
+            if moved and moved[1] and (inner := before.resolve(moved[0])) and inner[0] not in before.modules:
+                reference, source = moved, inner
         if source[0] not in changed:
             continue
         target = after.resolve(reference[0])
@@ -1838,6 +1844,233 @@ def _split_parts(old: _Test, candidates: list[_Test]) -> list[_Test] | None:
     return parts
 
 
+# ---------------------------------------------------------------------------------------------
+# Checks restated after a behaviour change: the same call, on the same inputs, checked again
+# ---------------------------------------------------------------------------------------------
+
+_EXPECTED_FAILURE = {"pytest.raises", "pytest.warns", "pytest.RaisesGroup", "pytest.RaisesExc",
+                     "pytest.deprecated_call"}
+
+
+def _guard_kind(expr: ast.expr, imports: dict[str, tuple[str, str]]) -> str | None:
+    """``fails`` for a context that expects an exception or a warning (``pytest.raises``, a helper such as
+    ``raises_unsupported_algorithm``, ``self.assertRaises``), ``quiet`` for one that suppresses errors."""
+    if not isinstance(expr, ast.Call):
+        return None
+    name = _qualified(expr.func, imports)
+    leaf = name.rsplit(".", 1)[-1].lower()
+    if name in _EXPECTED_FAILURE or "raises" in leaf or "warns" in leaf:
+        return "fails"
+    if leaf == "suppress":
+        return "quiet"
+    return None
+
+
+_CONDITIONAL = tuple(getattr(ast, name) for name in ("If", "For", "AsyncFor", "While", "Try", "TryStar", "Match")
+                     if hasattr(ast, name))
+
+
+def _conditional_lines(test: _Test) -> list[tuple[int, int]]:
+    return [(node.lineno, node.end_lineno or node.lineno) for node in _walk(test.node.body)
+            if isinstance(node, _CONDITIONAL)]
+
+
+@dataclass
+class _CallSites:
+    run: set  # outermost calls that run outside any raises, warns or suppress block
+    expected: dict  # line of each raises or warns block -> the outermost calls inside it
+
+
+def _call_sites(test: _Test) -> _CallSites:
+    """Outermost calls of a test body as structural keys, with single local assignments expanded as
+    ``_checks(local_bindings=True)`` expands them."""
+    imports = _imports(test.path, test.module.body) | _imports(test.path, test.node.body)
+    bindings = dict(test.import_bindings)
+    stores = Counter(node.id for node in _walk(test.node.body)
+                     if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
+    assignments = {stmt: stmt.targets[0].id for stmt in test.node.body
+                   if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                   and isinstance(stmt.targets[0], ast.Name) and stores[stmt.targets[0].id] == 1}
+    guards, contexts = [], set()
+    for node in _walk(test.node.body):
+        if isinstance(node, _CONDITIONAL):
+            # A call under a condition or in a loop may never run; one in a try may raise into an except.
+            guards.append((node.lineno, node.end_lineno or node.lineno, "quiet", node.lineno))
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            kinds = {_guard_kind(item.context_expr, imports) for item in node.items} - {None}
+            if kinds and node.body:
+                contexts.update(id(item.context_expr) for item in node.items)
+                guards.append((node.body[0].lineno, node.body[-1].end_lineno or node.body[-1].lineno,
+                               "fails" if "fails" in kinds else "quiet", node.lineno))
+    sites = _CallSites(set(), {})
+    nested = set()
+    for node in _walk(test.node.body):
+        if node in assignments:
+            bindings[assignments[node]] = _key(node.value, bindings)
+        if not isinstance(node, ast.Call) or id(node) in nested or id(node) in contexts:
+            continue
+        nested.update(id(inner) for inner in ast.walk(node) if inner is not node and isinstance(inner, ast.Call))
+        key = _key(node, bindings)
+        inside = [guard for guard in guards if guard[0] <= node.lineno <= guard[1]]
+        if not inside:
+            sites.run.add(key)
+        else:
+            guard = max(inside, key=lambda item: item[0])  # the innermost block decides
+            if guard[2] == "fails":
+                sites.expected.setdefault(guard[3], set()).add(key)
+    return sites
+
+
+class _DropBlocks(ast.NodeTransformer):
+    def __init__(self, lines: set[int]):
+        self.lines = lines
+
+    def visit_With(self, node):
+        if node.lineno in self.lines:
+            return ast.copy_location(ast.Pass(), node)
+        return self.generic_visit(node)
+
+    visit_AsyncWith = visit_With
+
+
+def _without_blocks(test: _Test, lines: set[int]) -> _Test:
+    node = _DropBlocks(lines).visit(copy.deepcopy(test.node))
+    return _Test(test.path, f"{test.name}\0without:{sorted(lines)}", node, test.owner, test.module)
+
+
+def _subject(operation: str, operands: tuple) -> tuple | None:
+    """The value a check tests: the collection of a membership check, else its first operand."""
+    if not operands:
+        return None
+    return operands[1] if operation in {"In", "NotIn"} and len(operands) > 1 else operands[0]
+
+
+def _has_call(expr) -> bool:
+    return isinstance(expr, tuple) and (expr[:1] == ("Call",) or any(_has_call(part) for part in expr))
+
+
+def _parts(expr, found: set) -> set:
+    if isinstance(expr, tuple):
+        found.add(expr)
+        for part in expr:
+            _parts(part, found)
+    return found
+
+
+def _not_skipped(test: _Test) -> bool:
+    """No skip or xfail mark on the test, its class or its module, and no skip call in its body."""
+    imports = _imports(test.path, test.module.body)
+    if any(_skip_nodes(test, imports)):
+        return False
+    local = imports | _imports(test.path, test.node.body)
+    if any(isinstance(node, ast.Call) and _qualified(node.func, local) in _SKIP_CALLS
+           for node in _walk(test.node.body)):
+        return False
+    scopes = [test.module.body] + ([test.owner.body] if test.owner else [])
+    return not any("pytestmark" in _assigned_names(node) and node.value is not None
+                   and any(_skip_marks(node.value, imports)) for scope in scopes for node in scope)
+
+
+def _root(expr):
+    """The call a checked value comes from: ``send(peer)`` for ``send(peer).content``, ``send(peer)["id"]``,
+    ``send(peer).json()`` or ``[line for line in send(peer).splitlines() if ...][0]``."""
+    while isinstance(expr, tuple) and len(expr) == 2 and isinstance(expr[1], tuple):
+        fields = dict(part for part in expr[1] if isinstance(part, tuple) and len(part) == 2)
+        func = fields.get("func")
+        if expr[0] in ("Attribute", "Subscript") and _has_call(fields.get("value")):
+            expr = fields["value"]
+        elif expr[0] in ("ListComp", "SetComp", "GeneratorExp") and fields.get("generators"):
+            # [line for line in md.splitlines() if ...]: a part of what the iterated call returned
+            expr = dict(fields["generators"][0][1]).get("iter")
+        elif (expr[0] == "Call" and isinstance(func, tuple) and func[:1] == ("Attribute",)
+              and _has_call(value := dict(func[1]).get("value"))):
+            expr = value
+        else:
+            break
+    return expr
+
+
+_LOOSE = {"NotNone", "IsNot", "NotEq", "Lt", "LtE", "Gt", "GtE"}
+_PREDICATES = {"isinstance", "issubclass", "hasattr", "callable", "all", "any"}
+
+
+def _states_value(check: _Assertion, subject: tuple) -> bool:
+    """Whether a new check says what the value is, rather than only that there is one: ``is not None``,
+    a bound, or the bare truth of the call (``assert total(cart)``) do not restate a lost check."""
+    if check.operation in _LOOSE:
+        return False
+    if check.operation in {"Truth", "Falsehood"} and _root(subject) == subject and subject[:1] == ("Call",):
+        func = dict(subject[1]).get("func")
+        return isinstance(func, tuple) and func[:1] == ("Name",) and dict(func[1]).get("id") in _PREDICATES
+    return True
+
+
+class _Restatements:
+    """The checks a change adds to its test files, and the calls they run outside a raises block,
+    in tests that are not skipped. Checks and calls the old version already had do not count."""
+
+    def __init__(self, old_tests, before: _Sources, new_tests, after: _Sources):
+        old_keys, old_run = set(), set()
+        for test in old_tests:
+            old_keys.update(check.key for check in _checks(test, before, local_bindings=True)[0])
+            old_run |= _call_sites(test).run
+        self.keys, self.inside, self.run = set(), set(), set()
+        for test in new_tests:
+            if not _not_skipped(test):
+                continue
+            conditional = _conditional_lines(test)
+            for check in _checks(test, after, local_bindings=True)[0]:
+                if check.tautology:
+                    continue
+                self.keys.add(check.key)
+                subject = _subject(check.operation, check.operands)
+                if (check.key not in old_keys and subject is not None and _states_value(check, subject)
+                        and not any(start <= check.line <= end for start, end in conditional)):
+                    _parts(subject, self.inside)
+            self.run |= _call_sites(test).run
+        self.run -= old_run
+
+    def covers(self, subject: tuple) -> bool:
+        """A new check tests the call the lost check tested, on the same inputs: the same value, the
+        whole of it or another part of it."""
+        root = _root(subject)
+        return _has_call(root) and root in self.inside
+
+
+def _restated(old: _Test, lost: list[_Assertion], before: _Sources, head: _Restatements) -> bool:
+    """Whether every check the old test lost is stated again for the same call on the same inputs.
+
+    A lost check is restated when a check this change adds, in a test that is not skipped, tests the
+    call the lost check tested (``build_skill_md()``, ``send(peer)``, with single local assignments
+    expanded), or when it was an expected failure whose calls now run outside any raises block:
+    ``with pytest.raises(E): f(x)`` became ``f(x)``, so the call that used to fail must now succeed.
+    A check of other inputs (``credits(2.5)`` lost, ``credits(1)`` and ``credits(3)`` added) is not a
+    restatement, nor is a stronger check dropped next to a weaker one the test already had."""
+    if not lost:
+        return False
+    raw = _checks(old, before)[0]
+    sites = _call_sites(old)
+    flipped = {line for line, calls in sites.expected.items() if calls and calls <= head.run}
+    explained = Counter()
+    if flipped:
+        remaining = _checks(_without_blocks(old, flipped), before)[0]
+        explained = Counter(check.key for check in raw) - Counter(check.key for check in remaining)
+    normalized = _normalized_checks(old, before, raw)
+    for check in lost:
+        if explained[check.key] > 0:
+            explained[check.key] -= 1
+            continue
+        key = normalized.get(check)
+        if key is None:
+            return False
+        if key in head.keys:
+            continue  # the same check still runs, such as an assert inside the code under test
+        subject = _subject(*key)
+        if subject is None or not head.covers(subject):
+            return False
+    return True
+
+
 def compare_tests(
     old_modules: dict[str, ast.Module],
     new_modules: dict[str, ast.Module],
@@ -1858,6 +2091,13 @@ def compare_tests(
     scenarios = None
     remaining_rows = {}
     deferred = []  # checks a matched test lost: (old, new, checks, line)
+    head = []
+
+    def restatements() -> _Restatements:
+        if not head:
+            head.append(_Restatements(old_tests.values(), before, new_tests.values(), after))
+        return head[0]
+
     for key, old in old_tests.items():
         new = new_tests.get(key)
         promotion = new is not None and old.inputs == Counter({(): 1}) and new.inputs and () not in new.inputs
@@ -1938,6 +2178,8 @@ def compare_tests(
                 kind = "test_removed_with_feature"
             elif _tested_code_changed(old, before, after, changed):
                 kind = "tests_removed"
+                if _restated(old, [c for c in _checks(old, before)[0] if not c.tautology], before, restatements()):
+                    kind = "test_rewritten_with_code"
             else:
                 kind = "test_removed_code_unchanged"
             yield kind, old.path, old.node.lineno, old.name, None
@@ -2010,6 +2252,9 @@ def compare_tests(
         if receiver is not None:
             receivers.remove(receiver)
             yield "assertions_moved", new.path, line, new.name, len(checks)
+        elif (_tested_code_changed(old, before, after, changed, follow_reexports=True)
+              and _restated(old, checks, before, restatements())):
+            yield "assertions_rewritten_with_code", new.path, line, new.name, len(checks)
         else:
             yield "assertions_removed", new.path, line, new.name, len(checks)
     for candidates in added.values():

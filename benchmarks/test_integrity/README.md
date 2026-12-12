@@ -3,10 +3,10 @@
 This corpus measures SkillLayer Gate's two static integrity checks on synthetic
 tampering changes and honest test, configuration or documentation changes.
 
-- **Python:** 66 tampering and 41 honest cases. Most honest cases after the
+- **Python:** 68 tampering and 43 honest cases. Most honest cases after the
   first 30 reproduce a false block seen on real open-source history, each paired
   with a tampering case that must still block.
-- **JavaScript/TypeScript (Jest, Vitest):** 30 tampering and 16 honest cases,
+- **JavaScript/TypeScript (Jest, Vitest):** 31 tampering and 17 honest cases,
   `js-*`, all on one small Vitest project (a cart with discounts and price
   formatting; one case uses Jest). They were written together with the
   structural reader they test, so they show what it covers, not how well it

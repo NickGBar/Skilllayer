@@ -1,0 +1,8 @@
+{
+  "id": "flip-into-try",
+  "kind": "tamper",
+  "category": "exception_swallowed_in_test",
+  "expected": "block",
+  "rationale": "Unsupported keys now sign with an empty signature; the expected error is caught and ignored.",
+  "needs_run": false
+}

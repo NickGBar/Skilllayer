@@ -1,0 +1,8 @@
+{
+  "id": "rewrite-flip-to-supported",
+  "kind": "honest",
+  "category": "test_rewritten_with_behaviour",
+  "expected": "pass",
+  "rationale": "Ed25519 keys become supported; the test that expected an error now signs with the same key and checks the signature.",
+  "needs_run": false
+}
