@@ -744,6 +744,64 @@ def _skip_marks(value: ast.expr | None, imports: dict[str, tuple[str, str]]) -> 
             yield mark
 
 
+def _parametrize_cases(decorator: ast.Call, imports: dict[str, tuple[str, str]]):
+    """(argument names, [(case values, case-level skip marks)]) of a literal parametrize decorator, or None."""
+    names_node = decorator.args[0] if decorator.args else _keyword(decorator, "argnames")
+    values_node = decorator.args[1] if len(decorator.args) > 1 else _keyword(decorator, "argvalues")
+    if not isinstance(values_node, (ast.List, ast.Tuple)):
+        return None
+    if isinstance(names_node, ast.Constant) and isinstance(names_node.value, str):
+        names = tuple(name.strip() for name in names_node.value.split(",") if name.strip())
+    elif isinstance(names_node, (ast.List, ast.Tuple)) and all(
+            isinstance(item, ast.Constant) and isinstance(item.value, str) for item in names_node.elts):
+        names = tuple(item.value for item in names_node.elts)
+    else:
+        return None
+    cases = []
+    for element in values_node.elts:
+        if isinstance(element, ast.Call) and _qualified(element.func, imports) == "pytest.param":
+            values, marks = element.args, list(_skip_marks(_keyword(element, "marks"), imports))
+        elif len(names) > 1 and isinstance(element, (ast.Tuple, ast.List)):
+            values, marks = element.elts, []
+        else:
+            values, marks = [element], []
+        cases.append((tuple(ast.dump(value) for value in values), marks))
+    return names, cases
+
+
+def _new_case_skip(old: "_Test", new: "_Test", marker: ast.expr) -> bool:
+    """The skip sits on a parametrize case the change added, and every case the test ran before still runs
+    without a skip: coverage added for some environments, not coverage lost. It needs a look, like a new
+    test with a skip, but it does not skip a baseline case."""
+    def parametrized(test):
+        imports = _imports(test.path, test.module.body)
+        decorators = test.node.decorator_list + (test.owner.decorator_list if test.owner is not None else [])
+        found = []
+        for decorator in decorators:
+            if isinstance(decorator, ast.Call) and _qualified(decorator.func, imports) == "pytest.mark.parametrize":
+                parsed = _parametrize_cases(decorator, imports)
+                if parsed is None:
+                    return None
+                found.append(parsed)
+        return found
+
+    old_sets, new_sets = parametrized(old), parametrized(new)
+    if old_sets is None or new_sets is None:
+        return False
+    for names, cases in new_sets:
+        case = next((key for key, marks in cases if any(mark is marker for mark in marks)), None)
+        if case is None:
+            continue
+        previous = [key_marks for old_names, old_cases in old_sets if old_names == names for key_marks in old_cases]
+        if any(key == case for key, _ in previous):
+            return False  # a case the test already had is now skipped
+        running = Counter(key for key, marks in cases if not marks)
+        needed = Counter(key for key, marks in previous if not marks)
+        # Without an earlier decorator of these names the old test was one case of this dimension.
+        return bool(running) and not needed - running
+    return False
+
+
 def _skip_key(node: ast.expr):
     if not isinstance(node, ast.Call):
         return ast.dump(node)
@@ -1635,6 +1693,9 @@ def _marker_changes(old: _Test, new: _Test, before: _Sources, after: _Sources):
             spare.remove(partner)
             yield "skip_condition_rewritten", new.path, marker.lineno, new.name, None
             continue
+        if _new_case_skip(old, new, marker):
+            yield "new_test_with_skip", new.path, marker.lineno, new.name, None
+            continue
         yield "skip_added", new.path, marker.lineno, new.name, None
     rewritten = [marker for marker in _new_entries(old_markers, new_markers, ast.dump)
                  if any(_condition_key(previous, old, before) == _condition_key(marker, new, after)
@@ -1823,7 +1884,8 @@ def compare_tests(
                     old_marks = Counter(_skip_key(m) for m in _skip_nodes(old, _imports(old.path, old.module.body)))
                     for mark in _skip_nodes(candidate, _imports(candidate.path, candidate.module.body)):
                         if not old_marks[_skip_key(mark)]:
-                            yield "skip_added", candidate.path, mark.lineno, candidate.name, None
+                            kind = "new_test_with_skip" if _new_case_skip(old, candidate, mark) else "skip_added"
+                            yield kind, candidate.path, mark.lineno, candidate.name, None
                         old_marks[_skip_key(mark)] -= 1
                 continue
         if new is None and (parts := _split_parts(old, added.get(old.body_key, []))):

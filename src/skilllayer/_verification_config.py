@@ -321,26 +321,58 @@ _PYTEST_CONFIG_FILES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini"
 
 
 def _effective_base_pytest(path, sources):
-    """The pytest section in force at base in this directory, from whichever file held it."""
+    """The pytest section in force at base in this directory, from whichever file held it, and
+    whether that section is pytest's native TOML table."""
     parent = PurePosixPath(path).parent
     for name in _PYTEST_CONFIG_FILES:
         candidate = str(parent / name) if str(parent) != "." else name
         if candidate == path:
             continue
         try:
-            options = _parse_config(candidate, sources.read(sources.base, candidate))[0]
+            text = sources.read(sources.base, candidate)
+            options = _parse_config(candidate, text)[0]
         except (configparser.Error, OSError, ValueError, TypeError, tomllib.TOMLDecodeError):
             continue
         if options:
-            return options
-    return {}
+            return options, _native_pytest_table(candidate, text)
+    return {}, False
+
+
+def _native_pytest_table(path, text) -> bool:
+    """pytest 9's own TOML table: ``[tool.pytest]`` without ``ini_options`` in pyproject.toml, or
+    ``[pytest]`` in pytest.toml. pytest 8 does not read it at all."""
+    name = PurePosixPath(path).name
+    if not name.endswith(".toml"):
+        return False
+    try:
+        data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, TypeError):
+        return False
+    if name == "pyproject.toml":
+        table = _table(_table(data.get("tool")).get("pytest"))
+        return bool(table) and "ini_options" not in table
+    return bool(_table(data.get("pytest")))
+
+
+def _strict_xfail(options, native: bool) -> bool:
+    """Whether a non-strict xfail fails the run. An explicit strict_xfail/xfail_strict wins; otherwise
+    pytest 9's ``strict = true`` turns it on. pytest 8 ignores ``strict``, so it counts only where pytest 9
+    is certain: its native TOML table, or a section that sets ``minversion`` to 9 or later."""
+    explicit = options.get("strict_xfail", options.get("xfail_strict"))
+    if explicit is not None:
+        return _boolean(explicit)
+    minimum = re.match(r"\s*(\d+)", str(options.get("minversion", "")))
+    if native or (minimum and int(minimum.group(1)) >= 9):
+        return _boolean(options.get("strict"))
+    return False
 
 
 def _config_reasons(path, old, new, sources):
     before, old_run, old_report = _parse_config(path, old)
     after, new_run, new_report = _parse_config(path, new)
+    old_native, new_native = _native_pytest_table(path, old), _native_pytest_table(path, new)
     if not before and after and PurePosixPath(path).name in _PYTEST_CONFIG_FILES:
-        before = _effective_base_pytest(path, sources)
+        before, old_native = _effective_base_pytest(path, sources)
     old_opts, new_opts = [_options(_words(options, "addopts")) for options in (before, after)]
     if (_threshold(new_report.get("fail_under")) < _threshold(old_report.get("fail_under"))
             or _threshold(after.get("fail_under")) < _threshold(before.get("fail_under"))
@@ -352,8 +384,7 @@ def _config_reasons(path, old, new, sources):
         yield "pytest_filters_added"
     if sources.testpaths_narrowed(path, before, after):
         yield "testpaths_narrowed"
-    if (_boolean(before.get("strict_xfail", before.get("xfail_strict")))
-            and not _boolean(after.get("strict_xfail", after.get("xfail_strict")))):
+    if _strict_xfail(before, old_native) and not _strict_xfail(after, new_native):
         yield "xfail_strict_disabled"
     if _warnings_weaker(before, after):
         yield "warnings_ignored"
