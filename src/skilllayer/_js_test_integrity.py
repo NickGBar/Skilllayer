@@ -271,6 +271,7 @@ class Expect:
     negated: bool
     chain: str
     line: int
+    direct: bool = True
 
     @property
     def key(self):
@@ -298,6 +299,8 @@ class Block:
     bindings: dict = field(default_factory=dict)
     binding_texts: dict = field(default_factory=dict)  # const NAME -> its initializer, normalized
     path: str = ""
+    table_parameters: str = ""
+    calls: list = field(default_factory=list)  # (line, call text, direct) for calls a statement makes
 
     def inherited(self, flag):
         node = self
@@ -442,6 +445,8 @@ def _parse(text: str, path: str) -> list[Block]:
         if kind == "test" and body is None and not flags & SKIP_FLAGS and len(args) < 2:
             flags.add("todo")  # test('name') without a callback is a todo in Jest and Vitest
         block = Block(kind, title, tok.line, open_index, close, flags, conditions, table, body, path=path)
+        if "each" in flags and body:
+            block.table_parameters = _norm(toks[args[1][0]:body[0]])
         string_title = len(first) == 1 and first[0].kind in {"str", "tmpl"}
         runtime_condition[id(block)] = "" if string_title else _norm(first)
         blocks.append(block)
@@ -505,12 +510,30 @@ def _read_body(block, toks, pairs, blocks):
     for k in own:
         lines.setdefault(toks[k].line, []).append(toks[k])
     block.body_lines = frozenset(_norm(line) for line in lines.values() if len(line) >= 3)
+    # Unbraced controls can govern a check on the following line. Without a
+    # statement parser, decline this test as replacement evidence in that case.
+    unbraced = False
+    for k in own:
+        if toks[k].kind != "name" or toks[k].text not in {"if", "else", "for", "while", "do", "with"}:
+            continue
+        body = k + 1
+        if body < end and _punct(toks[body], "("):
+            body = pairs[body] + 1
+        if body >= end or not _punct(toks[body], "{"):
+            unbraced = True
+            break
+    nested_end = start - 1
+    may_have_exited = False
     k = start
     while k < end:
         if any(a <= k <= b for a, b in nested):
             k += 1
             continue
         tok = toks[k]
+        if tok.kind == "name" and tok.text in {"return", "throw"}:
+            may_have_exited = True
+        if k in pairs:
+            nested_end = max(nested_end, pairs[k])
         if tok.kind == "name" and tok.text == "try" and k + 1 < end and toks[k + 1].text == "{":
             try_end = pairs[k + 1]
             catch = try_end + 1
@@ -523,10 +546,29 @@ def _read_body(block, toks, pairs, blocks):
                     guarded = [t for t in toks[k + 2:try_end] if t.text in {"expect", "assert"}]
                     if guarded and _ignores_error(handler):
                         block.swallowed += len(guarded)
+        if (tok.kind == "name" and tok.text not in _NOT_CALLEES and tok.text not in _DECLARE
+                and tok.text not in {"expect", "assert"} and not _HELPER.fullmatch(tok.text)
+                and (k == start or toks[k - 1].text in {";", "{", "}", "=", "await"}
+                     or toks[k - 1].line < tok.line and toks[k - 1].text not in {".", "?.", ",", "("})
+                and (k < 2 or toks[k - 1].text != "await" or toks[k - 2].text in {";", "{", "}", "="}
+                     or toks[k - 2].line < tok.line)):
+            # A statement or an initializer that calls something: ``send(peer)``, ``const r = await send(peer)``.
+            j = k
+            while j + 2 < end and toks[j + 1].text in {".", "?."} and toks[j + 2].kind == "name":
+                j += 2
+            if j + 1 < end and _punct(toks[j + 1], "(") and j + 1 in pairs:
+                block.calls.append((tok.line, _norm(toks[k:pairs[j + 1] + 1]),
+                                    k > nested_end and not unbraced and not may_have_exited))
         if (tok.kind == "name" and (tok.text in {"expect", "assert"} or _HELPER.fullmatch(tok.text))
                 and not _declared_or_member(toks, k)):
             parsed = _expectation(toks, pairs, k, end)
             if parsed is not None:
+                first = k - 1 if k > start and toks[k - 1].text == "await" else k
+                previous = toks[first - 1]
+                begins_statement = (first == start or previous.text in {";", "}"} or
+                                    previous.line < toks[first].line and (
+                                        previous.kind in {"name", "num", "str", "tmpl"} or previous.text in {")", "]"}))
+                parsed.direct = begins_statement and k > nested_end and not unbraced and not may_have_exited
                 block.expects.append(parsed)
         k += 1
 
@@ -944,56 +986,81 @@ def _has_call_text(text: str) -> bool:
     return any(_is_call(toks, k) for k in range(len(toks)))
 
 
-def _actions(block) -> set[str]:
-    """Calls with arguments a test makes: its ``const`` initializers and the calls its checks test."""
-    found = set()
-    for text in block.binding_texts.values():
-        if text and _has_call_text(text):
-            found.add(_expand(block, text))
+def _last_action(block, line: int) -> tuple[str, bool] | None:
+    """The last call with arguments a test makes before ``line`` (a statement, an initializer or the
+    call a check tests), and whether it surely ran: the action a mock check after it describes."""
+    found = [(at, _expand(block, text), direct) for at, text, direct in block.calls]
     for expect in block.expects:
         root = _call_root(_expand(block, expect.subject))
         if _has_call_text(root):
-            found.add(root)
-    return {text for text in found if not text.endswith("( )")}
+            found.append((expect.line, root, expect.direct))
+    before = [entry for entry in found if entry[0] < line]
+    if not before:
+        return None
+    _, text, direct = max(before, key=lambda entry: entry[0])
+    text = text.removeprefix("await ")
+    return (text, direct) if _has_call_text(text) and not text.endswith("( )") else None
+
+
+def _table_context(block):
+    """A callback parameter's spelling has meaning only within its concrete table."""
+    tables = []
+    while block is not None:
+        if "each" in block.flags:
+            if not block.table:
+                return None
+            tables.append((tuple(block.table), block.table_parameters))
+        block = block.parent
+    return tuple(tables)
+
+
+def _restatement_key(block, expect):
+    return (_expand(block, expect.subject), expect.negated, expect.chain,
+            expect.matcher, _expand(block, expect.args))
 
 
 class _Restatements:
-    """The checks a change adds to its test files, in tests that are not skipped. Checks the old
-    version already had do not count."""
+    """Eligible expectations indexed by their expanded subject and parameter table."""
 
     def __init__(self, old_tests, new_tests):
-        old_keys = {expect.key for block in old_tests for expect in block.expects}
-        self.keys, self.subjects, self.bare = set(), [], []
+        old_keys = {(_table_context(block), _restatement_key(block, expect))
+                    for block in old_tests for expect in block.expects}
+        self.keys, self.subjects, self.bare = set(), set(), set()
         for block in new_tests:
-            if _skipped(block) or block.all_conditions():
+            scope = _table_context(block)
+            if scope is None or _skipped(block) or block.all_conditions():
                 continue
             fresh = set()
             for expect in block.expects:
-                if _tautology(expect):
+                if not expect.direct or _tautology(expect):
                     continue
-                self.keys.add(expect.key)
-                # Only a check that says what the value is restates a lost one: not toBeDefined,
-                # toHaveBeenCalled, a bound, or a negated null check.
-                if expect.key not in old_keys and expect.matcher not in LOOSE_MATCHERS | _RANGE and not (
+                key = _restatement_key(block, expect)
+                self.keys.add((scope, key))
+                if (scope, key) not in old_keys and expect.matcher not in LOOSE_MATCHERS | _RANGE and not (
                         expect.negated and expect.matcher in _NO_ARG_EXACT):
-                    subject = _expand(block, expect.subject)
-                    self.subjects.append(f" {subject} ")
-                    if not _has_call_text(_call_root(subject)):
-                        fresh.add(subject)
-            if fresh:
-                self.bare.append((fresh, _actions(block)))
+                    root = _call_root(key[0])
+                    if _has_call_text(root):
+                        self.subjects.add((scope, root))
+                    else:
+                        fresh.add((key[0], expect.line))
+            for subject, line in fresh:
+                action = _last_action(block, line)
+                if action is not None and action[1]:
+                    self.bare.add((scope, subject, action[0]))
 
     def covers(self, block, expect) -> bool:
-        if expect.key in self.keys:
-            return True  # the same check still runs
-        subject = _expand(block, expect.subject)
+        scope = _table_context(block)
+        key = _restatement_key(block, expect)
+        if (scope, key) in self.keys:
+            return True
+        subject = key[0]
         root = _call_root(subject)
         if _has_call_text(root):
-            return any(f" {root} " in found for found in self.subjects)
+            return (scope, root) in self.subjects
         # A mock or a value the reader cannot trace (``expect(onSend).not.toHaveBeenCalled()``): a new
-        # check of the same name, in a test that makes one of this test's calls with the same arguments.
-        actions = _actions(block)
-        return bool(actions) and any(subject in fresh and actions & made for fresh, made in self.bare)
+        # check of the same name right after the same call with the same arguments, made for sure.
+        action = _last_action(block, expect.line)
+        return action is not None and (scope, subject, action[0]) in self.bare
 
 
 def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, removed_kind, path_changes,

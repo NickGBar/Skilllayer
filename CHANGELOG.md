@@ -22,6 +22,19 @@ when the change states the new behaviour for the same inputs. Tamper twins still
   test already had, a new check that only says there is a value (`is not None`, a bound, the truth of
   the call, `toBeDefined`, `toHaveBeenCalled`), a dropped property with no new check of that call, an
   expected failure moved into `try`/`except` or `suppress`, unchanged code, and a deleted test file.
+- **What counts as the restating check, after an adversarial review** (59 synthetic attacks; 31 had
+  dropped to review, all now block). The new check must run for sure: not under `if`/loops/`try`/
+  short-circuits/comprehensions or in the body of a `with` (the `with` line itself counts), not after a
+  `return`/`throw`, not in a test pytest does not collect (class not named `Test*`, `__test__ = False`,
+  `collect_ignore`), not in a test whose fixture may skip it (requested, `usefixtures` or `autouse`,
+  looked up in the class, the module and the `conftest.py` files above; a skip reached only for tests
+  carrying a mark the test does not have, such as `get_closest_marker("xet")`, does not count), not in
+  an empty or different `.each` table. It must say something about the value: `isinstance(x, object)`,
+  `type(x).__name__`, `x == x` after bindings are written out, and checks that only reorder an old one
+  (`a == b` / `b == a`, `x in [y]`) do not count. A raises → success flip needs every call to run outside
+  any context that may swallow errors. JS mock checks (`expect(send).toHaveBeenCalledWith(...)`) restate
+  a lost one only right after the same call with the same arguments as the last action before it, so a
+  shared setup call is not enough. The re-export lookup needs the same explicit binding in both versions.
 - **JS/TS: a skipped new test no longer counts as the replacement of a removed one** (`it.skip`,
   `skipIf`, `runIf`) in the export-level rule for rewritten tests.
 - Corpus: three honest cases from the held-out false blocks and three tamper twins (159 cases).
