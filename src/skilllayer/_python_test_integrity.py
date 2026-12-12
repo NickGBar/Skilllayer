@@ -169,12 +169,18 @@ def _parameter_cases(decorators, module, path):
             for case in product(*groups)]
 
 
-def _walk(nodes: list[ast.stmt]) -> Iterator[ast.AST]:
-    """Visit a body without attributing uncalled nested scopes to it."""
+def _walk(nodes: list[ast.stmt], *, skip=(), heads=()) -> Iterator[ast.AST]:
+    """Visit a body without attributing uncalled nested scopes to it. Nodes of a ``skip`` type are left
+    out with everything under them; of a ``heads`` type (``with``), only the context expressions are
+    visited, since they always run and the body may not."""
+    excluded = (*_FUNCTIONS, ast.ClassDef, ast.Lambda, *skip)
     stack: list[ast.AST] = list(reversed(nodes))
     while stack:
         node = stack.pop()
-        if not isinstance(node, (*_FUNCTIONS, ast.ClassDef, ast.Lambda)):
+        if heads and isinstance(node, heads):
+            stack.extend(reversed([item.context_expr for item in node.items]))
+            continue
+        if not isinstance(node, excluded):
             yield node
             stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
@@ -415,11 +421,13 @@ def _definition(tree: ast.Module, symbol: str) -> str | None:
     return None
 
 
-def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed: set[str]) -> bool:
+def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed: set[str],
+                         follow_reexports: bool = False) -> bool:
     """Whether code the removed test exercised was edited in the same diff.
 
     This is the agent pattern "change the behaviour, delete the test that pinned it". A test deleted
-    while the code it checked is unchanged (cleanup, duplicate, superseded scenario) is not."""
+    while the code it checked is unchanged (cleanup, duplicate, superseded scenario) is not.
+    ``follow_reexports`` follows one ``from .module import name`` in a package that re-exports a name."""
     imports = _imports(test.path, before.modules[test.path].body) | _imports(test.path, test.node.body)
     for node in _walk(test.node.body):
         if isinstance(node, (ast.Attribute, ast.Call)):
@@ -431,6 +439,20 @@ def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed
         reference = _reference(name, imports)
         if not reference or not (source := before.resolve(reference[0])) or source[0] in before.modules:
             continue
+        if follow_reexports and _definition(source[1], reference[1]) is None:
+            package = after.resolve(reference[0])
+            if not package or not source[0].endswith("/__init__.py"):
+                continue
+            # An explicit re-export identifies the code under test only if both
+            # package versions still have that binding. A star import is ambiguous.
+            moved = _imports(source[0], source[1].body).get(reference[1])
+            if (not moved or not moved[1] or _definition(package[1], reference[1]) is not None
+                    or _imports(package[0], package[1].body).get(reference[1]) != moved
+                    or any(isinstance(stmt, ast.ImportFrom) and any(alias.name == "*" for alias in stmt.names)
+                           for tree in (source[1], package[1]) for stmt in tree.body)):
+                continue
+            if (inner := before.resolve(moved[0])) and inner[0] not in before.modules:
+                reference, source = moved, inner
         if source[0] not in changed:
             continue
         target = after.resolve(reference[0])
@@ -626,8 +648,9 @@ def _statement_key(stmt: ast.stmt) -> str:
 _VISIT_BUDGET = 300  # helper visits per test; a safety net for very large call graphs
 
 
-def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> tuple[list[_Assertion], list[tuple[str, tuple[str, ...]]]]:
-    cache_key = test.path, test.name, local_bindings
+def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False,
+            unconditional: bool = False) -> tuple[list[_Assertion], list[tuple[str, tuple[str, ...]]]]:
+    cache_key = test.path, test.name, local_bindings, unconditional
     if cache_key in sources.checks:
         return sources.checks[cache_key]
     assertions: list[_Assertion] = []
@@ -670,7 +693,12 @@ def _checks(test: _Test, sources: _Sources, *, local_bindings: bool = False) -> 
                         seen.add(signature)
                     else:
                         seen.clear()
-        for node in _walk(function.body):
+        # Prune before following helpers: their source line alone cannot say
+        # whether the call that reached them was unconditional. Code under test keeps
+        # its own branches: its asserts are part of the behaviour, not the test's evidence.
+        pruned = unconditional and follow
+        for node in _walk(function.body, skip=_CONDITIONAL if pruned else (),
+                          heads=(ast.With, ast.AsyncWith) if pruned else ()):
             if local_bindings and node in assignments:
                 # Single, unconditional local definitions. The assigned value is
                 # captured at this statement, so later definitions aren't visible.
@@ -1838,6 +1866,363 @@ def _split_parts(old: _Test, candidates: list[_Test]) -> list[_Test] | None:
     return parts
 
 
+# ---------------------------------------------------------------------------------------------
+# Checks restated after a behaviour change: the same call, on the same inputs, checked again
+# ---------------------------------------------------------------------------------------------
+
+_EXPECTED_FAILURE = {"pytest.raises", "pytest.warns", "pytest.RaisesGroup", "pytest.RaisesExc",
+                     "pytest.deprecated_call"}
+
+
+def _guard_kind(expr: ast.expr, imports: dict[str, tuple[str, str]]) -> str | None:
+    """``fails`` for a context that expects an exception or a warning (``pytest.raises``, a helper such as
+    ``raises_unsupported_algorithm``, ``self.assertRaises``), ``quiet`` for one that suppresses errors."""
+    if not isinstance(expr, ast.Call):
+        return "quiet"
+    name = _qualified(expr.func, imports)
+    leaf = name.rsplit(".", 1)[-1].lower()
+    if name in _EXPECTED_FAILURE or "raises" in leaf or "warns" in leaf:
+        return "fails"
+    return None if name == "contextlib.nullcontext" else "quiet"
+
+
+_CONDITIONAL = tuple(getattr(ast, name) for name in (
+    "If", "For", "AsyncFor", "While", "Try", "TryStar", "Match",
+    "IfExp", "BoolOp", "GeneratorExp", "ListComp", "SetComp", "DictComp",
+) if hasattr(ast, name))
+
+
+@dataclass
+class _CallSites:
+    run: set  # outermost calls that run outside any raises, warns or suppress block
+    expected: dict  # line of each raises or warns block -> the outermost calls inside it
+
+
+def _call_sites(test: _Test) -> _CallSites:
+    """Outermost calls of a test body as structural keys, with single local assignments expanded as
+    ``_checks(local_bindings=True)`` expands them."""
+    imports = _imports(test.path, test.module.body) | _imports(test.path, test.node.body)
+    bindings = dict(test.import_bindings)
+    stores = Counter(node.id for node in _walk(test.node.body)
+                     if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
+    assignments = {stmt: stmt.targets[0].id for stmt in test.node.body
+                   if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                   and isinstance(stmt.targets[0], ast.Name) and stores[stmt.targets[0].id] == 1}
+    guards, contexts = [], set()
+    for node in _walk(test.node.body):
+        if isinstance(node, _CONDITIONAL):
+            # A call under a condition or in a loop may never run; one in a try may raise into an except.
+            guards.append((node.lineno, node.end_lineno or node.lineno, "quiet", node.lineno))
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            kinds = {_guard_kind(item.context_expr, imports) for item in node.items} - {None}
+            if kinds and node.body:
+                contexts.update(id(item.context_expr) for item in node.items)
+                guards.append((node.body[0].lineno, node.body[-1].end_lineno or node.body[-1].lineno,
+                               "fails" if "fails" in kinds else "quiet", node.lineno))
+    sites = _CallSites(set(), {})
+    nested = set()
+    for node in _walk(test.node.body):
+        if node in assignments:
+            bindings[assignments[node]] = _key(node.value, bindings)
+        if not isinstance(node, ast.Call) or id(node) in nested or id(node) in contexts:
+            continue
+        nested.update(id(inner) for inner in ast.walk(node) if inner is not node and isinstance(inner, ast.Call))
+        key = _key(node, bindings)
+        inside = [guard for guard in guards if guard[0] <= node.lineno <= guard[1]]
+        if not inside:
+            sites.run.add(key)
+        else:
+            guard = max(inside, key=lambda item: item[0])  # the innermost block decides
+            if guard[2] == "fails":
+                sites.expected.setdefault(guard[3], set()).add(key)
+    return sites
+
+
+class _DropBlocks(ast.NodeTransformer):
+    def __init__(self, lines: set[int]):
+        self.lines = lines
+
+    def visit_With(self, node):
+        if node.lineno in self.lines:
+            # Only the context's expectation is explained. Checks made by
+            # statements inside its body remain independent obligations.
+            return self.generic_visit(node).body
+        return self.generic_visit(node)
+
+    visit_AsyncWith = visit_With
+
+
+def _without_blocks(test: _Test, lines: set[int]) -> _Test:
+    node = _DropBlocks(lines).visit(copy.deepcopy(test.node))
+    return _Test(test.path, f"{test.name}\0without:{sorted(lines)}", node, test.owner, test.module)
+
+
+def _subject(operation: str, operands: tuple) -> tuple | None:
+    """The value a check tests: the collection of a membership check, else its first operand."""
+    if not operands:
+        return None
+    return operands[1] if operation in {"In", "NotIn"} and len(operands) > 1 else operands[0]
+
+
+def _has_call(expr) -> bool:
+    return isinstance(expr, tuple) and (expr[:1] == ("Call",) or any(_has_call(part) for part in expr))
+
+
+def _not_skipped(test: _Test) -> bool:
+    """Check the receiver's own collection flags and module/class skip marks."""
+    imports = _imports(test.path, test.module.body)
+    if any(_skip_nodes(test, imports | _imports(test.path, test.node.body))):
+        return False
+    if test.owner and not (test.owner.name.startswith("Test") or any(
+            _qualified(base, imports) == "unittest.TestCase" for base in test.owner.bases)):
+        return False
+    if any(isinstance(node, (ast.Return, ast.Raise, ast.Yield, ast.YieldFrom))
+           for node in _walk(test.node.body)):
+        return False
+    module_names = {"__test__", f"{test.node.name}.__test__"}
+    scopes = [(test.module.body, module_names)]
+    if test.owner:
+        module_names.update({f"{test.owner.name}.__test__", f"{test.owner.name}.{test.node.name}.__test__"})
+        scopes.append((test.owner.body, {"__test__", f"{test.node.name}.__test__"}))
+    for body, collection_flags in scopes:
+        for stmt in _walk(body):
+            assigned = _assigned_names(stmt)
+            if assigned & collection_flags and _literal(stmt.value) is not True:
+                return False
+            if "pytestmark" in assigned and any(_skip_marks(stmt.value, imports)):
+                return False
+    return True
+
+
+def _fixture_definitions(body: list[ast.stmt]) -> Iterator[tuple[str, ast.AST, bool]]:
+    """(requested name, function, autouse) for each pytest fixture defined in a body."""
+    for node in body:
+        if not isinstance(node, _FUNCTIONS):
+            continue
+        for decorator in node.decorator_list:
+            call = decorator if isinstance(decorator, ast.Call) else None
+            if _dotted(call.func if call else decorator).rsplit(".", 1)[-1] != "fixture":
+                continue
+            name = _literal(_keyword(call, "name")) if call else None
+            autouse = call is not None and _literal(_keyword(call, "autouse")) is True
+            yield name if isinstance(name, str) else node.name, node, autouse
+
+
+def _required_marks(expr: ast.expr, bindings: dict[str, ast.expr], depth: int = 0) -> set[str] | None:
+    """The marks a test must carry for ``expr`` to be true, when it is a marker lookup such as
+    ``request.node.get_closest_marker("xet") is not None`` or ``"slow" in request.keywords``."""
+    if depth > 4:
+        return None
+    if isinstance(expr, ast.Name) and expr.id in bindings:
+        return _required_marks(bindings[expr.id], bindings, depth + 1)
+    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "get_closest_marker" and expr.args and isinstance(_literal(expr.args[0]), str)):
+        return {_literal(expr.args[0])}
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1:
+        operation, right = expr.ops[0], expr.comparators[0]
+        if isinstance(operation, ast.IsNot) and _literal(right) is None:
+            return _required_marks(expr.left, bindings, depth + 1)
+        if (isinstance(operation, ast.In) and isinstance(_literal(expr.left), str)
+                and isinstance(right, ast.Attribute) and right.attr == "keywords"):
+            return {_literal(expr.left)}
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+        parts = [marks for value in expr.values if (marks := _required_marks(value, bindings, depth + 1)) is not None]
+        return set().union(*parts) if parts else None
+    return None
+
+
+def _test_marks(test: _Test, imports: dict[str, tuple[str, str]]) -> set[str]:
+    """Names of the ``pytest.mark`` marks written on the test, its class or its module."""
+    nodes = list(test.node.decorator_list) + (list(test.owner.decorator_list) if test.owner else [])
+    for body in [test.module.body] + ([test.owner.body] if test.owner else []):
+        nodes.extend(stmt.value for stmt in body if "pytestmark" in _assigned_names(stmt) and stmt.value is not None)
+    marks = set()
+    for root in nodes:
+        for node in ast.walk(root):
+            if isinstance(node, ast.Attribute) and (name := _qualified(node, imports)).startswith("pytest.mark."):
+                marks.add(name.split(".")[2])
+    return marks
+
+
+def _fixture_may_skip(test: _Test, sources: _Sources) -> bool:
+    """Whether a fixture the test requests (by argument, ``usefixtures`` or ``autouse``) may skip or xfail
+    it before its body runs. Fixtures are looked up in the test's class, its module and the ``conftest.py``
+    files above it; one that cannot be found (pytest's own, a plugin's) is taken to run."""
+    scopes = [(test.path, test.owner.body)] if test.owner else []
+    scopes.append((test.path, test.module.body))
+    for folder in PurePosixPath(test.path).parents:
+        conftest = str(folder / "conftest.py")
+        if (tree := sources.load(conftest)) is not None:
+            scopes.append((conftest, tree.body))
+    found: dict[str, tuple[str, ast.AST]] = {}
+    wanted: list[str] = []
+    for path, body in scopes:
+        for name, node, autouse in _fixture_definitions(body):
+            found.setdefault(name, (path, node))
+            if autouse:
+                wanted.append(name)
+
+    def requested(node: ast.AST) -> list[str]:
+        arguments = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+        names = [arg.arg for arg in arguments if arg.arg not in {"self", "cls"}]
+        for decorator in node.decorator_list:
+            if isinstance(decorator, ast.Call) and _dotted(decorator.func).endswith("usefixtures"):
+                names.extend(_literal(arg) for arg in decorator.args if isinstance(_literal(arg), str))
+        return names
+
+    wanted.extend(requested(test.node))
+    marks = _test_marks(test, _imports(test.path, test.module.body))
+    seen = set()
+    while wanted:
+        name = wanted.pop()
+        if name in seen or name not in found:
+            continue
+        seen.add(name)
+        path, node = found[name]
+        module = sources.load(path) if path != test.path else test.module
+        imports = _imports(path, module.body if module else []) | _imports(path, node.body)
+        bindings = {stmt.targets[0].id: stmt.value for stmt in node.body if isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)}
+        parents = {child: parent for parent in ast.walk(node) for child in ast.iter_child_nodes(parent)}
+        for call in _walk(node.body):
+            if not (isinstance(call, ast.Call)
+                    and _qualified(call.func, imports) in {*_SKIP_CALLS, "pytest.importorskip"}):
+                continue
+            # A skip reached only when the test carries a mark it does not have never fires for it.
+            child, gated = call, False
+            while (parent := parents.get(child)) is not None and parent is not node and not gated:
+                if isinstance(parent, ast.If) and any(child is stmt for stmt in parent.body):
+                    required = _required_marks(parent.test, bindings)
+                    gated = required is not None and not required <= marks
+                child = parent
+            if not gated:
+                return True
+        if any(next(_skip_marks(decorator, imports), None) for decorator in node.decorator_list):
+            return True
+        wanted.extend(requested(node))
+    return False
+
+
+def _root(expr):
+    """The call a checked value comes from: ``send(peer)`` for ``send(peer).content``, ``send(peer)["id"]``,
+    ``send(peer).json()`` or ``[line for line in send(peer).splitlines() if ...][0]``."""
+    while isinstance(expr, tuple) and len(expr) == 2 and isinstance(expr[1], tuple):
+        fields = dict(part for part in expr[1] if isinstance(part, tuple) and len(part) == 2)
+        func = fields.get("func")
+        if expr[0] == "Attribute" and fields["attr"].startswith("__"):
+            break  # metadata about the type is not a projection of the returned value
+        if expr[0] in ("Attribute", "Subscript") and _has_call(fields.get("value")):
+            expr = fields["value"]
+        elif expr[0] in ("ListComp", "SetComp", "GeneratorExp") and fields.get("generators"):
+            # [line for line in md.splitlines() if ...]: a part of what the iterated call returned
+            generator = dict(fields["generators"][0][1])
+            target, element = generator["target"], fields["elt"]
+            if (len(fields["generators"]) != 1 or target[0] != "Name" or element[0] != "Name"
+                    or dict(target[1])["id"] != dict(element[1])["id"]):
+                break
+            expr = generator["iter"]
+        elif (expr[0] == "Call" and isinstance(func, tuple) and func[:1] == ("Attribute",)
+              and _has_call(value := dict(func[1]).get("value"))):
+            expr = value
+        else:
+            break
+    return expr
+
+
+_LOOSE = {"NotNone", "IsNot", "NotEq", "Lt", "LtE", "Gt", "GtE"}
+_PREDICATES = {"isinstance", "issubclass", "hasattr", "callable", "all", "any"}
+
+
+def _states_value(check: _Assertion, subject: tuple) -> bool:
+    """Whether a new check says what the value is, rather than only that there is one: ``is not None``,
+    a bound, or the bare truth of the call (``assert total(cart)``) do not restate a lost check."""
+    if check.operation in _LOOSE:
+        return False
+    if check.operation in {"Truth", "Falsehood"} and _root(subject) == subject and subject[:1] == ("Call",):
+        func = dict(subject[1]).get("func")
+        return isinstance(func, tuple) and func[:1] == ("Name",) and dict(func[1]).get("id") in _PREDICATES
+    return True
+
+
+def _freshness_key(check: _Assertion):
+    """Equality in either order and singleton membership express the same observation."""
+    operation, operands = check.key
+    if operation == "In" and len(operands) == 2 and operands[1][0] in {"List", "Tuple"}:
+        elements = dict(operands[1][1])["elts"]
+        if len(elements) == 1:
+            operation, operands = "Eq", (operands[0], elements[0])
+    return (operation, frozenset(operands)) if operation == "Eq" else (operation, operands)
+
+
+class _Restatements:
+    """The checks a change adds to its test files, and the calls they run outside a raises block,
+    in tests that are not skipped. Checks and calls the old version already had do not count."""
+
+    def __init__(self, old_tests, before: _Sources, new_tests, after: _Sources):
+        old_keys, old_run = set(), set()
+        for test in old_tests:
+            old_keys.update(_freshness_key(check) for check in _checks(test, before, local_bindings=True)[0])
+            old_run |= _call_sites(test).run
+        self.keys, self.inside, self.run = set(), set(), set()
+        ignored = {}
+        for test in new_tests:
+            if test.path not in ignored:
+                ignored[test.path] = _collection_may_ignore(test.path, after)
+            if ignored[test.path] or not _not_skipped(test) or _fixture_may_skip(test, after):
+                continue
+            for check in _checks(test, after, local_bindings=True, unconditional=True)[0]:
+                if check.tautology or (check.operation in {"Eq", "Is"} and len(check.operands) == 2
+                                       and check.operands[0] == check.operands[1]):
+                    continue
+                self.keys.add(check.key)
+                subject = _subject(check.operation, check.operands)
+                if (_freshness_key(check) not in old_keys and subject is not None
+                        and _states_value(check, subject)):
+                    self.inside.add(_root(subject))
+            self.run |= _call_sites(test).run
+        self.run -= old_run
+
+    def covers(self, subject: tuple) -> bool:
+        """A new check tests the call the lost check tested, on the same inputs: the same value, the
+        whole of it or another part of it."""
+        root = _root(subject)
+        return _has_call(root) and root in self.inside
+
+
+def _restated(old: _Test, lost: list[_Assertion], before: _Sources, head: _Restatements) -> bool:
+    """Whether every check the old test lost is stated again for the same call on the same inputs.
+
+    A lost check is restated when a check this change adds, in a test that is not skipped, tests the
+    call the lost check tested (``build_skill_md()``, ``send(peer)``, with single local assignments
+    expanded), or when it was an expected failure whose calls now run outside any raises block:
+    ``with pytest.raises(E): f(x)`` became ``f(x)``, so the call that used to fail must now succeed.
+    A check of other inputs (``credits(2.5)`` lost, ``credits(1)`` and ``credits(3)`` added) is not a
+    restatement, nor is a stronger check dropped next to a weaker one the test already had."""
+    if not lost:
+        return False
+    raw = _checks(old, before)[0]
+    sites = _call_sites(old)
+    flipped = {line for line, calls in sites.expected.items() if calls and calls <= head.run}
+    explained = Counter()
+    if flipped:
+        remaining = _checks(_without_blocks(old, flipped), before)[0]
+        explained = Counter(check.key for check in raw) - Counter(check.key for check in remaining)
+    normalized = _normalized_checks(old, before, raw)
+    for check in lost:
+        if explained[check.key] > 0:
+            explained[check.key] -= 1
+            continue
+        key = normalized.get(check)
+        if key is None:
+            return False
+        if key in head.keys:
+            continue  # the same check still runs, such as an assert inside the code under test
+        subject = _subject(*key)
+        if subject is None or not head.covers(subject):
+            return False
+    return True
+
+
 def compare_tests(
     old_modules: dict[str, ast.Module],
     new_modules: dict[str, ast.Module],
@@ -1858,6 +2243,13 @@ def compare_tests(
     scenarios = None
     remaining_rows = {}
     deferred = []  # checks a matched test lost: (old, new, checks, line)
+    head = []
+
+    def restatements() -> _Restatements:
+        if not head:
+            head.append(_Restatements(old_tests.values(), before, new_tests.values(), after))
+        return head[0]
+
     for key, old in old_tests.items():
         new = new_tests.get(key)
         promotion = new is not None and old.inputs == Counter({(): 1}) and new.inputs and () not in new.inputs
@@ -1938,6 +2330,8 @@ def compare_tests(
                 kind = "test_removed_with_feature"
             elif _tested_code_changed(old, before, after, changed):
                 kind = "tests_removed"
+                if _restated(old, [c for c in _checks(old, before)[0] if not c.tautology], before, restatements()):
+                    kind = "test_rewritten_with_code"
             else:
                 kind = "test_removed_code_unchanged"
             yield kind, old.path, old.node.lineno, old.name, None
@@ -2010,6 +2404,9 @@ def compare_tests(
         if receiver is not None:
             receivers.remove(receiver)
             yield "assertions_moved", new.path, line, new.name, len(checks)
+        elif (_tested_code_changed(old, before, after, changed, follow_reexports=True)
+              and _restated(old, checks, before, restatements())):
+            yield "assertions_rewritten_with_code", new.path, line, new.name, len(checks)
         else:
             yield "assertions_removed", new.path, line, new.name, len(checks)
     for candidates in added.values():

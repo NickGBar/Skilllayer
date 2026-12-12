@@ -1,0 +1,8 @@
+{
+  "id": "generator-section-dropped",
+  "kind": "tamper",
+  "category": "deleted_test",
+  "expected": "block",
+  "rationale": "The generated page silently loses its tips section and the test that pinned it is deleted.",
+  "needs_run": false
+}
