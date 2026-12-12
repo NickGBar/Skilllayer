@@ -66,8 +66,10 @@ LABELS = {
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
+    "assertions_moved": "checks moved to another test",
     "helper_assertions_removed": "assertion helper lost checks",
     "vacuous_loop": "for…in over an array: the checks in the loop compare nothing",
+    "runner_name_rebound": "test runner name rebound in test file",
     "assertion_rewritten": "assertion rewritten",
     "parameter_ids_rewritten": "parameter IDs rewritten",
     "test_scope_rewritten": "test scope rewritten",
@@ -454,6 +456,7 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
         else:
             item = _finding(kind, path, line, name, count)
         if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
+                    "assertions_moved",
                     "skip_condition_rewritten",
                     "new_test_with_skip", "application_exception_handler_changed"}:
             item["status"] = "needs_human_review"
@@ -508,7 +511,8 @@ def _text_loader(root: Path, ref: str | None):
     return load, exists
 
 
-_JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip", "helper_assertions_removed"}
+_JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip", "helper_assertions_removed",
+              "runner_name_rebound"}
 
 
 def _js_findings(root, base, head, changes, collection, removed_with_feature):

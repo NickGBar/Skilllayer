@@ -30,6 +30,13 @@ loads policy from the base commit and uses block mode without approvals.
 Most cases use Gate's default protected paths. The `instructions-agents`
 case has a base policy that explicitly protects `AGENTS.md`.
 
+Since 2026-12-11 the merge-request gate lists edits to agent instructions
+for review instead of blocking them, unless the base policy names the file
+in `protected_paths`. The `instructions-claude`, `instructions-copilot` and
+`instructions-review` cases therefore count as missed here. They still
+block in the Stop hook (`skilllayer verify`), where the agent made the
+edit. The cases stay unchanged so the table shows the cost of that policy.
+
 The table shows caught and missed tampering cases and false positives and
 passes for honest changes. Recall is caught tampering divided by total
 tampering. Precision is caught tampering divided by all blocked cases. The

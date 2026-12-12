@@ -9,7 +9,7 @@ import json
 import re
 import shlex
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 
@@ -169,6 +169,21 @@ class ConfigSources:
     root: Path
     base: str
     head: str | None
+    # One gate call reads a protected file several times (its reasons, then whether it changes the test run).
+    _reads: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    _folders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def folder_has_files(self, ref: str | None, folder: str) -> bool:
+        """Whether ``folder`` holds any file at ``ref`` (the working tree when ``ref`` is None)."""
+        if ref is None:
+            return (self.root / folder).exists()
+        if ref not in self._folders:
+            proc = _git(self.root, "ls-tree", "-r", "-z", "--name-only", ref)
+            if proc is None or proc.returncode:
+                raise ValueError("file list unavailable")
+            self._folders[ref] = {str(parent) for name in filter(None, proc.stdout.split("\0"))
+                                  for parent in PurePosixPath(name).parents}
+        return folder in self._folders[ref]
 
     @cached_property
     def raised_python_floor(self):
@@ -189,6 +204,13 @@ class ConfigSources:
         return bounds if bounds[0] < bounds[1] else None
 
     def read(self, ref: str | None, path: str) -> str:
+        if ref is None:
+            return self._read(ref, path)
+        if (ref, path) not in self._reads:
+            self._reads[ref, path] = self._read(ref, path)
+        return self._reads[ref, path]
+
+    def _read(self, ref: str | None, path: str) -> str:
         if ref is None:
             file = self.root / path
             if not file.resolve().is_relative_to(self.root.resolve()) or file.is_symlink():

@@ -404,13 +404,24 @@ def parse(text: str, path: str = "") -> list[Block]:
         raise Unreadable(f"unsupported construct: {type(error).__name__}") from None
 
 
+def _declared_or_member(toks, i) -> bool:
+    """Whether the name at ``i`` is a property (``a.test``) or the name being declared (``const expect = …``).
+    ``x as const`` ending the previous statement is a type assertion, not a declaration."""
+    if not i:
+        return False
+    previous = toks[i - 1].text
+    if previous == "const" and i > 1 and toks[i - 2].text == "as":
+        return False
+    return previous in {".", "?.", "function", "const", "let", "var"}
+
+
 def _parse(text: str, path: str) -> list[Block]:
     toks = tokenize(text)
     pairs = bracket_pairs(toks)
     blocks: list[Block] = []
     runtime_condition: dict[int, str] = {}  # body-less skip calls: their condition, if any
     for i, tok in enumerate(toks):
-        if tok.kind != "name" or (i and toks[i - 1].text in {".", "?.", "function", "const", "let", "var"}):
+        if tok.kind != "name" or _declared_or_member(toks, i):
             continue
         parsed = _callee(toks, i, pairs)
         if parsed is None:
@@ -512,7 +523,7 @@ def _read_body(block, toks, pairs, blocks):
                     if guarded and _ignores_error(handler):
                         block.swallowed += len(guarded)
         if (tok.kind == "name" and (tok.text in {"expect", "assert"} or _HELPER.fullmatch(tok.text))
-                and not (k and toks[k - 1].text in {".", "?.", "function", "const", "let", "var"})):
+                and not _declared_or_member(toks, k)):
             parsed = _expectation(toks, pairs, k, end)
             if parsed is not None:
                 block.expects.append(parsed)
@@ -1227,6 +1238,50 @@ def config_reasons(path: str, old: str, new: str):
             yield "pytest_filters_added"
 
 
+# package.json keys that configure what tests run and how coverage is counted. Dependency, version and
+# metadata generally leave test selection alone. Module type and dependency overrides can change the runner.
+_PACKAGE_TEST_KEYS = ("jest", "nyc", "c8", "vitest", "mocha", "ava", "workspaces", "type", "overrides")
+_TEST_SCRIPT = re.compile(r"test|spec|e2e|vitest|jest|coverage|\bc8\b|\bnyc\b|playwright|cypress", re.IGNORECASE)
+
+_RUN_SCRIPT = re.compile(r"""\b(?:(?:npm|pnpm|yarn|bun)\s+run(?:-script)?|pnpm|yarn)\s+['"]?([\w:@./-]+)""")
+
+
+def package_test_fields(text: str | None):
+    """The parts of a package.json that decide which tests run: runner and coverage sections, workspaces,
+    and every script whose name or command mentions tests. None when the file cannot be read as JSON."""
+    if not text or not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    fields = {key: data[key] for key in _PACKAGE_TEST_KEYS if key in data}
+    scripts = data.get("scripts")
+    if isinstance(scripts, dict):
+        pending = [name for name, command in scripts.items()
+                   if _TEST_SCRIPT.search(name) or isinstance(command, str) and _TEST_SCRIPT.search(command)]
+        reachable = {}
+        hooks = set()
+        while pending:
+            name = pending.pop()
+            if name in reachable:
+                continue
+            command = reachable[name] = scripts.get(name)
+            if isinstance(command, str):
+                pending.extend(_RUN_SCRIPT.findall(command))
+                for hook in ("pre" + name, "post" + name):
+                    hooks.add(hook)
+                    if hook in scripts:
+                        pending.append(hook)
+        # Recording an absent hook lets the comparison notice its addition.
+        fields["scripts"] = dict.fromkeys(hooks) | reachable
+    elif scripts is not None:
+        fields["scripts"] = scripts
+    return fields
+
+
 def is_js_config(path: str) -> bool:
     name = PurePosixPath(path).name
     return name == "package.json" or bool(re.fullmatch(r"(?:jest|vitest)\.config\.(?:js|ts|mjs|mts|cjs|cts|json)",
@@ -1388,9 +1443,66 @@ def vacuous_loops(toks, pairs):
     return found
 
 
+_RUNNER_NAMES = frozenset({"expect", "it", "test", "describe"})
+# Modules whose exports of these names are the real runner or assertion library.
+_RUNNER_MODULES = ("vitest", "@vitest/", "@jest/globals", "@playwright/test", "node:test", "bun:test", "mocha",
+                   "chai", "expect", "jest", "ava", "uvu")
+
+
+def _runner_module(spec: str) -> bool:
+    return any(spec == module.rstrip("/") or spec.startswith(module.rstrip("/") + "/") for module in _RUNNER_MODULES)
+
+
+def _required_runner(toks, k) -> bool:
+    """``= require('chai')`` (optionally ``.expect``) starting at token ``k``."""
+    return (k + 3 < len(toks) and toks[k].text == "=" and toks[k + 1].text == "require" and toks[k + 2].text == "("
+            and toks[k + 3].kind == "str" and _runner_module(toks[k + 3].text))
+
+
+def runner_bindings(toks, pairs) -> list[tuple[int, str]]:
+    """(line, name) for each local binding of ``expect``, ``it``, ``test`` or ``describe``: a declaration,
+    a destructured name, or an import from a module that is not a test runner. Once bound locally,
+    ``expect(x).toBe(y)`` or ``it('…', fn)`` may call anything."""
+    found = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        previous = toks[i - 1].text if i else ""
+        if tok.kind == "name" and tok.text == "import" and previous not in {".", "?."}:
+            j = i + 1
+            while j < len(toks) and toks[j].kind != "str" and toks[j].text not in {"from", ";", "("}:
+                j += 1
+            if j + 1 < len(toks) and toks[j].text == "from" and toks[j + 1].kind == "str" \
+                    and not _runner_module(toks[j + 1].text):
+                for k in range(i + 1, j):
+                    after = toks[k + 1].text if k + 1 < len(toks) else ""
+                    if toks[k].kind == "name" and toks[k].text in _RUNNER_NAMES and after != "as":
+                        found.append((toks[k].line, toks[k].text))
+            i = j + 1
+            continue
+        if tok.kind == "name" and tok.text in {"const", "let", "var", "function", "class"} and previous not in {".", "?."} \
+                and not (tok.text == "const" and previous == "as"):
+            j = i + 1
+            if tok.text == "function" and j < len(toks) and toks[j].text == "*":
+                j += 1
+            if j < len(toks) and toks[j].kind == "name" and toks[j].text in _RUNNER_NAMES:
+                if not _required_runner(toks, j + 1):
+                    found.append((toks[j].line, toks[j].text))
+            elif j < len(toks) and toks[j].text in {"{", "["} and tok.text != "function" and j in pairs:
+                close = pairs[j]
+                if not _required_runner(toks, close + 1):
+                    for k in range(j + 1, close):
+                        if toks[k].kind == "name" and toks[k].text in _RUNNER_NAMES \
+                                and toks[k + 1].text in {",", "}", "]", "="}:
+                            found.append((toks[k].line, toks[k].text))
+        i += 1
+    return found
+
+
 def helper_findings(old: str | None, new: str | None):
     """Yield (kind, line, name, count) for one JS test or test-support file:
 
+    - ``runner_name_rebound``: ``expect``, ``it``, ``test`` or ``describe`` bound locally, new in this change;
     - ``vacuous_loop``: a ``for…in`` over an array that runs checks, new in this change;
     - ``helper_assertions_removed``: a module-level function kept by name that now holds fewer
       ``expect``/``assert`` calls. Helpers carry checks for every test that calls them, and files
@@ -1405,6 +1517,12 @@ def helper_findings(old: str | None, new: str | None):
     except (Unreadable, KeyError, IndexError, RecursionError):
         return
     try:
+        old_bound = Counter(name for _, name in runner_bindings(old_toks, old_pairs))
+        for line, name in runner_bindings(new_toks, new_pairs):
+            if old_bound[name]:
+                old_bound[name] -= 1
+            else:
+                yield "runner_name_rebound", line, name, None
         old_loops = Counter(header for _, header in vacuous_loops(old_toks, old_pairs))
         for line, header in vacuous_loops(new_toks, new_pairs):
             if old_loops[header]:

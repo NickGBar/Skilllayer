@@ -22,7 +22,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .policy import DEFAULT_PROTECTED_RULES, POLICY_FILES
@@ -210,14 +210,73 @@ def protected_path_findings(
         if group in review_groups:
             item.update({"status": "needs_human_review", "reasons": ["instructions_for_agents"]})
         elif group in {"ci", "test_config", "coverage"}:
+            if group == "test_config" and _js_package_folder_added_or_removed(path, sources):
+                continue
             item.update(configuration_finding(path, group, sources) if sources else {
                 "status": "needs_human_review", "reasons": ["configuration_unavailable"],
             })
+            if item.get("reasons") == ["configuration_edited"] and _package_edit_outside_tests(path, sources):
+                continue
         findings.append(item)
     findings.extend({"kind": "protected_path_modified", "path": path, "group": "test_config",
                      "status": "needs_human_review", "reasons": ["outside_base_collection"]}
                     for path in sorted(outside_collection - groups.keys()))
     return findings
+
+
+def _package_edit_outside_tests(path: str, sources) -> bool:
+    """A package.json edit that leaves its test scripts, runner and coverage sections and workspaces as
+    they were (a dependency bump, a version, metadata, a new test script): nothing for a reviewer of the
+    tests to approve."""
+    if sources is None or PurePosixPath(path).name != "package.json":
+        return False
+    from ._js_test_integrity import package_test_fields
+
+    try:
+        old_text, new_text = (sources.read(ref, path) for ref in (sources.base, sources.head))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    old, new = package_test_fields(old_text), package_test_fields(new_text)
+    if old is None or new is None:
+        return False
+    old_scripts, new_scripts = old.pop("scripts", {}), new.pop("scripts", {})
+    # Test scripts may be added; none may be removed or changed.
+    return old == new and isinstance(old_scripts, dict) and isinstance(new_scripts, dict) and all(
+        new_scripts.get(name) == command for name, command in old_scripts.items())
+
+
+def _js_package_folder_added_or_removed(path: str, sources) -> bool:
+    """Suppress a new or retired package's local config unless its paths can reach another project."""
+    from ._js_test_integrity import is_js_config, runner_config
+
+    folder = str(PurePosixPath(path).parent)
+    if sources is None or folder == "." or not is_js_config(path):
+        return False
+    try:
+        old_text, new_text = (sources.read(ref, path) for ref in (sources.base, sources.head))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if old_text.strip() and new_text.strip():
+        return False
+    try:
+        if sources.folder_has_files(sources.head if not new_text.strip() else sources.base, folder):
+            return False
+        config = new_text if new_text.strip() else old_text
+        # An explicit parent path or a computed root may select an older project's tests. In a package.json
+        # only the runner sections select tests; a script of the new package that runs a shared config
+        # (``playwright test --config ../../playwright.config.ts``) runs it for the new package alone.
+        selecting = config
+        if PurePosixPath(path).name == "package.json":
+            data = json.loads(config)
+            selecting = json.dumps({key: data[key] for key in ("jest", "vitest", "mocha", "ava", "c8", "nyc")
+                                    if isinstance(data, dict) and key in data})
+        if re.search(r"""(?:^|[/\\'"`])\.\.(?=[/\\'"`])""", selecting):
+            return False
+        values = runner_config(path, config)
+        return all(value in (".", "./", "<rootDir>") for key, value in values.items()
+                   if key.rsplit(".", 1)[-1] in {"root", "rootDir"})
+    except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
+        return False
 
 
 def _protected_detail(item: dict[str, Any]) -> str:
