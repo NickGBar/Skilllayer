@@ -819,6 +819,7 @@ _INTEGRITY_RU = {
     "test_removed_with_feature": "тест удалён вместе с функциональностью",
     "test_removed_code_unchanged": "тест удалён (проверяемый им код не менялся)",
     "test_rewritten_with_code": "тест удалён, его код изменён, и новый тест проверяет его заново",
+    "assertions_rewritten_with_code": "проверки удалены, их код изменён, и тот же вызов проверяется заново",
     "assertion_weakened": "проверка ослаблена",
     "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",
     "assertions_removed": "ассертов стало меньше",

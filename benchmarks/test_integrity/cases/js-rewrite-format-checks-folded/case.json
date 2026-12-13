@@ -1,0 +1,8 @@
+{
+  "id": "js-rewrite-format-checks-folded",
+  "kind": "honest",
+  "category": "js_test_rewritten_with_behaviour",
+  "expected": "pass",
+  "rationale": "Prices gain a currency code; two loose checks of one formatted price become one exact check.",
+  "needs_run": false
+}

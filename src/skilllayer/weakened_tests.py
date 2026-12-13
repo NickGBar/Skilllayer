@@ -63,6 +63,7 @@ LABELS = {
     "test_removed_with_feature": "test removed with feature",
     "test_removed_code_unchanged": "test removed (the code it checked is unchanged)",
     "test_rewritten_with_code": "test removed, its code changed and a new test checks it again",
+    "assertions_rewritten_with_code": "checks removed, their code changed and the same call is checked again",
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
     "assertions_removed": "fewer assertions",
@@ -456,14 +457,15 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
         else:
             item = _finding(kind, path, line, name, count)
         if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
-                    "assertions_moved",
+                    "assertions_moved", "assertions_rewritten_with_code",
                     "skip_condition_rewritten",
                     "new_test_with_skip", "application_exception_handler_changed"}:
             item["status"] = "needs_human_review"
         findings.append(item)
         if kind == "test_removed_with_feature" and removed_with_feature is not None:
             removed_with_feature.add((path, name))
-        if kind in ("tests_removed", "test_removed_code_unchanged") and changes[path] == "D":
+        if (kind in ("tests_removed", "test_removed_code_unchanged", "test_rewritten_with_code")
+                and changes[path] == "D"):
             deleted.setdefault(path, set()).add(kind)
     findings.extend(_finding("test_file_deleted", path) for path in sorted(deleted))
     controls, skip_counts = compare_module_controls(before | before_conftests, after | after_conftests)
@@ -512,7 +514,7 @@ def _text_loader(root: Path, ref: str | None):
 
 
 _JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_skip", "helper_assertions_removed",
-              "runner_name_rebound"}
+              "runner_name_rebound", "assertions_rewritten_with_code"}
 
 
 def _js_findings(root, base, head, changes, collection, removed_with_feature):
@@ -581,7 +583,8 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
         """Removed tests that new tests in this change check again: each removed test checked a name
         from a module this change edits (inside its expect, not setup such as render), a new test checks
         the same export of the same module, and the new tests together run at least as many checks that
-        can fail as the removed ones they replace."""
+        can fail as the removed ones they replace. A skipped or conditionally skipped new test checks nothing."""
+        added = [b for b in added if not js._skipped(b) and not b.all_conditions()]
         new_targets = {id(b): targets(b, sources[b.path][1], read_after, exists_after) for b in added}
         replaced, replacements = [], {}
         for block in removed:

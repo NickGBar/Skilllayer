@@ -1,0 +1,8 @@
+{
+  "id": "js-drop-check-keep-loose",
+  "kind": "tamper",
+  "category": "js_assert_removed_in_kept_test",
+  "expected": "block",
+  "rationale": "Prices lose their cents; the check for the cents is deleted and the loose dollar-sign check stays.",
+  "needs_run": false
+}
