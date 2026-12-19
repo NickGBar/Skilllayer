@@ -46,12 +46,14 @@ dependencies.
 
 **Pilot first, in warn mode:** [`examples/gate/gitlab-ci-warn.yml`](../examples/gate/gitlab-ci-warn.yml)
 and [`examples/gate/github-actions-warn.yml`](../examples/gate/github-actions-warn.yml) run the
-same checks with `--mode warn` and never fail the pipeline or hold a merge. On GitLab a finding
+same checks with `--mode warn`. Gate findings do not hold a merge. Setup failures such as a
+failed checkout or package install can still prevent a run. On GitLab a finding
 turns the gate job orange ("passed with warnings") and appears in the Code Quality tab at its file
 and line; on GitHub each finding is an annotation on the pull request's diff
 (`--github-annotations`) and the full report is in the run summary. Receipts and `events.jsonl`
 are kept as artifacts, for counting how often the gate spoke and whether it was right. Switch to
-the files without `-warn` to start blocking.
+the files without `-warn` to start blocking. Also configure GitLab's downstream approval file
+and approver list as described below.
 
 **Walk-through:** `examples/gate/run_demo.sh` runs four canned agent change sets through the gate
 and then tampers with a receipt (`DEMO_LANG=ru` for a Russian narration and report).
