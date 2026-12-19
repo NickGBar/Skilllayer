@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.4.1 — 2026-12-19
+
+### Highlights
+
+Less noise from the gate: noise rounds 7, 8 and 9 below. Measured on held-out samples of repositories
+the rules were never tuned on (600 changes each, labelled by hand):
+
+- round 7 against 0.4.0: the same verdict on all 600 changes; JS review notes 390 → 222, `package.json`
+  test-config notes 179 → 8;
+- round 9 against round 8: blocks 32 → 29 (3 honest changes no longer blocked, none newly blocked), tool
+  false positives 27 → 24, policy false positives 4 = 4, the one useful block kept.
+
+Most remaining false blocks are honest test rewrites read as removed checks. Pilots pin this version:
+`pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.4.1`.
+
 ### Changed (noise round 9)
 
 Policy decision: a behaviour change that rewrites the tests of the changed code is listed for review, not
