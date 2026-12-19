@@ -46,16 +46,16 @@
 ## Шаг 1. Установка
 
 ```bash
-pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.4.0
+pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.4.1
 ```
 
-Метка `v0.4.0` фиксирует версию на весь пилот: всё, что мы посчитаем, будет
+Метка `v0.4.1` фиксирует версию на весь пилот: всё, что мы посчитаем, будет
 относиться к одной версии. Обновляемся, только когда договоримся.
 
 Проверить:
 
 ```bash
-skilllayer --version   # 0.4.0
+skilllayer --version   # 0.4.1
 skilllayer gate --help
 ```
 
@@ -96,7 +96,7 @@ skilllayer gate --base origin/main --mode warn --lang ru \
 
 В скопированном файле поставьте ту же версию, что в шаге 1: замените
 `git+https://github.com/NickGBar/Skilllayer.git` на
-`git+https://github.com/NickGBar/Skilllayer.git@v0.4.0` (на GitHub — в строке
+`git+https://github.com/NickGBar/Skilllayer.git@v0.4.1` (на GitHub — в строке
 `pip install`, на GitLab — в переменной `SKILLLAYER_PIP_SPEC`). Иначе CI поставит
 последнюю версию из `main`.
 

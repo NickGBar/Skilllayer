@@ -21,8 +21,8 @@ workflow:
 variables:
   SKILLLAYER_IMAGE: "python:3.12"          # or your registry's mirror
   # Pin a release, or point at your internal index or a wheel for an offline install:
-  #   "skilllayer==0.4.0" with PIP_INDEX_URL set to your mirror
-  #   "/builds/wheels/skilllayer-0.4.0-py3-none-any.whl" baked into SKILLLAYER_IMAGE
+  #   "skilllayer==0.4.1" with PIP_INDEX_URL set to your mirror
+  #   "/builds/wheels/skilllayer-0.4.1-py3-none-any.whl" baked into SKILLLAYER_IMAGE
   SKILLLAYER_PIP_SPEC: "git+https://github.com/NickGBar/Skilllayer.git"
   SKILLLAYER_TEST_COMMAND: "/opt/project/bin/python -m pytest -q -p no:cacheprovider"
   SKILLLAYER_LANG: "en"                     # "ru" for a Russian console report and Code Quality text
