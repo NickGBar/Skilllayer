@@ -24,44 +24,58 @@ _VERIFY_PROBLEMS = {"TESTS_FAILING", "POLICY_VIOLATION", "TESTS_WEAKENED"}
 _RU = {
     "title": "# Пакет для ревью",
     "changed": "## Что изменилось",
+    "base": "Базовый коммит",
+    "head": "Проверяемый коммит",
+    "merge_base": "Общий предок",
+    "statuses": {
+        "passed": "пройдена",
+        "failed": "не пройдена",
+        "not_run": "не запущена",
+        "not_verified": "не подтверждена",
+        "inconclusive": "результат неясен",
+    },
     "files": "- Изменённые файлы (статус Git):",
     "no_changes": "  - Нет изменений.",
     "meaning": "Смысл изменений и бизнес-корректность не определялись; для подробностей смотрите diff.",
     "checks": "## Какие проверки выполнены",
-    "not_gate": "Файл не является Gate receipt.",
-    "bad_digest": "Контрольная сумма Gate receipt неверна или отсутствует.",
-    "unsigned": "Gate receipt не подписан, хотя ключ проверки задан.",
-    "bad_signature": "Подпись Gate receipt не совпадает с ключом.",
-    "other_change": "Gate receipt относится к другому изменению.",
-    "unreadable": "Не удалось прочитать или проверить Gate receipt.",
-    "no_receipt": "Gate receipt не предоставлен.",
-    "digest_only": "- Gate receipt `{name}`: контрольная сумма совпадает; подлинность источника и подпись не подтверждены.",
-    "signed": "- Gate receipt `{name}`: контрольная сумма и подпись совпадают.",
-    "no_checks": "- Gate не содержит результатов отдельных проверок; их выполнение не подтверждено.",
-    "unknown_check": "- Неизвестная проверка: inconclusive.",
+    "not_gate": "Файл не является квитанцией гейта.",
+    "bad_digest": "Контрольная сумма квитанции гейта неверна или отсутствует.",
+    "unsigned": "Квитанция гейта не подписана, хотя ключ проверки задан.",
+    "bad_signature": "Подпись квитанции гейта не совпадает с ключом.",
+    "other_change": "Квитанция гейта относится к другому изменению.",
+    "unreadable": "Не удалось прочитать или проверить квитанцию гейта.",
+    "no_receipt": "Квитанция гейта не предоставлена.",
+    "digest_only": "- Квитанция гейта `{name}`: контрольная сумма совпадает; подлинность источника и подпись не подтверждены.",
+    "signed": "- Квитанция гейта `{name}`: контрольная сумма и подпись совпадают.",
+    "no_checks": "- Квитанция гейта не содержит результатов отдельных проверок; их выполнение не подтверждено.",
+    "unknown_check": "- Неизвестная проверка. Результат неясен.",
     "unknown_name": "неизвестная проверка",
-    "details": "- Подробности и команды: смотрите исходный Gate receipt; проверьте его перед передачей.",
+    "details": "- Подробности и команды: смотрите исходную квитанцию гейта; проверьте её перед передачей.",
     "unconfirmed": "- {why} Результаты проверок не подтверждены.",
-    "verify_said": "- Verify: receipt сообщает `{verdict}`. Его подлинность и соответствие проверенного рабочего дерева текущему коммиту не подтверждены; учитывать только как контекст.",
-    "verify_bad": "- Verify: receipt не прочитан или имеет неизвестный формат; результат не подтверждён.",
+    "verify_said": "- Verify: квитанция сообщает `{verdict}`. Её подлинность и соответствие проверенного рабочего дерева текущему коммиту не подтверждены; учитывать только как контекст.",
+    "verify_bad": "- Verify: квитанция не прочитана или имеет неизвестный формат; результат не подтверждён.",
     "verify_none": "- Verify: данные не предоставлены; отдельная проверка не подтверждена.",
     "problems": "## Обнаруженные нарушения",
-    "failed_count": "- Gate зафиксировал неуспешных проверок: {count}. Подробности — в receipt.",
-    "none_failed": "- Неуспешные проверки в переданном receipt не указаны. Это не доказывает отсутствие дефектов.",
-    "unknown_problems": "- Неизвестно: проверенный Gate receipt отсутствует.",
+    "failed_count": "- Гейт зафиксировал неуспешных проверок: {count}. Подробности — в квитанции.",
+    "none_failed": "- Неуспешные проверки в переданной квитанции не указаны. Это не доказывает отсутствие дефектов.",
+    "unknown_problems": "- Неизвестно: проверенная квитанция гейта отсутствует.",
     "verify_problem": "- Verify сообщает `{verdict}`; соответствие этому коммиту не установлено.",
     "human": "## Человеку проверить",
     "todo": [
         "- Сопоставить diff с задачей и проверить бизнес-логику.",
         "- Убедиться, что необходимые проверки действительно выполнены; изучить неуспешные и непроверенные.",
-        "- Просмотреть пакет и receipt перед передачей: имена файлов и другие данные могут быть чувствительными.",
-        "- Самостоятельно принять решение об остаточном риске и merge.",
+        "- Просмотреть пакет и квитанцию перед передачей: имена файлов и другие данные могут быть чувствительными.",
+        "- Самостоятельно принять решение об остаточном риске и слиянии.",
     ],
 }
 
 _EN = {
     "title": "# Review packet",
     "changed": "## What changed",
+    "base": "Base",
+    "head": "Head",
+    "merge_base": "Merge base",
+    "statuses": {},
     "files": "- Changed files (git status):",
     "no_changes": "  - No changes.",
     "meaning": "The meaning of the change and its business correctness were not assessed; see the diff for details.",
@@ -137,7 +151,8 @@ def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
     merge_base = _git(repo, "merge-base", base_sha, head_sha)
     names = _git(repo, "diff", "--name-status", "--no-renames", merge_base, head_sha)
     lines = [text["title"], "", text["changed"], "",
-             f"- Base: `{base_sha}`", f"- Head: `{head_sha}`", f"- Merge base: `{merge_base}`",
+             f"- {text['base']}: `{base_sha}`", f"- {text['head']}: `{head_sha}`",
+             f"- {text['merge_base']}: `{merge_base}`",
              text["files"], ""]
     lines += [f"  - `{_code(line)}`" for line in names.splitlines()] if names else [text["no_changes"]]
     lines += ["", text["meaning"], "", text["checks"], ""]
@@ -159,8 +174,8 @@ def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
                 raw = check.get("name", "")
                 check_name = raw if isinstance(raw, str) and _CHECK_NAME.fullmatch(raw) else text["unknown_name"]
                 status = check.get("status")
-                status = status if status in _CHECK_STATUSES else "inconclusive"
-                lines.append(f"- `{check_name}`: **{status}**.")
+                status = status if isinstance(status, str) and status in _CHECK_STATUSES else "inconclusive"
+                lines.append(f"- `{check_name}`: **{text['statuses'].get(status, status)}**.")
         lines.append(text["details"])
     else:
         lines.append(text["unconfirmed"].format(why=text[refused]))

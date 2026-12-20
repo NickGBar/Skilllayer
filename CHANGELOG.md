@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.4.2 — 2026-12-20
+
+Fixes found by walking the Russian pilot guide step by step as a new client, offline.
+
+- `examples/gate/github-actions-warn.yml`: the gate report was written to `gate-report.txt` inside the
+  checkout before the gate ran, so the working tree was dirty and tests were reported as
+  `not_verified / uncommitted_changes`. The report now goes to `$RUNNER_TEMP`.
+- `skilllayer review-packet --lang ru`: base/head/merge-base labels, check statuses and the word
+  "receipt" are now in Russian. Stable check IDs stay unchanged.
+- `docs/PILOT_RU.md`, `docs/GATE.md`: exit codes per mode (warn always exits 0 on a verdict), what a
+  receipt records, where to put the CI files, how to pick a case ID for `cases label`, what leaves the
+  machine. Pilots pin this version.
+
 ## 0.4.1 — 2026-12-19
 
 ### Highlights

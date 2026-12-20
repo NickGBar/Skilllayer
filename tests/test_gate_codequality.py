@@ -3,6 +3,7 @@ with stable fingerprints and never a secret's value."""
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -214,3 +215,24 @@ def test_warn_mode_examples_never_fail_the_pipeline():
     step = next(s for s in github["jobs"]["gate"]["steps"] if "skilllayer gate" in s.get("run", ""))
     assert step["continue-on-error"] is True
     assert "--mode warn" in step["run"] and "--github-annotations" in step["run"]
+
+
+def test_github_warn_example_runs_tests_from_a_clean_checkout(repo, tmp_path, monkeypatch):
+    yaml = pytest.importorskip("yaml")
+    _commit(repo, "change", {"src/auth.py": _SRC + "# change\n"})
+    github = yaml.safe_load((_EXAMPLES / "github-actions-warn.yml").read_text())
+    step = next(s for s in github["jobs"]["gate"]["steps"] if "skilllayer gate" in s.get("run", ""))
+    script = step["run"].replace("${{ github.event.pull_request.base.sha }}", "main")
+    script = script.replace("${{ github.event.pull_request.user.login }}", "dev")
+    script = script.replace("skilllayer gate", f"{shlex.quote(sys.executable)} -m skilllayer gate")
+    monkeypatch.setenv("PYTHONPATH", str(_EXAMPLES.parents[1] / "src"))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    subprocess.run(["bash", "-e", "-c", script], cwd=repo, check=True, capture_output=True, text=True)
+
+    receipt_path, = (repo / "gate-receipts").glob("*.json")
+    receipt = json.loads(receipt_path.read_text())
+    tests = next(check for check in receipt["checks"] if check["name"] == "tests")
+    assert tests["status"] == "passed"

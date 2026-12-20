@@ -35,8 +35,8 @@ def test_packet_shows_only_matching_checked_receipt(repo, tmp_path):
     source = tmp_path / 'receipt.json'
     source.write_text(json.dumps(_gate(head, base)))
     result = packet.make_packet(path, base, head, source)
-    assert 'code.py' in result and head in result
-    assert '`tests`: **passed**' in result
+    assert 'code.py' in result and f'Проверяемый коммит: `{head}`' in result
+    assert '`tests`: **пройдена**' in result
     assert 'подпись не подтверждены' in result
     assert 'отсутствие дефектов' in result
 
@@ -49,7 +49,7 @@ def test_packet_refuses_tampered_or_wrong_commit_receipt(repo, tmp_path):
     source.write_text(json.dumps(receipt))
     result = packet.make_packet(path, base, head, source)
     assert 'контрольная сумма' in result.lower()
-    assert '`tests`: **passed**' not in result
+    assert '`tests`: **пройдена**' not in result
     receipt = seal_receipt(receipt)
     source.write_text(json.dumps(receipt))
     assert 'другому изменению' in packet.make_packet(path, base, head, source)
@@ -67,7 +67,7 @@ def test_verify_receipt_is_context_not_proof_for_commit(repo, tmp_path):
     source = tmp_path / 'verify.json'
     source.write_text(json.dumps({'kind': 'skilllayer.verify', 'verdict': 'VERIFIED'}))
     result = packet.make_packet(path, base, head, None, source)
-    assert 'receipt сообщает `VERIFIED`' in result
+    assert 'квитанция сообщает `VERIFIED`' in result
     assert 'не подтверждены; учитывать только как контекст' in result
     source.write_text(json.dumps({'kind': 'skilllayer.verify', 'verdict': 'TESTS_FAILING'}))
     assert 'Verify сообщает `TESTS_FAILING`' in packet.make_packet(path, base, head, None, source)
@@ -79,7 +79,7 @@ def test_signature_is_confirmed_only_with_the_right_key(repo, tmp_path):
     source.write_text(json.dumps(_gate(head, base, key=b'k1')))
     assert 'контрольная сумма и подпись совпадают' in packet.make_packet(path, base, head, source, key=b'k1')
     wrong = packet.make_packet(path, base, head, source, key=b'k2')
-    assert 'Подпись Gate receipt не совпадает' in wrong and '**passed**' not in wrong
+    assert 'Подпись квитанции гейта не совпадает' in wrong and '**пройдена**' not in wrong
     source.write_text(json.dumps(_gate(head, base)))
     assert 'не подписан' in packet.make_packet(path, base, head, source, key=b'k1')
 
