@@ -17,6 +17,7 @@ from .verify import is_test_path
 KINDS = ("code", "tests", "config", "docs", "data", "generated")
 MAX_ROWS = 10
 MAX_NAMED = 4
+MAX_ROUTE_VISITS = 1_000_000
 
 _LOCKS = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
           "poetry.lock", "uv.lock", "pdm.lock", "pipfile.lock", "cargo.lock", "go.sum", "composer.lock", "gemfile.lock"}
@@ -37,10 +38,11 @@ _CONFIG_NAMES = re.compile(r"^(dockerfile.*|makefile|justfile|procfile|package\.
 class Changed:
     path: str
     old_path: str
-    added: int | None  # None: binary
+    added: int | None  # None: binary or unavailable
     removed: int | None
     status: str  # A, M, D, R
     kind: str = "code"
+    renamed_unchanged: bool = False
 
     @property
     def lines(self) -> int:
@@ -85,26 +87,37 @@ def kind_of(path: str) -> str:
 
 
 def changed_files(repo: Path, base: str, head: str) -> list[Changed]:
-    def diff(option: str) -> list[str]:
-        out = subprocess.run(["git", "-C", str(repo), "diff", option, "-z", "-M", "--no-ext-diff", "--no-textconv", base, head],
-                             capture_output=True, check=True, timeout=300).stdout
+    def diff(option: str, renames: str) -> list[str]:
+        out = subprocess.run(["git", "-C", str(repo), "diff", option, "-z", renames, "--no-ext-diff", "--no-textconv",
+                              "--ignore-submodules=none", "--end-of-options", base, head, "--"],
+                             env=code.git_env(), capture_output=True, check=True, timeout=300).stdout
         return out.decode("utf-8", "surrogateescape").split("\0")[:-1]
 
-    status, parts, i = {}, diff("--name-status"), 0
-    while i < len(parts):
-        letter = parts[i][0]
-        i += 2 if letter in "RC" else 1
-        status[parts[i]] = letter
-        i += 1
-    files, parts, i = [], diff("--numstat"), 0
-    while i < len(parts):
-        added, removed, path = parts[i].split("\t", 2)
-        old, i = path, i + 1
+    renames = "-M"
+    try:
+        parts = iter(diff("--name-status", renames))
+    except subprocess.CalledProcessError:
+        renames = "--no-renames"
+        parts = iter(diff("--name-status", renames))
+    files = {}
+    for entry in parts:
+        old = next(parts)
+        path = next(parts) if entry[0] in "RC" else old
+        files[path] = Changed(path, old, None, None, entry[0], kind_of(path), entry == "R100")
+    try:
+        stats = iter(diff("--numstat", renames))
+    except subprocess.CalledProcessError:
+        # Tree metadata can still describe the change when a blob is unavailable offline.
+        return list(files.values())
+    for record in stats:
+        added, removed, path = record.split("\t", 2)
         if not path:
-            old, path, i = parts[i], parts[i + 1], i + 2
-        files.append(Changed(path, old, None if added == "-" else int(added), None if removed == "-" else int(removed),
-                             status.get(path, "M"), kind_of(path)))
-    return files
+            next(stats)  # pre-rename path
+            path = next(stats)
+        if added != "-":
+            files[path].added = int(added)
+            files[path].removed = int(removed)
+    return list(files.values())
 
 
 def _directory(path: str) -> str:
@@ -112,7 +125,7 @@ def _directory(path: str) -> str:
     return "" if parent == "." else parent
 
 
-def _path_back(start: str, goal: str, links: dict[str, set[str]]) -> list[str] | None:
+def _path_back(start: str, goal: str, links: dict[str, set[str]], visits) -> list[str] | None:
     """Shortest import path start -> ... -> goal."""
     previous, edge = {start: ""}, [start]
     while edge:
@@ -124,6 +137,8 @@ def _path_back(start: str, goal: str, links: dict[str, set[str]]) -> list[str] |
                     route.append(previous[route[-1]])
                 return route[::-1]
             for target in sorted(links.get(node, ())):
+                if next(visits, None) is None:
+                    raise code.TooLarge(MAX_ROUTE_VISITS)
                 if target not in previous:
                     previous[target] = node
                     following.append(target)
@@ -174,7 +189,9 @@ def _compare_links(result: ReviewMap, before: code.Links, after: code.Links, ren
         return {(names.get(a, a), names.get(b, b)) for a, targets in links.items() for b in targets}
 
     old_edges = edges(before.runtime, renamed)
-    fresh = sorted((a, b) for a, b in edges(after.runtime, {}) - old_edges if not is_test_path(a) and not is_test_path(b))
+    unknown = {renamed.get(p, p) for p in before.unreadable}
+    fresh = sorted((a, b) for a, b in edges(after.runtime, {}) - old_edges
+                   if a not in unknown and not is_test_path(a) and not is_test_path(b))
     old_graph: dict[str, set[str]] = {}
     for a, b in old_edges:
         old_graph.setdefault(a, set()).add(b)
@@ -184,28 +201,32 @@ def _compare_links(result: ReviewMap, before: code.Links, after: code.Links, ren
         same = a in knots and knots[a] == knots.get(b)
         if same and not (a in old_knots and old_knots[a] == old_knots.get(b)):  # the two were not in one knot before
             groups.setdefault(knots[a], []).append((a, b))
+    visits = iter(range(MAX_ROUTE_VISITS))
     for number, pairs in groups.items():
         size = sum(k == number for k in knots.values())
         best = None
         for links, at_load in ((after.load, True), (after.runtime, False)):
-            routes = [[a, *route] for a, b in pairs if b in links.get(a, ()) and (route := _path_back(b, a, links))]
-            if routes:
-                best = (min(routes, key=lambda r: (len(r), r)), size, at_load)
+            routes = ([a, *route] for a, b in pairs if b in links.get(a, ())
+                      and (route := _path_back(b, a, links, visits)))
+            shortest = min(routes, key=lambda r: (len(r), r), default=None)
+            if shortest:
+                best = (shortest, size, at_load)
                 break
         if best:
             result.cycles.append(best)
     result.cycles.sort(key=lambda c: (not c[2], len(c[0]), c[0]))
 
-    known = {_directory(renamed.get(p, p)) for p in before.runtime}
-    old_dirs = {(_directory(a), _directory(b)) for a, b in old_edges}
-    old_tops = {(a.split("/")[0], b.split("/")[0]) for a, b in old_edges}
+    known = {_directory(p) for p in before.runtime}
+    historic_edges = edges(before.runtime, {})
+    old_dirs = {(_directory(a), _directory(b)) for a, b in historic_edges}
+    old_tops = {(_directory(a).split("/")[0], _directory(b).split("/")[0]) for a, b in historic_edges}
     pairs = set()
     for a, b in fresh:
         pair = (_directory(a), _directory(b))
         # A link from or to a new directory is expected; between two old ones it is a new dependency.
         if pair[0] != pair[1] and pair not in old_dirs and pair not in pairs and set(pair) <= known:
             pairs.add(pair)
-            tops = (a.split("/")[0], b.split("/")[0])
+            tops = (_directory(a).split("/")[0], _directory(b).split("/")[0])
             result.new_links.append((*pair, a, b, tops[0] != tops[1] and tops not in old_tops))
 
     def distance(link) -> tuple:
@@ -219,12 +240,18 @@ def _lost_imports(result: ReviewMap, before: code.Links, after: code.Links, head
     """Files outside the change that import a deleted or moved file and now get nothing in its place."""
     touched = {f.path for f in result.files}
     users = before.importers()
+    directories = {str(parent) for p in head.blobs for parent in PurePosixPath(p).parents}
     for item in result.files:
         if item.status not in "DR" or item.old_path in head or not code.is_source(item.old_path):
             continue
-        # The importing file did not change, so an import that lost its target leaves it with fewer links.
+        old = PurePosixPath(item.old_path)
+        package = old.parent if old.stem == "__init__" else old.with_suffix("")
+        if old.suffix in code.PY_SUFFIXES and str(package) in directories:
+            continue  # This import may still name a namespace package.
         lost = sorted(u for u in users.get(item.old_path, ()) if u in head and u not in touched
-                      and len(after.all.get(u, ())) < len(before.all.get(u, ())))
+                      and u not in after.unreadable
+                      and any(targets == {item.old_path} and not after.resolved.get(u, {}).get(spec)
+                              for spec, targets in before.resolved.get(u, {}).items()))
         if lost:
             result.lost.append((item.old_path, lost))
 
@@ -235,23 +262,28 @@ def _interfaces(result: ReviewMap, base: code.Tree, head: code.Tree, uses: code.
         if item.kind not in {"code", "tests"} or item.status in "AD" or not code.is_source(item.old_path):
             continue
         python = item.old_path.endswith(code.PY_SUFFIXES)
-        old = code.interface(item.old_path, base.text(item.old_path) or "")
-        new = code.interface(item.path, head.text(item.path) or "")
+        old_text, new_text = base.text(item.old_path), head.text(item.path)
+        old = code.interface(item.old_path, old_text) if old_text is not None else None
+        new = code.interface(item.path, new_text) if new_text is not None else None
         if old is None or new is None:
-            result.unreadable.append(item.path)
+            if item.path not in result.unreadable:
+                result.unreadable.append(item.path)
             continue
         for name, shape in old[0].items():
             owner, _, member = name.rpartition(".")
             now = new[0].get(name)
             if now is None and (owner or not new[1]):
                 continue  # a method may be inherited now; an open list of names proves nothing
-            if now is not None and code.still_callable(shape, now, python):
+            # Plain JavaScript accepts extra arguments and supplies undefined for omitted arguments.
+            if now is not None and (item.path.endswith((".js", ".jsx", ".mjs", ".cjs"))
+                                    or code.still_callable(shape, now, python)):
                 continue
             method = member if owner and member != "__init__" else None
             offers = uses.offered(item.path, owner or name, importers)
             places = []
             for path in sorted({p for target, _ in offers for p in importers.get(target, ())} - touched):
-                misfit = [u.line for u in uses.find(path, offers, method) if now is None or not code.fits(u, now, python)]
+                misfit = [u.line for u in uses.find(path, offers, method, bool(now and now.class_access and shape.class_access))
+                          if now is None or (code.fits(u, shape, python) and not code.fits(u, now, python))]
                 places += [f"{path}:{min(misfit)}"] if misfit else []
             if places:
                 star = "*" if python else "..."
@@ -264,12 +296,14 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
     sources = [f for f in result.files if f.kind == "code"]
     result.other_code = sum(not code.is_source(f.path) for f in sources)
     importers: dict[str, set[str]] = {}
-    if any(code.is_source(f.path) for f in result.files):
+    if any(code.is_source(f.path) or code.is_source(f.old_path) for f in result.files):
         try:
             old_tree, new_tree = code.Tree(repo, base), code.Tree(repo, head)
             new_tree.share(old_tree)
             resolver = code.Resolver(new_tree)
             before, after = code.read_links(old_tree), code.read_links(new_tree, resolver=resolver)
+            result.unreadable = sorted({f.path for f in result.files
+                                        if f.path in after.unreadable or f.old_path in before.unreadable})
             importers = after.importers()
             _lost_imports(result, before, after, new_tree)
             _compare_links(result, before, after, {f.old_path: f.path for f in result.files if f.status == "R"})
@@ -281,13 +315,14 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
     else:
         result.links_note = "no_source"
     tests = {f.path for f in result.files if is_test_path(f.path)}
-    broken = {path: 1 for path, _ in result.lost}
+    lost_users = {path: set(users) for path, users in result.lost}
+    broken = dict.fromkeys(lost_users, 1)
     for item in result.breaks:
         broken[item.path] = broken.get(item.path, 0) + 1
     for item in sources:
-        if item.status == "R" and not item.lines:
+        if item.renamed_unchanged:
             continue
-        used_by = importers.get(item.path, set())
+        used_by = importers.get(item.path, set()) | lost_users.get(item.old_path, set())
         users = {u for u in used_by if not is_test_path(u)}
         result.order.append((item, len(users), sorted(used_by & tests), broken.get(item.path, 0)))
     result.order.sort(key=lambda row: (-min(row[3], 1), -(row[0].lines * (1 + row[1])), row[0].path))
@@ -306,7 +341,7 @@ _RU = {
     "order": "### С чего начать",
     "order_note": "Сначала файлы, после правки которых остались забытые места, затем самые большие и самые используемые.",
     "deleted": "удалён", "new": "новый", "columns": ("Файл", "Строк (+/−)", "Импортируют файлов", "Его тесты в изменении"),
-    "forgot": "есть забытые места", "unknown": "—",
+    "forgot": "есть забытые места", "unknown": "—", "uncounted": " (без двоичных: {n})",
     "more": "…и ещё {n}.",
     "breaks_title": "### Забытые места",
     "breaks_note": "Эти файлы не входят в изменение, но пользуются тем, что в нём изменилось, по-старому.",
@@ -334,7 +369,7 @@ _EN = {
     "order": "### Where to start",
     "order_note": "First the files whose edits left something behind, then the largest and most used ones.",
     "deleted": "deleted", "new": "new", "columns": ("File", "Lines (+/−)", "Files that import it", "Its tests in this change"),
-    "forgot": "left places behind", "unknown": "—",
+    "forgot": "left places behind", "unknown": "—", "uncounted": " (binary left out: {n})",
     "more": "…and {n} more.",
     "breaks_title": "### Places left behind",
     "breaks_note": "These files are not part of the change but still use, the old way, something it changed.",
@@ -353,10 +388,10 @@ _EN = {
 }
 
 
-def _safe(text: str, limit: int = 160) -> str:
+def _safe(text: str, limit: int | None = 160) -> str:
     """Text from the repository inside a Markdown code span, on one line."""
     text = "".join(c if c.isprintable() else "�" for c in text).replace("`", "'").replace("|", "¦")
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    return text if limit is None or len(text) <= limit else text[:limit - 1] + "…"
 
 
 def _files(paths, more: str) -> str:
@@ -379,8 +414,12 @@ def _link_rows(links, text) -> list[str]:
         if len(groups[key]) > 2 and key[0] != ".":
             done.add(key)
             name = text["many"].format(a=_safe(key[0]) + "/*", n=len(groups[key]))
-        row = "- " + text["link"].format(a=name, b=_safe(b) or text["root"], x=_safe(PurePosixPath(x).name), y=_safe(PurePosixPath(y).name))
-        rows.append(row + (text["first"].format(a=_safe(x.split("/")[0]), b=_safe(y.split("/")[0])) if first else ""))
+        row = "- " + text["link"].format(a=name, b=_safe(b) or text["root"],
+                                         x=f"`{_safe(PurePosixPath(x).name)}`", y=f"`{_safe(PurePosixPath(y).name)}`")
+        if first:
+            row += text["first"].format(a=_safe(a.split("/")[0]) or text["root"],
+                                        b=_safe(b.split("/")[0]) or text["root"])
+        rows.append(row)
     return rows
 
 
@@ -391,9 +430,12 @@ def render(result: ReviewMap, lang: str = "ru") -> list[str]:
     for kind in KINDS:
         group = [f for f in result.files if f.kind == kind]
         if group:
-            lines.append(f"| {text['kinds'][kind]} | {len(group)} | "
-                         f"+{sum(f.added or 0 for f in group)} / −{sum(f.removed or 0 for f in group)} |")
-    moved = sum(f.status == "R" and not f.lines for f in result.files)
+            counted = [f for f in group if f.added is not None]
+            delta = f"+{sum(f.added for f in counted)} / −{sum(f.removed for f in counted)}" if counted else text["unknown"]
+            if counted and len(counted) < len(group):
+                delta += text["uncounted"].format(n=len(group) - len(counted))
+            lines.append(f"| {text['kinds'][kind]} | {len(group)} | {delta} |")
+    moved = sum(f.renamed_unchanged for f in result.files)
     if moved:
         lines += ["", text["moved"].format(n=moved)]
 
@@ -407,8 +449,9 @@ def render(result: ReviewMap, lang: str = "ru") -> list[str]:
             facts = [text["deleted"]] if item.status == "D" else [text["new"]] if item.status == "A" else []
             facts += [text["forgot"]] if breaks else []
             known = linked and code.is_source(item.path)
+            delta = f"+{item.added} / −{item.removed}" if item.added is not None else text["unknown"]
             rows.append(f"| `{_safe(item.path)}`{' (' + ', '.join(facts) + ')' if facts else ''} "
-                        f"| +{item.added or 0} / −{item.removed or 0} "
+                        f"| {delta} "
                         f"| {users if known else text['unknown']} "
                         f"| {len(tests) if known and item.status != 'D' else text['unknown']} |")
         lines += ["", text["order"], "", text["order_note"], "",
@@ -426,10 +469,11 @@ def render(result: ReviewMap, lang: str = "ru") -> list[str]:
         rows = []
         for route, size, at_load in result.cycles:
             row = "- " + text["cycle"].format(route=" → ".join(f"`{_safe(p)}`" for p in route))
-            rows.append(row + ("" if at_load else text["lazy"]) + (text["knot"].format(n=size) if size > len(route) - 1 else ""))
+            lazy = text["lazy"] if not at_load and all(p.endswith(code.PY_SUFFIXES) for p in route) else ""
+            rows.append(row + lazy + (text["knot"].format(n=size) if size > len(route) - 1 else ""))
         rows += _link_rows(result.new_links, text)
         lines += ["", text["links_title"], "", *capped(rows)]
-    if linked and not (result.breaks or result.lost or result.cycles or result.new_links):
+    if linked and not (result.breaks or result.lost or result.cycles or result.new_links or result.unreadable):
         lines += ["", text["none"]]
     if result.links_note:
         lines += ["", text["limits"][result.links_note]]

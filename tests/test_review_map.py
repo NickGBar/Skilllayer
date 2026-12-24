@@ -187,3 +187,524 @@ def test_the_packet_carries_the_map_and_folds_a_long_list(change):
     assert "<details><summary>Все изменённые файлы: 40</summary>" in packet
     assert packet.index("m39.py") > 0
     assert "## Map of the change" in review_packet.make_packet(change.repo, change.base, change.head, None, lang="en")
+
+
+@pytest.mark.parametrize("new", [
+    "@inject\ndef load(path, context): pass\n",
+    "if enabled:\n    def load(path): pass\nelse:\n    def load(path, context): pass\n",
+    "def __getattr__(name): return fallback\n",
+    "for load in handlers: pass\n",
+])
+def test_uncertain_python_export(change, new):
+    result = change({"lib/core.py": "def load(path): pass\n", "app.py": APP}, {"lib/core.py": new})
+    assert result.links_note == ""
+    assert result.breaks == []
+
+
+@pytest.mark.parametrize("old,new,caller", [
+    ("def f(a): pass", "def f(a,b,c): pass", "from api import f\nf(1,2)"),
+    ("def f(x,/,**kw): pass", "def f(x,/,*,y=0,**kw): pass", "from api import f\nf(1,x=2)"),
+    ("class C:\n def f(self,x): pass", "class C:\n def f(self): pass",
+     "from api import C\nC.f(C())"),
+    ("def f(x): pass", "def f(x,y): pass", "import api\ndef go(api): return api.f(1)"),
+    ("def f(x): pass", "def f(x,y): pass",
+     "def local():\n from api import f\ndef other(f): return f(1)"),
+    ("class C(metaclass=M):\n def __init__(self): pass",
+     "class C(metaclass=M):\n def __init__(self,x): pass", "from api import C\nC()"),
+])
+def test_only_a_new_certain_mismatch_counts(change, old, new, caller):
+    assert change({"api.py": old, "app.py": caller}, {"api.py": new}).breaks == []
+
+
+@pytest.mark.parametrize("caller", [
+    "function g(f) { return f(1) }", "const g = f => f(1)", "const g = ({f}) => f(1)",
+    "function g(ns) { return ns.f(1) }", "{ const {f} = other; f(1) }",
+])
+def test_shadowed_js_calls(change, caller):
+    imports = "import {f} from './api';\nimport * as ns from './api';\n"
+    assert change({"api.ts": "export function f(x) {}", "app.ts": imports + caller},
+                  {"api.ts": "export function f(x,y) {}"}).breaks == []
+
+
+def test_second_exported_variable_still_exists(change):
+    assert change({"api.ts": "export const f=1", "app.ts": "import {f} from './api'"},
+                  {"api.ts": "export const g=2, f=1"}).breaks == []
+
+
+def test_changed_barrel_has_a_new_source(change):
+    result = change({"api.ts": "export function f(x) {}", "bar.ts": "export {f} from './other'",
+                     "other.ts": "export function f(x) {}", "app.ts": "import {f} from './bar'; f(1)"},
+                    {"api.ts": "export function f(x,y) {}", "bar.ts": "export {f} from './api'"})
+    # The changed barrel redirects the unchanged caller to the new signature.
+    assert places(result) == [("f", ["app.ts:1"])]
+
+
+def test_explicit_export_wins_over_star(change):
+    result = change({"api.ts": "export function f(x) {}", "other.ts": "export function f(x) {}",
+                     "bar.ts": "export * from './api';\nexport {f} from './other'",
+                     "app.ts": "import {f} from './bar'; f(1)"}, {"api.ts": "export function f(x,y) {}"})
+    assert result.breaks == []
+
+
+@pytest.mark.parametrize("body", [
+    "/*\nimport a from './a'\n*/", "const s = \"require('./a')\"",
+    "import { type A } from './a'",
+])
+def test_non_runtime_text_does_not_close_cycle(change, body):
+    assert change({"a.ts": "import './b'; export interface A {}", "b.ts": "export {}"},
+                  {"b.ts": body}).cycles == []
+
+
+def test_root_package_scan_terminates(tmp_path):
+    import sys
+    subprocess.run([sys.executable, "-c",
+                    "from skilllayer._code_links import Resolver\n"
+                    "class Tree:\n blobs = {'__init__.py': ('abc', 0)}\n def preload(self,p): pass\n"
+                    "Resolver(Tree())"], check=True, timeout=3)
+
+
+def test_unavailable_blob_is_not_an_empty_module(change, monkeypatch):
+    monkeypatch.setattr(code, "MAX_FILE_BYTES", 100)
+    result = change({"a.py": "def f(): pass", "app.py": "from a import f"},
+                    {"a.py": "# " + "x" * 100 + "\ndef f(): pass"})
+    assert not result.breaks and result.unreadable == ["a.py"]
+
+
+def test_revision_and_path_can_share_a_name(change):
+    change({"a.py": "x=1"}, {"a.py": "x=2"})
+    (change.repo / change.base).touch()
+    assert review_map.build(change.repo, change.base, change.head).files[0].status == "M"
+
+
+def test_binary_rename_with_edits(change):
+    data = "".join("record%04d\0\n" % i for i in range(200))
+    result = change({"a.bin": data}, {"a.bin": None, "b.bin": data + "another\0\n"})
+    assert result.files[0].status == "R"
+    assert not any("Moved without edits" in s for s in review_map.render(result, "en"))
+
+
+def test_link_example_filename_is_literal(change):
+    result = change({"p/a.py": "", "q/[link](url).ts": "export const x=1", "p/start.ts": ""},
+                    {"p/start.ts": "import '../q/[link](url).ts'"})
+    assert any("`[link](url).ts`" in row for row in review_map.render(result, "en"))
+
+
+def test_replacement_module_and_deleted_module_in_same_importer(change):
+    result = change({"keep.py": "V=1", "drop.py": "W=2", "app.py": "import keep, drop"},
+                    {"keep.py": None, "keep/__init__.py": "V=1", "drop.py": None})
+    assert result.lost == [("drop.py", ["app.py"])]
+
+
+def test_optional_deleted_module(change):
+    result = change({"a.py": "X=1", "app.py": "try:\n import a\nexcept ImportError:\n pass"}, {"a.py": None})
+    assert result.lost == []
+
+
+def test_stub_has_no_runtime_import_cycle(change):
+    result = change({"api.pyi": "X: int", "x.py": "import api"}, {"api.pyi": "import x\nX: int"})
+    assert result.cycles == []
+
+
+def test_first_link_from_root_is_per_directory(change):
+    result = change({"a.ts": "import './lib/one/x'", "b.ts": "", "lib/one/x.ts": "", "lib/two/y.ts": ""},
+                    {"b.ts": "import './lib/two/y'"})
+    assert [link[-1] for link in result.new_links] == [False]
+
+
+def test_generic_call_with_simple_type_arguments(change):
+    result = change({"a.ts": "export function f<T>(x:T) {}", "b.ts": "import {f} from './a'; f<string>('x')"},
+                    {"a.ts": "export function f<T>(x:T,y:T) {}"})
+    assert places(result) == [("f", ["b.ts:1"])]
+
+
+def test_union_and_separate_scope_receivers(change):
+    caller = ("from api import C\n"
+              "def one(item: C | Other): return item.f(1)\n"
+              "def two(obj: C): return obj\n"
+              "def three(obj: Other): return obj.f(1)\n")
+    assert not change({"api.py": "class C:\n def f(self,x): pass", "app.py": caller},
+                      {"api.py": "class C:\n def f(self,x,y): pass"}).breaks
+
+
+def test_conditional_import_is_not_a_barrel(change):
+    result = change({"api.py": "def f(x): pass", "bar.py": "def other():\n from api import f\nf = other",
+                     "app.py": "from bar import f\nf(1)"}, {"api.py": "def f(x,y): pass"})
+    assert not result.breaks
+
+
+def test_star_with_local_definition(change):
+    result = change({"a.py": "def f(x): pass", "bar.py": "from a import *\ndef f(x): pass",
+                     "app.py": "from bar import f\nf(1)"}, {"a.py": "def f(x,y): pass"})
+    assert not result.breaks
+
+
+def test_deleted_module_with_symlink_replacement(change):
+    # Build the second tree with a link in place of the original module.
+    change({"api.py": "X=1", "app.py": "import api"}, {"api.py": None, "other.py": "X=1"})
+    (change.repo / "api.py").symlink_to("other.py")
+    subprocess.run(["git", "-C", str(change.repo), "add", "api.py"], check=True)
+    tree = subprocess.check_output(["git", "-C", str(change.repo), "write-tree"], text=True).strip()
+    assert not review_map.build(change.repo, change.base, tree).breaks
+
+
+def test_changed_binary_line_count_is_unknown(change):
+    result = change({"a.py": "a\0b"}, {"a.py": "c\0d"})
+    row = next(s for s in review_map.render(result, "en") if "`a.py`" in s)
+    assert "+0 / −0" not in row
+
+
+def test_git_reads_disable_lazy_fetch(change, monkeypatch):
+    change({"a.py": ""}, {"a.py": "X=1"})
+    original = subprocess.run
+    def check(args, **kwargs):
+        if args[0] == "git":
+            assert kwargs.get("env", {}).get("GIT_ALLOW_PROTOCOL") == ""
+        return original(args, **kwargs)
+    monkeypatch.setattr(subprocess, "run", check)
+    review_packet.make_packet(change.repo, change.base, change.head, None)
+
+
+def test_batch_budget_applies_to_config_files(change, monkeypatch):
+    monkeypatch.setattr(code, "MAX_TOTAL_BYTES", 100)
+    result = change({"a.py": "", "package.json": " " * 110 + "{}"}, {"a.py": "x=1"})
+    assert result.links_note == "too_large"
+
+
+@pytest.mark.parametrize("body,caller", [
+    ("from functools import partial\nload=partial(print, 'log')", "from api import load\nload(1)"),
+    ("from typing import overload\n@overload\ndef load(x:int): ...\n"
+     "@overload\ndef load(x:str,y:int): ...\ndef load(*args): pass", "from api import load\nload(1)"),
+    ("from somewhere import *", "from api import load\nload(1)"),
+    ("from dataclasses import dataclass\n@dataclass\nclass load:\n x: int", "from api import load\nload(1)"),
+    ("from typing import NamedTuple\nclass load(NamedTuple):\n x: int", "from api import load\nload(1)"),
+    ("from enum import Enum\nclass load(Enum):\n X=1", "from api import load\nload(1)"),
+    ("class Handler:\n def __call__(self,x): pass\nload=Handler()", "from api import load\nload(1)"),
+])
+def test_dynamic_python_callables_are_left_alone(change, body, caller):
+    assert change({"api.py": "def load(x): pass", "app.py": caller}, {"api.py": body}).breaks == []
+
+
+@pytest.mark.parametrize("body", [
+    "export function f(x:number,y?:string) {}",
+    "export function f(x:number):number; export function f(x:number,y?:number){return x}",
+    "export function f(x:number) {} export namespace f { export const version=1 }",
+])
+def test_surviving_typescript_calls(change, body):
+    assert not change({"api.ts": "export function f(x:number) {}", "a.ts": "import {f} from './api'; f(1)"},
+                      {"api.ts": body}).breaks
+
+
+def test_default_before_required_parameter(change):
+    result = change({"api.ts": "export default function f(x=0) {}", "a.ts": "import f from './api'; f(1)"},
+                    {"api.ts": "export default function f(x=0,y:string) {}"})
+    assert places(result) == [("default", ["a.ts:1"])]
+
+
+def test_explicit_classmethod_call_keeps_bound_cls(change):
+    result = change({"api.py": "class C:\n @classmethod\n def make(cls,x): pass",
+                     "app.py": "from api import C\nC.make(1)"},
+                    {"api.py": "class C:\n @classmethod\n def make(cls,x,y): pass"})
+    assert places(result) == [("C.make", ["app.py:2"])]
+
+
+def test_plain_js_relational_expression_is_not_a_generic_call(change):
+    result = change({"api.js": "export function f(x) {}", "a.js": "import {f} from './api'; const ok = f < n > (1)"},
+                    {"api.js": "export function f(x,y) {}"})
+    assert not result.breaks
+
+
+def test_jsx_text_is_not_a_call(change):
+    result = change({"api.ts": "export function f(x) {}", "a.tsx": "import {f} from './api'; const page = <p>f(1)</p>"},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert not result.breaks
+
+
+def test_unreadable_js_does_not_erase_other_findings(change):
+    result = change({"a.ts": "export function f(x) {}", "b.ts": "import {f} from './a'; f(1)",
+                     "c.ts": "export {}"}, {"a.ts": "export function f(x,y) {}", "c.ts": "/*"})
+    assert places(result) == [("f", ["b.ts:1"])]
+    assert result.unreadable == ["c.ts"]
+
+
+def test_stub_change_with_runtime_module_sibling(change):
+    result = change({"api.py": "def f(x): pass", "api.pyi": "def f(x): ...", "a.py": "from api import f\nf(1)"},
+                    {"api.pyi": "def f(x,y): ..."})
+    assert not result.breaks
+
+
+def test_ambiguous_package_roots(change):
+    result = change({"root1/lib/__init__.py": "", "root1/lib/a.py": "def f(x): pass", "root2/lib/__init__.py": "",
+                     "root2/lib/a.py": "def f(x): pass", "app.py": "from lib.a import f\nf(1)"},
+                    {"root1/lib/a.py": "def f(x,y): pass"})
+    assert not result.breaks
+
+
+def test_namespace_package_persists_after_init_removed(change):
+    result = change({"lib/__init__.py": "", "lib/a.py": "X=1", "app.py": "import lib"}, {"lib/__init__.py": None})
+    assert not result.lost
+
+
+def test_reexport_local_override_in_js_barrel(change):
+    assert not change({"a.ts": "export function f(x) {}", "bar.ts": "export * from './a'; export function f(x) {}",
+                       "app.ts": "import {f} from './bar'; f(1)"}, {"a.ts": "export function f(x,y) {}"}).breaks
+
+
+def test_positional_only_with_same_named_extra_keyword(change):
+    result = change({"api.py": "def f(*args,**kwargs): pass", "app.py": "from api import f\nf(1,x=2)"},
+                    {"api.py": "def f(x,/,**kwargs): pass"})
+    assert not result.breaks
+
+
+def test_added_positional_only_argument_is_needed_despite_extra_keyword(change):
+    result = change({"api.py": "def f(**kwargs): pass", "app.py": "from api import f\nf(x=2)"},
+                    {"api.py": "def f(x,/,**kwargs): pass"})
+    assert places(result) == [("f", ["app.py:2"])]
+
+
+def test_local_import_can_still_be_removed(change):
+    result = change({"api.py": "def f(x): pass", "app.py": "def g():\n from api import f\n return f(1)"},
+                    {"api.py": "X=1"})
+    assert places(result) == [("f", ["app.py:2"])]
+
+
+def test_rename_has_one_row_in_packet(change, monkeypatch):
+    change({"old.py": "X=1"}, {"new.py": "X=1", "old.py": None})
+    monkeypatch.setattr(review_packet, "_MAX_OPEN_FILES", 0)
+    packet = review_packet.make_packet(change.repo, change.base, change.head, None, lang="en")
+    assert "All changed files: 1" in packet and "old.py" in packet and "new.py" in packet
+
+
+def test_unreadable_base_cannot_prove_cycle_is_new(change):
+    result = change({"a.py": "import b", "b.py": "import a\ndef broken(:"},
+                    {"b.py": "import a\ndef fixed(): pass"})
+    assert not result.cycles
+
+
+def test_import_rebound_by_another_module(change):
+    result = change({"a.py": "def f(x): pass", "b.py": "def f(x): pass",
+                     "app.py": "from a import f\nfrom b import f\nf(1)"},
+                    {"a.py": "def f(x,y): pass", "b.py": "def f(x,y): pass"})
+    # The name use cannot be assigned to both imports.
+    assert all(item.path == "b.py" for item in result.breaks)
+    assert len(result.breaks) <= 1
+
+
+def test_missing_keyword_previously_given_as_extra_positional(change):
+    result = change({"a.py": "def f(*args): pass", "app.py": "from a import f\nf(1)"},
+                    {"a.py": "def f(*args,x): pass"})
+    assert places(result) == [("f", ["app.py:2"])]
+
+
+def test_type_only_use_does_not_call_value(change):
+    result = change({"a.ts": "export function F(x:number) {}", "b.ts": "import type {F} from './a';\n"
+                     "declare function demo(F: typeof console.log): void;"},
+                    {"a.ts": "export function F(x:number,y:number) {}"})
+    assert not result.breaks
+
+
+def test_js_arguments_object_keeps_extra_arguments(change):
+    result = change({"api.js": "export function f(x) { return x }", "a.js": "import {f} from './api'; f(1)"},
+                    {"api.js": "export function f() { return arguments[0] }"})
+    assert not result.breaks
+
+
+def test_optional_then_required_does_not_become_optional_ts_type(change):
+    result = change({"api.ts": "export function f(x=1) {}", "a.ts": "import {f} from './api'; f()"},
+                    {"api.ts": "export function f(x=1,y: {prop?:string}) {}"})
+    assert places(result) == [("f", ["a.ts:1"])]
+
+
+def test_top_level_dynamic_import_does_not_claim_call_inside_function(change):
+    result = change({"a.js": "import './b'", "b.js": "export {}"}, {"b.js": "const a = import('./a')"})
+    assert not any("inside a function" in row for row in review_map.render(result, "en"))
+
+
+def test_large_cycle_search_has_a_work_budget(monkeypatch):
+    monkeypatch.setattr(review_map, "MAX_ROUTE_VISITS", 3, raising=False)
+    links = {str(i): {str((i+1) % 8)} for i in range(8)}
+    after = code.Links(runtime=links, load=links)
+    with pytest.raises(code.TooLarge):
+        review_map._compare_links(review_map.ReviewMap([]), code.Links(), after, {})
+
+
+def test_submodule_diff_ignores_local_display_preferences(change):
+    change({"a.py": "X=1"}, {"a.py": "X=2"})
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(change.repo), *args], text=True).strip()
+    git("update-index", "--add", "--cacheinfo", f"160000,{change.base},vendor")
+    tree = git("write-tree")
+    git("config", "diff.ignoreSubmodules", "all")
+    assert [(f.path, f.status) for f in review_map.changed_files(change.repo, change.head, tree)] == [("vendor", "A")]
+
+
+def test_binary_kind_total_preserves_unknown(change):
+    result = change({"a.bin": "a\0b"}, {"a.bin": "c\0d"})
+    assert "| Data and other | 1 | — |" in review_map.render(result, "en")
+
+
+def test_unreadable_added_source_is_named(change):
+    result = change({"app.py": ""}, {"broken.py": "def f(:"})
+    assert result.unreadable == ["broken.py"]
+
+
+def test_option_like_filename_and_hostile_default_are_literal(change):
+    path = "--name-status.py"
+    result = change({"a.py": "def f(x='old'): pass", "app.py": "from a import f\nf()"},
+                    {"a.py": "def f(y,x='`|<tag>'): pass", path: "raise RuntimeError('never import me')"})
+    assert places(result) == [("f", ["app.py:2"])]
+    row = next(s for s in review_map.render(result, "en") if "still the old way:" in s)
+    assert row.count("`") == 8 and "|" not in row
+    assert any(f.path == path and f.status == "A" for f in result.files)
+
+
+def test_commonjs_literal_requires_still_find_a_removed_file(change):
+    result = change({"api.js": "exports.x = 1", "a.js": "const api = require('./api')"}, {"api.js": None})
+    assert result.lost == [("api.js", ["a.js"])]
+
+
+def test_exported_call_in_js_object_is_valid_at_old_arity(change):
+    result = change({"api.js": "export function f(x,y) {}", "app.js": "import {f} from './api'; f(1,2)"},
+                    {"api.js": "export function f(x) {return x}"})
+    assert not result.breaks  # JavaScript permits redundant positional arguments.
+
+
+def test_inner_import_of_replaced_submodule_still_resolves(change):
+    result = change({"lib/__init__.py": "from .api import load", "lib/api.py": "def load(x): pass",
+                     "app.py": "def caller():\n from lib import load\n return load"},
+                    {"lib/__init__.py": "", "lib/load.py": "X=1"})
+    assert not result.breaks
+
+
+def test_graph_and_caller_agree_on_type_only_declaration_files(change):
+    result = change({"a.ts": "import type {X} from './b'; export interface A {}", "b.d.ts": "export interface X {}",
+                     "b.ts": "import './a'"}, {"b.d.ts": "import './a'; export interface X {}"})
+    assert not result.cycles
+
+
+def test_dynamic_conditional_rebinding(change):
+    result = change({"api.py": "def f(x): pass", "app.py": "from api import f\nf(1)"},
+                    {"api.py": "def f(x,y): pass\nif compatibility:\n f = fallback"})
+    assert not result.breaks
+
+
+def test_python_optional_import_fallback_with_module_attributes(change):
+    result = change({"api.py": "def f(x): pass", "app.py": "try:\n import api\nexcept ImportError:\n import fallback as api\napi.f(1)"},
+                    {"api.py": "def f(x,y): pass"})
+    assert not result.breaks
+
+
+def test_moving_the_old_link_does_not_erase_directory_history(change):
+    result = change({"p/old.ts": "import '../q/a'", "p/new.ts": "", "q/a.ts": "export {}"},
+                    {"p/old.ts": None, "other/old.ts": "import '../q/a'", "p/new.ts": "import '../q/a'; export {}"})
+    assert not any(link[:2] == ("p", "q") for link in result.new_links)
+
+
+def test_missing_git_blob_keeps_inventory_without_guessing_lines(change):
+    change({"a.py": "def f(): pass", "app.py": "from a import f"}, {"a.py": "def f(): return 1"})
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(change.repo), *args], text=True).strip()
+    missing = "1" * len(change.head)
+    git("update-index", "--info-only", "--cacheinfo", f"100644,{missing},a.py")
+    tree = git("write-tree", "--missing-ok")
+    result = review_map.build(change.repo, change.head, tree)
+    assert [(f.path, f.status, f.added) for f in result.files] == [("a.py", "M", None)]
+    assert not result.breaks
+    assert result.links_note == "failed" or result.unreadable == ["a.py"]
+
+
+def test_instance_receiver_rebound_in_another_scope(change):
+    result = change({"api.py": "class C:\n def f(self,x): pass",
+                     "app.py": "from api import C\na = C()\ndef g(a): return a.f(1)"},
+                    {"api.py": "class C:\n def f(self,x,y): pass"})
+    assert not result.breaks
+
+
+def test_star_reexport_does_not_assume_names_from_unresolved_star(change):
+    result = change({"api.py": "def f(x): pass", "app.py": "from bar import f\nf(1)",
+                     "bar.py": "from api import *\nfrom external import *"}, {"api.py": "def f(x,y): pass"})
+    assert not result.breaks
+
+
+def test_optional_import_guard_catches_broad_exception(change):
+    result = change({"api.py": "def f(x): pass", "app.py": "try:\n from api import f\nexcept Exception:\n pass"},
+                    {"api.py": "X=1"})
+    assert not result.breaks
+
+
+def test_shadowed_require_cannot_close_an_import_cycle(change):
+    result = change({"a.ts": "import './b'", "b.ts": "export {}"},
+                    {"b.ts": "export function load(require) { return require('./a') }"})
+    assert not result.cycles
+
+
+def test_ts_namespace_import_as_value_is_not_a_call_on_the_module(change):
+    result = change({"api.ts": "export function f(x) {}", "bar.ts": "export * as ns from './api'",
+                     "app.ts": "import {ns} from './bar'; ns.f(1)"}, {"api.ts": "export function f(x,y) {}"})
+    assert not result.lost
+
+
+def test_missing_target_of_js_import_has_symlink_alternative(change):
+    change({"api.ts": "export const x=1", "app.ts": "import './api'"},
+           {"api.ts": None, "real.ts": "export const x=2"})
+    (change.repo / "api.js").symlink_to("real.ts")
+    subprocess.run(["git", "-C", str(change.repo), "add", "api.js"], check=True)
+    tree = subprocess.check_output(["git", "-C", str(change.repo), "write-tree"], text=True).strip()
+    assert not review_map.build(change.repo, change.base, tree).lost
+
+
+def test_source_renamed_to_other_extension_still_checks_old_importers(change):
+    result = change({"api.py": "X=1", "app.py": "import api"}, {"api.py": None, "api.txt": "X=1"})
+    assert result.lost == [("api.py", ["app.py"])]
+
+
+def test_default_export_can_be_an_object_literal(change):
+    result = change({"api.ts": "export default function f(x) {}", "app.ts": "import value from './api'"},
+                    {"api.ts": "export default {run(x) {return x}}"})
+    assert not result.breaks
+
+
+def test_type_star_barrel_keeps_type_name(change):
+    result = change({"api.ts": "export interface T {}", "app.ts": "import type {T} from './api'",
+                     "other.ts": "export interface T {}"}, {"api.ts": "export type * from './other'"})
+    assert not result.breaks
+
+
+def test_local_changed_binary_remains_visible_in_reading_order(change):
+    body = "".join("record%04d\0\n" % i for i in range(200))
+    result = change({"a.go": body}, {"a.go": None, "b.go": body + "new\0\n"})
+    assert [r[0].path for r in result.order] == ["b.go"]
+
+
+def test_projected_importer_count_agrees_with_removed_module(change):
+    result = change({"api.py": "X=1", "app.py": "import api"}, {"api.py": None})
+    assert result.lost == [("api.py", ["app.py"])]
+    assert "| `api.py` (deleted, left places behind) | +0 / −1 | 1 |" in "\n".join(review_map.render(result, "en"))
+
+
+def test_missing_blob_during_rename_detection_keeps_paths(change):
+    change({"a.py": "X=1"}, {"a.py": "X=2"})
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(change.repo), *args], text=True).strip()
+    git("update-index", "--force-remove", "a.py")
+    git("update-index", "--add", "--info-only", "--cacheinfo", f"100644,{'1' * len(change.head)},b.py")
+    tree = git("write-tree", "--missing-ok")
+    result = review_map.build(change.repo, change.head, tree)
+    assert {f.path for f in result.files} == {"a.py", "b.py"}
+
+
+def test_a_picture_does_not_hide_the_line_count_of_its_group(change):
+    result = change({"a.py": "X = 1\n"}, {"data.json": "{}\n", "logo.png": "\0\0"})
+    assert "| Данные и прочее | 2 | +1 / −0 (без двоичных: 1) |" in review_map.render(result, "ru")
+
+
+def test_a_main_guard_does_not_hide_a_removed_name(change):
+    guard = "\n\nif __name__ == '__main__':\n    print(1)\n"
+    result = change({"lib/core.py": "def load(path):\n    return path\n" + guard, "app.py": APP},
+                    {"lib/core.py": "def fetch(path):\n    return path\n" + guard})
+    assert places(result) == [("load", ["app.py:1"])]
+
+
+def test_a_name_still_bound_in_a_branch_is_not_removed(change):
+    result = change({"lib/core.py": "def load(path):\n    return path\n", "app.py": APP},
+                    {"lib/core.py": "try:\n    from fast import load\nexcept ImportError:\n    load = None\n"})
+    assert result.breaks == []

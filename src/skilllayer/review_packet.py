@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import review_map
+from ._code_links import git_env
 from .gate import check_receipt
 
 _CHECK_NAME = re.compile(r"[A-Za-z0-9_:-]{1,80}")
@@ -125,7 +126,7 @@ _CHECK_REASONS = {
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=git_env()).strip()
 
 
 def _code(text: str) -> str:
@@ -151,20 +152,25 @@ def _load_gate(path: Path, head_sha: str, merge_base: str, key: bytes | None) ->
 def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
                 verify_path: Path | None = None, *, lang: str = "ru", key: bytes | None = None) -> str:
     text = _RU if lang == "ru" else _EN
-    base_sha = _git(repo, "rev-parse", "--verify", base + "^{commit}")
-    head_sha = _git(repo, "rev-parse", "--verify", head + "^{commit}")
+    base_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
+    head_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", head + "^{commit}")
     merge_base = _git(repo, "merge-base", base_sha, head_sha)
-    names = _git(repo, "diff", "--name-status", "--no-renames", merge_base, head_sha)
+    change = review_map.build(repo, merge_base, head_sha)
     lines = [text["title"], "", text["changed"], "",
              f"- {text['base']}: `{base_sha}`", f"- {text['head']}: `{head_sha}`",
              f"- {text['merge_base']}: `{merge_base}`"]
-    files = [f"  - `{_code(line)}`" for line in names.splitlines()]
+    files = []
+    for item in change.files:
+        path = review_map._safe(item.path, limit=None)
+        if item.old_path != item.path:
+            path = f"{review_map._safe(item.old_path, limit=None)} → {path}"
+        files.append(f"  - `{item.status}\t{path}`")
     if len(files) > _MAX_OPEN_FILES:
         lines += ["", f"<details><summary>{text['all_files'].format(n=len(files))}</summary>", "", *files, "", "</details>"]
     else:
         lines += [text["files"], "", *(files or [text["no_changes"]])]
     if files:
-        lines += ["", *review_map.render(review_map.build(repo, merge_base, head_sha), lang)]
+        lines += ["", *review_map.render(change, lang)]
     lines += ["", text["meaning"], "", text["checks"], ""]
 
     receipt, refused, signed = (None, "no_receipt", False)
