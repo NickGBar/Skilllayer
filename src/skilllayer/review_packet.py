@@ -1,6 +1,6 @@
 """Review packet: a local Markdown summary for the person who reviews a change set.
 
-It states what changed (from git) and which checks ran (from a gate receipt that matches the
+It states what changed (from git, with a map of the change) and which checks ran (from a gate receipt that matches the
 change), and never more than that: no merge decision, no claim about correctness. Without a
 matching receipt it says the checks are not confirmed. A verify receipt is shown as context
 only, because it cannot prove which working tree was checked.
@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from . import review_map
 from .gate import check_receipt
 
 _CHECK_NAME = re.compile(r"[A-Za-z0-9_:-]{1,80}")
@@ -35,6 +36,7 @@ _RU = {
         "inconclusive": "результат неясен",
     },
     "files": "- Изменённые файлы (статус Git):",
+    "all_files": "Все изменённые файлы: {n}",
     "no_changes": "  - Нет изменений.",
     "meaning": "Смысл изменений и бизнес-корректность не определялись; для подробностей смотрите diff.",
     "checks": "## Какие проверки выполнены",
@@ -77,6 +79,7 @@ _EN = {
     "merge_base": "Merge base",
     "statuses": {},
     "files": "- Changed files (git status):",
+    "all_files": "All changed files: {n}",
     "no_changes": "  - No changes.",
     "meaning": "The meaning of the change and its business correctness were not assessed; see the diff for details.",
     "checks": "## Which checks ran",
@@ -110,6 +113,8 @@ _EN = {
         "- Decide on the remaining risk and on merging yourself.",
     ],
 }
+
+_MAX_OPEN_FILES = 30  # a longer list is folded: the map above it is easier to start from
 
 _CHECK_REASONS = {
     "no_integrity_block": "bad_digest",
@@ -152,9 +157,14 @@ def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
     names = _git(repo, "diff", "--name-status", "--no-renames", merge_base, head_sha)
     lines = [text["title"], "", text["changed"], "",
              f"- {text['base']}: `{base_sha}`", f"- {text['head']}: `{head_sha}`",
-             f"- {text['merge_base']}: `{merge_base}`",
-             text["files"], ""]
-    lines += [f"  - `{_code(line)}`" for line in names.splitlines()] if names else [text["no_changes"]]
+             f"- {text['merge_base']}: `{merge_base}`"]
+    files = [f"  - `{_code(line)}`" for line in names.splitlines()]
+    if len(files) > _MAX_OPEN_FILES:
+        lines += ["", f"<details><summary>{text['all_files'].format(n=len(files))}</summary>", "", *files, "", "</details>"]
+    else:
+        lines += [text["files"], "", *(files or [text["no_changes"]])]
+    if files:
+        lines += ["", *review_map.render(review_map.build(repo, merge_base, head_sha), lang)]
     lines += ["", text["meaning"], "", text["checks"], ""]
 
     receipt, refused, signed = (None, "no_receipt", False)

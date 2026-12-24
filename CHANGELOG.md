@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `skilllayer review-packet` now carries a map of the change: sizes per kind of file, which files to
+  read first, places outside the change that still use what it changed (a removed function, a moved
+  file, a call whose arguments no longer fit), new import cycles and new dependencies between
+  directories. Python, JavaScript and TypeScript; counted from git and imports, nothing is executed.
+  A list of more than 30 changed files is folded.
+
 ## 0.4.2 — 2026-12-20
 
 Fixes found by walking the Russian pilot guide step by step as a new client, offline.
