@@ -1,4 +1,4 @@
-"""Import links and public interfaces of Python and JavaScript/TypeScript files, read from git.
+"""Import links and public interfaces of Python, JavaScript, TypeScript and Rust files, read from git.
 
 Nothing is executed or imported: Python goes through ``ast``, JavaScript through the small reader
 in ``_js_test_integrity``. What cannot be resolved (a third-party package, a computed import, an
@@ -11,11 +11,15 @@ import json
 import os
 import re
 import subprocess
+from typing import TYPE_CHECKING
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ._js_test_integrity import JS_SUFFIXES, Unreadable, _module_file, bracket_pairs, tokenize
+
+if TYPE_CHECKING:
+    from . import _rust_links
 
 PY_SUFFIXES = (".py", ".pyi")
 MAX_FILE_BYTES = 1_000_000
@@ -53,6 +57,7 @@ class Tree:
             else:
                 self.opaque.add(path)
         self._text: dict[str, str] = {}
+        self.rust_syntax: dict = {}  # token count and parsed module body per blob
         self._specs: dict[tuple[str, bool], list | None] = {}
 
     def __contains__(self, path: str) -> bool:
@@ -89,6 +94,7 @@ class Tree:
     def share(self, other: "Tree") -> None:
         """Use the other tree's cache: most blobs are the same in base and head."""
         self._text, self._specs = other._text, other._specs
+        self.rust_syntax = other.rust_syntax
 
     def specs(self, path: str) -> list | None:
         """Imports as written in the file; None if it cannot be read. Kept per blob: base and head share most."""
@@ -222,6 +228,8 @@ class Links:
     resolved: dict[str, dict[tuple, set[str]]] = field(default_factory=dict)
     unreadable: set[str] = field(default_factory=set)
 
+    rust: _rust_links.Index | None = None
+
     def importers(self) -> dict[str, set[str]]:
         back: dict[str, set[str]] = {}
         for source, targets in self.all.items():
@@ -231,7 +239,7 @@ class Links:
 
 
 def is_source(path: str) -> bool:
-    return path.endswith(PY_SUFFIXES + JS_SUFFIXES)
+    return path.endswith(PY_SUFFIXES + JS_SUFFIXES + (".rs",))
 
 
 class Resolver:
@@ -327,7 +335,7 @@ class Resolver:
 
 
 def read_links(tree: Tree, paths=None, resolver: Resolver | None = None) -> Links:
-    """Links of ``paths`` (default: every Python and JavaScript file of the commit)."""
+    """Links of ``paths`` (default: every supported source file of the commit)."""
     paths = [p for p in (tree.blobs if paths is None else paths) if p in tree and is_source(p)
              and "node_modules/" not in p]
     if len(paths) > MAX_FILES or sum(tree.blobs[p][1] for p in paths) > MAX_TOTAL_BYTES:
@@ -335,7 +343,13 @@ def read_links(tree: Tree, paths=None, resolver: Resolver | None = None) -> Link
     resolver = resolver or Resolver(tree)
     tree.preload(paths)
     links = Links()
+    rust = [p for p in paths if p.endswith(".rs")]
+    if rust:
+        from . import _rust_links
+        links.rust = _rust_links.Index(tree, rust, links)
     for path in paths:
+        if path.endswith(".rs"):
+            continue
         specs = tree.specs(path)
         every: set[str] = set()
         runtime: set[str] = set()

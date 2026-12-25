@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from . import _change_parts, _code_links as code, _test_reach
+from . import _change_parts, _code_links as code, _rust_links, _test_reach
 from .verify import is_test_path
 
 KINDS = ("code", "tests", "config", "docs", "data", "generated")
@@ -200,6 +200,8 @@ def _compare_links(result: ReviewMap, before: code.Links, after: code.Links, ren
     old_knots, knots = _knots(old_graph), _knots(after.runtime)
     groups: dict[int, list[tuple[str, str]]] = {}
     for a, b in fresh:
+        if a.endswith(".rs"):
+            continue
         same = a in knots and knots[a] == knots.get(b)
         if same and not (a in old_knots and old_knots[a] == old_knots.get(b)):  # the two were not in one knot before
             groups.setdefault(knots[a], []).append((a, b))
@@ -246,6 +248,8 @@ def _lost_imports(result: ReviewMap, before: code.Links, after: code.Links, head
     for item in result.files:
         if item.status not in "DR" or item.old_path in head or not code.is_source(item.old_path):
             continue
+        if item.old_path.endswith(".rs"):
+            continue  # Rust compares the missing module component across both trees.
         old = PurePosixPath(item.old_path)
         package = old.parent if old.stem == "__init__" else old.with_suffix("")
         if old.suffix in code.PY_SUFFIXES and str(package) in directories:
@@ -262,6 +266,8 @@ def _interfaces(result: ReviewMap, base: code.Tree, head: code.Tree, uses: code.
     touched = {f.path for f in result.files}
     for item in result.files:
         if item.kind not in {"code", "tests"} or item.status in "AD" or not code.is_source(item.old_path):
+            continue
+        if item.old_path.endswith(".rs") or item.path.endswith(".rs"):
             continue
         python = item.old_path.endswith(code.PY_SUFFIXES)
         old_text, new_text = base.text(item.old_path), head.text(item.path)
@@ -298,7 +304,9 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
     sources = [f for f in result.files if f.kind == "code"]
     result.other_code = sum(not code.is_source(f.path) for f in sources)
     importers: dict[str, set[str]] = {}
-    if any(code.is_source(f.path) or code.is_source(f.old_path) for f in result.files):
+    rust_tests = {}
+    source_changed = any(code.is_source(f.path) or code.is_source(f.old_path) for f in result.files)
+    if source_changed or any(PurePosixPath(p).name == "Cargo.toml" for f in result.files for p in (f.path, f.old_path)):
         try:
             old_tree, new_tree = code.Tree(repo, base), code.Tree(repo, head)
             new_tree.share(old_tree)
@@ -306,9 +314,17 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
             before, after = code.read_links(old_tree), code.read_links(new_tree, resolver=resolver)
             result.unreadable = sorted({f.path for f in result.files
                                         if f.path in after.unreadable or f.old_path in before.unreadable})
+            if not source_changed and not (before.rust or after.rust):
+                result.links_note = "no_source"
             importers = after.importers()
             _lost_imports(result, before, after, new_tree)
             _compare_links(result, before, after, {f.old_path: f.path for f in result.files if f.status == "R"})
+            if after.rust:
+                rust_tests = after.rust.tests
+                if before.rust:
+                    breaks, lost = _rust_links.compare(before.rust, after.rust, result.files)
+                    result.breaks.extend(Break(*row) for row in breaks)
+                    result.lost.extend(lost)
             _interfaces(result, old_tree, new_tree, code.Uses(new_tree, resolver), importers)
             result.parts = _change_parts.find(result.files, before, after)
             result.unreached = _test_reach.find(result.files, new_tree, after)
@@ -318,6 +334,7 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
             result.links_note = "failed"
     else:
         result.links_note = "no_source"
+    touched = {f.path for f in result.files}
     tests = {f.path for f in result.files if is_test_path(f.path)}
     lost_users = {path: set(users) for path, users in result.lost}
     broken = dict.fromkeys(lost_users, 1)
@@ -328,7 +345,8 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
             continue
         used_by = importers.get(item.path, set()) | lost_users.get(item.old_path, set())
         users = {u for u in used_by if not is_test_path(u)}
-        result.order.append((item, len(users), sorted(used_by & tests), broken.get(item.path, 0)))
+        inline_tests = rust_tests.get(item.path, set()) & touched
+        result.order.append((item, len(users), sorted((used_by & tests) | inline_tests), broken.get(item.path, 0)))
     result.order.sort(key=lambda row: (-min(row[3], 1), -(row[0].lines * (1 + row[1])), row[0].path))
     return result
 
@@ -355,10 +373,10 @@ _RU = {
     "cycle": "Новый цикл импортов: {route}", "knot": " (всего в клубке файлов: {n})", "lazy": ", замыкается импортом внутри функции",
     "link": "{a} теперь зависит от `{b}` ({x} → {y})", "first": ", первая такая связь между `{a}` и `{b}`",
     "many": "`{a}` (каталогов: {n})", "root": "корень",
-    "none": "В коде на Python, JavaScript и TypeScript забытых мест, новых циклов и новых связей между каталогами не найдено.",
+    "none": "В коде на Python, JavaScript, TypeScript и Rust забытых мест, новых циклов и новых связей между каталогами не найдено.",
     "limits": {"too_large": "Связи в коде не считались: проект слишком большой.",
                "failed": "Связи в коде посчитать не удалось.",
-               "no_source": "Связи в коде не считались: в изменении нет файлов Python, JavaScript или TypeScript."},
+               "no_source": "Связи в коде не считались: в изменении нет файлов Python, JavaScript, TypeScript или Rust."},
     "other": "Файлов кода на других языках: {n}. Для них связи не считаются.",
     "unreadable": "Не удалось разобрать: {files}.",
 }
@@ -383,10 +401,10 @@ _EN = {
     "cycle": "New import cycle: {route}", "knot": " (files in the knot: {n})", "lazy": ", closed by an import inside a function",
     "link": "{a} now depends on `{b}` ({x} → {y})", "first": ", the first such link between `{a}` and `{b}`",
     "many": "`{a}` ({n} directories)", "root": "root",
-    "none": "In the Python, JavaScript and TypeScript code, no places left behind, new cycles or new links between directories were found.",
+    "none": "In the Python, JavaScript, TypeScript and Rust code, no places left behind, new cycles or new links between directories were found.",
     "limits": {"too_large": "Code links were not computed: the project is too large.",
                "failed": "Code links could not be computed.",
-               "no_source": "Code links were not computed: the change has no Python, JavaScript or TypeScript files."},
+               "no_source": "Code links were not computed: the change has no Python, JavaScript, TypeScript or Rust files."},
     "other": "Code files in other languages: {n}. Their links are not computed.",
     "unreadable": "Could not be parsed: {files}.",
 }

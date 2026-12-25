@@ -1,0 +1,400 @@
+"""Synthetic Rust snapshots. The only subprocess that reads them is Git."""
+import pytest
+
+from skilllayer import review_map
+from skilllayer import _rust_links as rust
+from test_review_map import change, places
+
+
+PACKAGE = '[package]\nname = "sample-lib"\nedition = "2021"\n'
+API = "src/api.rs"
+
+
+def project(api, caller, root="pub mod api; mod client;"):
+    return {"Cargo.toml": PACKAGE, "src/lib.rs": root, API: api, "src/client.rs": caller}
+
+
+def test_calls_and_aliases_through_pub_use(change):
+    before = project("pub fn send(x: i32) {}", "use crate::deliver as go;\nfn run(){ go(3); }",
+                     "pub mod api; pub use self::api::send as deliver; mod client;")
+    before["src/main.rs"] = "fn main() { sample_lib::api::send(1); }"
+    result = change(before, {API: "pub fn send(x: i32, y: i32) {}"})
+    assert places(result) == [("send", ["src/client.rs:2", "src/main.rs:1"])]
+    assert not result.links_note
+
+
+@pytest.mark.parametrize("decl,name", [
+    ("pub(crate) fn f() {}", "f"), ("pub struct X;", "X"), ("pub enum E { A }", "E"),
+    ("pub trait T {}", "T"), ("pub const N: i32 = 3;", "N"), ("pub static mut S: i32 = 1;", "S"),
+    ("pub type A = i32;", "A"),
+])
+def test_removal_named_by_an_import(change, decl, name):
+    result = change(project(decl, f"use crate::api::{{{name} as Imported}};"), {API: ""})
+    assert places(result) == [(name, ["src/client.rs:1"])]
+
+
+def test_macro_export_at_crate_root(change):
+    result = change(project("#[macro_export] macro_rules! ping { () => {} }",
+                            "fn run() { crate::ping!(); }"), {API: ""})
+    # A macro defined inside a module is exported at the crate root.
+    assert places(result) == [("ping", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("replacement", [
+    '#[cfg(feature="one")] pub fn f() {}', 'include!(concat!(env!("OUT_DIR"), "/api.rs"));',
+    'generate_items!();', 'pub use third_party::*;', 'pub use crate::new::fresh as f;',
+    'use crate::new::fresh as f;', "pub const f: fn() = || {};",
+    '#[cfg_attr(feature="api", make_api)] pub struct Factory;',
+])
+def test_open_or_surviving_name(change, replacement):
+    before = project("pub fn f() {}", "use crate::api::f; fn g(){ f(); }",
+                     "pub mod api; mod client; mod new {pub fn fresh(){}}")
+    assert not change(before, {API: replacement}).breaks
+
+
+@pytest.mark.parametrize("caller", [
+    "use crate::api::*; fn run(){ f(1); }",
+    "use crate::api::f; fn run(f: fn(i32)){ f(1); }",
+    "use crate::api::f; fn run(){ let f = |_: i32| {}; f(1); }",
+    "use crate::api::f; fn run(){ let _ = |f: fn(i32)| f(1); }",
+    "use crate::api::f; fn run(x: X){ x.f(1); }",
+    "use crate::api::f; fn run(){ println!(\"{}\", f(1)); }",
+    "/// crate::api::f(1);\n/* /* hi */ crate::api::f(1); */ fn run(){}",
+    'fn run(){ let s = br###"crate::api::f(1)"###; let c = \'}\'; }',
+    "trait T { fn f(x: i32); } fn run<X:T>() { X::f(1); }",
+    "fn run(){ crate::api::f(1, 2, 3); }",
+])
+def test_no_proven_bad_call(change, caller):
+    assert not change(project("pub fn f(x:i32) {}", caller), {API: "pub fn f(x:i32, y:i32) {}"}).breaks
+
+
+def test_turbofish_closure_struct_and_lifetime(change):
+    caller = """fn run<'a>(s: &'a str) {
+        crate::api::r#try::<Result<i32, E>, _>(|x, y| (x,y), S { a: 1, b: 2 }, g::<A,B>());
+    }"""
+    result = change(project("pub fn r#try<A,B>(x:A, y:B, z:Z) {}", caller),
+                    {API: "pub fn r#try<A,B>(x:A, y:B) {}"})
+    assert places(result) == [("try", ["src/client.rs:2"])]
+
+
+def test_cfg_arity_alternatives(change):
+    result = change(project("pub fn f(x:i32) {}", "fn run(){ crate::api::f(1); }"),
+                    {API: '#[cfg(a)] pub fn f() {} #[cfg(not(a))] pub fn f(x:i32) {}'})
+    assert not result.breaks
+
+
+def test_proven_inherent_method(change):
+    caller = "use crate::api::Client; fn g(){ Client::open(1); }"
+    decl = "pub struct Client; impl Client { pub fn open(x:i32) {} }"
+    result = change(project(decl, caller), {API: decl.replace("x:i32", "")})
+    assert places(result) == [("Client::open", ["src/client.rs:1"])]
+
+
+def test_module_files_tests_directories_but_no_cycle(change):
+    before = {
+        "Cargo.toml": PACKAGE, "src/lib.rs": 'pub mod left; pub mod right;',
+        "src/left/mod.rs": 'pub mod part;', "src/left/part.rs": 'pub fn first(){}',
+        "src/right.rs": '#[path="right/entry.rs"] pub mod inner;',
+        "src/right/entry.rs": 'pub fn second(){}',
+        "tests/cases.rs": 'use sample_lib::left::part::first;',
+    }
+    result = change(before, {"src/left/part.rs": 'use super::super::right::inner::second; pub fn first(){}',
+                             "src/right/entry.rs": 'use crate::left::part::first; pub fn second(){}',
+                             "tests/cases.rs": before["tests/cases.rs"] + '\n#[test] fn case(){ first(); }'})
+    assert not result.cycles
+    assert {row[:2] for row in result.new_links} >= {("src/left", "src/right"), ("src/right", "src/left")}
+    row = next(r for r in result.order if r[0].path == "src/left/part.rs")
+    assert row[1:3] == (2, ["tests/cases.rs"])
+
+
+def test_same_file_test_is_counted_once(change):
+    before = project("pub fn f(){}", "")
+    result = change(before, {API: before[API] + '\n#[cfg(test)] mod tests {use super::*; #[test] fn test_f(){ f(); }}'})
+    assert result.order[0][1:3] == (1, [API])
+
+
+@pytest.mark.parametrize("target", ["tests/case.rs", "examples/demo.rs", "benches/speed.rs", "src/bin/tool/main.rs"])
+def test_path_dependencies_from_cargo_targets(change, target):
+    before = {
+        "Cargo.toml": '[workspace]\nmembers=["tool","wire"]\n[workspace.dependencies]\n'
+                      'alias={package="wire-kit",path="wire"}',
+        "wire/Cargo.toml": '[package]\nname="wire-kit"\nedition="2018"\n[lib]\nname="transport"\npath="lib/base.rs"',
+        "wire/lib/base.rs": 'pub mod inner;', "wire/lib/inner.rs": "pub fn send(x:i32){}",
+        "tool/Cargo.toml": PACKAGE+'[dependencies]\nalias.workspace=true',
+        "tool/"+target: 'use alias::inner::send;\nfn run(){send(3);}',
+    }
+    result = change(before, {"wire/lib/inner.rs": "pub fn send(){}"})
+    assert places(result) == [("send", ["tool/"+target+":2"])]
+
+
+def test_plain_dependency_uses_lib_name(change):
+    before = {"a/Cargo.toml": PACKAGE, "a/src/lib.rs": 'pub fn run(){}',
+              "b/Cargo.toml": PACKAGE.replace("sample-lib", "b")+'[dependencies]\nsample-lib={path="../a"}',
+              "b/src/main.rs": 'fn main(){ sample_lib::run(); }'}
+    assert places(change(before, {"a/src/lib.rs": ""})) == [("run", ["b/src/main.rs:1"])]
+
+
+def test_moved_file_decl_and_import_and_replacement(change):
+    before = project("pub fn f() {}", "use crate::api::f;")
+    result = change(before, {API: None, "src/relocated.rs": before[API]})
+    assert result.lost == [(API, ["src/client.rs", "src/lib.rs"])]
+
+
+def test_moved_file_replacement_mod_rs(change):
+    before = project("pub fn f() {}", "use crate::api::f;")
+    result = change(before, {API: None, "src/api/mod.rs": before[API]})
+    assert not result.lost
+
+
+def test_rust_2015_use_paths_begin_at_root(change):
+    before = project("pub fn f() {}", "use api::f; fn g(){ f(); }")
+    before["Cargo.toml"] = PACKAGE.replace("2021", "2015")
+    assert places(change(before, {API: "pub fn f(x:i32) {}"})) == [("f", ["src/client.rs:1"])]
+
+
+def test_malformed_source_unknown(change):
+    result = change(project("pub fn f() {}", "use crate::api::f;"), {API: '/* unterminated'})
+    assert not result.breaks and result.unreadable == [API]
+
+
+def test_token_budget(monkeypatch, change):
+    monkeypatch.setattr(rust, "MAX_TOKENS", 4)
+    result = change(project("pub fn f() {}", ""), {API: ""})
+    assert result.links_note == "too_large"
+
+
+def test_local_import_and_module_alias_calls(change):
+    caller = """use crate::api as backend;
+fn first(){ use crate::api::f as inner; inner(0); }
+fn second(){ backend::f(0); }"""
+    result = change(project("pub fn f(x:i32) {}", caller), {API: "pub fn f() {}"})
+    assert places(result) == [("f", ["src/client.rs:2"])]
+
+
+def test_shadowed_block_or_glob_cannot_claim_alias_calls(change):
+    caller = """use crate::api::f;
+fn first(){ {use crate::alt::*; f(0);} }
+fn second(){ {use crate::alt::f;} let f = |_:i32| {}; f(0); }"""
+    before = project("pub fn f(x:i32) {}", caller, "mod api; mod client; mod alt {pub fn f(x:i32){}}")
+    assert not change(before, {API: "pub fn f() {}"}).breaks
+
+
+@pytest.mark.parametrize("caller", [
+    "fn run(){ macro_rules! sample { () => {crate::api::f(1)} } }",
+    "fn run(){ mod nested {mod api {pub fn f(x:i32){}} pub fn g(){self::api::f(1);} } }",
+    "fn g<T>(){crate::api::f(<T as Trait<A,B>>::value());}",
+])
+def test_ignore_generated_tokens_and_unknown_argument_counts(change, caller):
+    arity = "x:i32, y:i32" if "<T as Trait" in caller else "x:i32"
+    before = project(f"pub fn f({arity}) {{}}", caller)
+    assert not change(before, {API: "pub fn f() {}"}).breaks
+
+
+@pytest.mark.parametrize("new", [
+    "#[derive(CreateApi)] pub struct Output;",
+    "pub enum E { f } pub use self::E::f;",
+    "pub struct f {} pub fn f(){}",
+])
+def test_derive_variant_and_overlapping_namespaces(change, new):
+    before = project("pub fn f(){}", "use crate::api::f;")
+    assert not change(before, {API: new}).breaks
+
+
+def test_same_name_in_both_namespaces_and_cfg_impl(change):
+    decl = "pub struct F { pub x:i32 } pub fn F(x:i32){}"
+    before = project(decl, "use crate::api::F; type Local = F;")
+    assert not change(before, {API: "pub struct F { pub x:i32 }"}).breaks
+
+
+def test_renamed_declaration_still_has_old_use(change):
+    before = project("pub fn f() {}", "use crate::api::f;")
+    result = change(before, {API: None, "src/moved.rs": before[API], "src/lib.rs": "mod moved; mod client;"})
+    assert result.lost == [(API, ["src/client.rs"])]
+
+
+def test_reexport_now_points_at_another_module(change):
+    before = project("pub fn f(x:i32){}", "use crate::f; fn g(){ f(0); }",
+                     "mod api; pub use crate::api::f; mod client; mod alt {pub fn f(x:i32){}}")
+    result = change(before, {API: "", "src/lib.rs": before["src/lib.rs"].replace("crate::api", "crate::alt")})
+    assert not result.breaks
+
+
+def test_cfg_modules_cannot_pick_a_file(change):
+    before = project("pub fn f(x:i32){}", "use crate::api::f; fn g(){ f(0); }",
+                     '#[cfg(a)] mod api; #[cfg(not(a))] #[path="other.rs"] mod api; mod client;')
+    before["src/other.rs"] = before[API]
+    assert not change(before, {API: "pub fn f(){}"}).breaks
+
+
+def test_path_from_a_non_mod_rs_and_nested_inline_module(change):
+    before = project("pub mod inner { #[path = r#\"source.rs\"#] pub mod data; }",
+                     "use crate::api::inner::data::N;")
+    target = "src/api/inner/source.rs"
+    before[target] = "pub const N:i32 = 8;"
+    result = change(before, {target: ""})
+    assert places(result) == [("N", ["src/client.rs:1"])]
+
+
+def test_changed_cargo_manifest_can_create_directory_link(change):
+    before = {"a/Cargo.toml": PACKAGE+'[lib]\nname="wire"', "a/src/lib.rs": "pub fn run(){}",
+              "b/Cargo.toml": PACKAGE.replace("sample-lib", "b"), "b/src/lib.rs": "use wire::run;"}
+    result = change(before, {"b/Cargo.toml": before["b/Cargo.toml"]+'[dependencies]\nsample-lib={path="../a"}'})
+    assert [link[:2] for link in result.new_links] == [("b/src", "a/src")]
+
+
+def test_edition_2015_external_alias_needs_extern_crate(change):
+    before = {"a/Cargo.toml": PACKAGE, "a/src/lib.rs": "pub fn f(x:i32){}",
+              "b/Cargo.toml": '[package]\nname="b"\n[dependencies]\nsample-lib={path="../a"}',
+              "b/src/lib.rs": "extern crate sample_lib as kit; mod client;",
+              "b/src/client.rs": "use kit::f; fn run(){ f(0); }",
+              "b/src/main.rs": "fn main(){ sample_lib::f(0); }"}
+    result = change(before, {"a/src/lib.rs": "pub fn f(){}"})
+    assert places(result) == [("f", ["b/src/client.rs:1"])]
+
+
+def test_unexpanded_macro_inside_externally_sourced_module(change):
+    before = project("pub struct X;", "use crate::api::X;")
+    result = change(before, {API: 'include!(concat!(env!("OUT_DIR"), "/types.rs"));',
+                             "build.rs": 'fn main(){ panic!("must never execute"); }'})
+    assert not result.breaks
+
+
+def test_crate_root_without_a_manifest(change):
+    result = change({"lib.rs": "mod api; mod user;", "api.rs": "pub fn f(){}",
+                     "user.rs": "use crate::api::f;"}, {"api.rs": ""})
+    assert places(result) == [("f", ["user.rs:1"])]
+
+
+def test_named_parameters_and_paths_stay_inside_markdown_cells(change):
+    path = "src/a|`x.rs"
+    result = change({"Cargo.toml": PACKAGE, "src/lib.rs": '#[path="a|`x.rs"] mod api; mod client;',
+                     path: "pub fn f(){}", "src/client.rs": "use crate::api::f;"},
+                    {path: "pub fn new_name(){}"})
+    row = next(row for row in review_map.render(result, "en") if "still the old way" in row)
+    assert "a¦'x.rs" in row and "|" not in row
+
+
+def test_imports_link_the_facade_and_the_definition(change):
+    before = project("pub struct Data;", "use crate::facade::Data;",
+                     "mod api; mod client; pub mod facade;")
+    before["src/facade.rs"] = "pub use crate::api::Data;"
+    result = change(before, {"src/facade.rs": "pub use crate::api::Data;\n// docs"})
+    assert result.order[0][1] == 2
+
+
+def test_unknown_variant_still_links_its_module(change):
+    before = project("pub enum E { A }", "use crate::api::E::A;")
+    result = change(before, {API: "pub enum E { A, B }"})
+    assert result.order[0][1] == 2
+    assert not result.breaks
+
+
+def test_cfg_impl_in_a_second_file_can_still_fit(change):
+    first = "pub struct X; #[cfg(a)] impl X { pub fn f(x:i32){} }"
+    before = project(first, "use crate::api::X; fn main(){ X::f(0); }",
+                     "mod api; mod client; mod alt;")
+    before["src/alt.rs"] = "use crate::api::X; #[cfg(not(a))] impl X {pub fn f(x:i32){}}"
+    assert not change(before, {API: first.replace("x:i32", "")}).breaks
+
+
+def test_trait_default_and_implementation_as_callers(change):
+    caller = """trait Run { fn default_run() {crate::api::f(1);} }
+impl Run for Local { fn default_run(){ crate::api::f(1); } }"""
+    before = project("pub fn f(x:i32){}", caller)
+    result = change(before, {API: "pub fn f(){}"})
+    assert places(result) == [("f", ["src/client.rs:1"])]
+
+
+def test_unrelated_trait_impl_preserves_proven_inherent_method(change):
+    decl = "pub struct X; impl X {pub fn new(x:i32){} } impl Default for X {fn default()->Self{X}}"
+    before = project(decl, "use crate::api::X; fn g(){ X::new(1); }")
+    assert places(change(before, {API: decl.replace("x:i32", "")})) == [("X::new", ["src/client.rs:1"])]
+
+
+def test_development_dependency_in_an_inline_test_module(change):
+    before = {"a/Cargo.toml": PACKAGE, "a/src/lib.rs": "pub fn helper(){}",
+              "b/Cargo.toml": PACKAGE.replace("sample-lib", "b")+'[dev-dependencies]\nsample-lib={path="../a"}',
+              "b/src/lib.rs": "#[cfg(test)] mod tests { use sample_lib::helper; #[test] fn t(){helper();} }"}
+    assert places(change(before, {"a/src/lib.rs": "pub fn helper(x:i32){}"})) == [("helper", ["b/src/lib.rs:1"])]
+
+
+def test_disabled_target_does_not_supply_a_caller(change):
+    before = project("pub fn f() {}", "")
+    before["Cargo.toml"] = PACKAGE+"autoexamples=false\n"
+    before["examples/unused.rs"] = "use sample_lib::api::f;"
+    assert not change(before, {API: ""}).breaks
+
+
+def test_same_file_in_two_packages_is_not_given_one_dependency_environment(change):
+    before = project("pub fn f() {}", "")
+    before["nested/Cargo.toml"] = PACKAGE.replace("sample-lib", "other")+'[lib]\npath="../src/lib.rs"'
+    before["src/lib.rs"] += "\nfn g(){crate::api::f();}"
+    assert not change(before, {API: ""}).breaks
+
+
+def test_reads_rust_and_cargo_only_from_git(change):
+    before = project("pub fn f() {}", "use crate::api::f;")
+    change(before, {API: ""})
+    (change.repo / API).write_text(before[API])
+    (change.repo / "Cargo.toml").write_text("invalid")
+    assert places(review_map.build(change.repo, change.base, change.head)) == [("f", ["src/client.rs:1"])]
+
+
+def test_opaque_alternative_does_not_prove_module_loss(change):
+    import subprocess
+
+    before = project("pub fn f() {}", "use crate::api::f;")
+    change(before, {API: None, "src/new.rs": before[API]})
+    (change.repo / API).symlink_to("new.rs")
+    subprocess.run(["git", "-C", str(change.repo), "add", API], check=True)
+    tree = subprocess.check_output(["git", "-C", str(change.repo), "write-tree"], text=True).strip()
+    assert not review_map.build(change.repo, change.base, tree).lost
+
+
+def test_private_import_is_not_a_reexport(change):
+    before = project("pub fn f(x:i32){}", "use crate::facade::f; fn run(){f(0);}",
+                     "pub mod api; mod client; mod facade {use crate::api::f;}")
+    assert not change(before, {API: "pub fn f(){}"}).breaks
+
+
+def test_crate_visibility_stops_at_package_boundary(change):
+    before = project("pub(crate) fn f(x:i32){}", "use crate::api::f; fn run(){f(0);}")
+    before["src/main.rs"] = "use sample_lib::api::f; fn main(){ f(0); }"
+    assert places(change(before, {API: "pub(crate) fn f(){}"})) == [("f", ["src/client.rs:1"])]
+
+
+def test_inline_names_in_the_same_file_remain_distinct(change):
+    defs = "pub mod a {pub fn f(){}} pub mod b {pub fn f(){}}"
+    before = project(defs, "use crate::api::{a,b}; fn run(){a::f(); b::f();}")
+    result = change(before, {API: "pub mod a {} pub mod b {}"})
+    assert places(result) == [("a::f", ["src/client.rs:1"]), ("b::f", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("around", [
+    "#[macro_use] extern crate core; #![cfg_attr(x, feature(y))]",
+    "use outside::prelude::*;",
+    "#[derive(Debug, Tool)] pub struct Row;",
+    "#[pyclass(frozen)] pub struct Row; #[pymethods] impl Row { #[new] fn make() -> Self { Row } }",
+    "register!(Row);",
+])
+def test_attributes_private_globs_and_untouched_macros_do_not_hide_a_removal(change, around):
+    if "#![" in around:
+        around = "extern crate core;"
+    before = project(f"{around} pub fn f(x:i32) {{}}", "use crate::api::f; #[pyfunction] fn run(){ println!(\"\"); f(1); }",
+                     "#![cfg_attr(x, feature(y))] #[macro_use] mod api; mod client;")
+    assert places(change(before, {API: around})) == [("f", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("after", [
+    "register!(Row, f);",
+    "register!(Row); #[makes_f] pub struct Row;",
+    "register!(Row); pub use outside::*;",
+])
+def test_a_new_macro_glob_or_attribute_may_supply_the_removed_name(change, after):
+    before = project("register!(Row); pub fn f(x:i32) {}", "use crate::api::f; fn run(){ f(1); }")
+    assert change(before, {API: after}).breaks == []
+
+
+def test_an_attribute_macro_hides_only_the_arguments_of_its_own_function(change):
+    before = project("#[wrap] pub fn f(x:i32) {} pub fn g(x:i32) {}", "use crate::api::{f, g}; fn run(){ f(1); g(1); }")
+    assert places(change(before, {API: "#[wrap] pub fn f() {} pub fn g() {}"})) == [("g", ["src/client.rs:1"])]
