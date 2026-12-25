@@ -840,7 +840,7 @@ class Uses:
             if text is not None and path.endswith(PY_SUFFIXES):
                 parsed = parse_python(text)
                 if parsed is not None:
-                    self._read[path] = (_python_bindings(path, parsed, self.resolver), parsed)
+                    self._read[path] = (_python_bindings(path, parsed, self.resolver), _PythonBody(parsed))
             elif text is not None:
                 try:
                     toks = tokenize(text)
@@ -852,7 +852,7 @@ class Uses:
                             imports.stars.clear()
                         else:
                             imports.shadowed.update(public[0])
-                    self._read[path] = (imports, (toks, pairs))
+                    self._read[path] = (imports, _JsBody(toks, pairs))
                 except (Unreadable, IndexError, KeyError, RecursionError):
                     pass
         return self._read[path]
@@ -887,9 +887,9 @@ class Uses:
                    if any(t == target for t, _ in offers)}
         if not local and not modules:
             return []
-        if isinstance(body, ast.Module):
+        if isinstance(body, _PythonBody):
             return _python_uses(body, local, modules, method, class_access, imports.shadowed)
-        return _js_uses(*body, local, modules, path)
+        return _js_uses(body, local, modules, path)
 
 
 def _dotted(node) -> str:
@@ -900,7 +900,39 @@ def _dotted(node) -> str:
     return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else ""
 
 
-def _python_uses(tree: ast.Module, local: dict[str, int], modules: dict[str, set[str]], method: str | None,
+class _PythonBody:
+    """What the search for uses needs from one parsed file, collected in one walk."""
+
+    def __init__(self, tree: ast.Module):
+        self.calls: dict[str, list[ast.Call]] = {}
+        self.attributes: dict[str, list[int]] = {}
+        self.assigned: list[ast.Assign | ast.AnnAssign] = []
+        self.arguments: list[ast.arg] = []
+        self.bound: set[str] = set()  # names the file binds itself: arguments, variables, functions, classes
+        self.optional: set[int] = set()  # ``try: from x import a`` with ``except ImportError`` is ready for a missing name
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if name := _dotted(node.func):
+                    self.calls.setdefault(name, []).append(node)
+            elif isinstance(node, ast.Attribute):
+                if name := _dotted(node):
+                    self.attributes.setdefault(name, []).append(node.lineno)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                self.assigned.append(node)
+            elif isinstance(node, ast.arg):
+                self.arguments.append(node)
+                self.bound.add(node.arg)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                self.bound.add(node.name)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                self.bound.add(node.id)
+            elif isinstance(node, ast.Try) and node.handlers:
+                self.optional |= {inner.lineno for statement in node.body for inner in ast.walk(statement)
+                                  if isinstance(inner, ast.ImportFrom)}
+        self.counts = Counter(n.arg for n in self.arguments)
+
+
+def _python_uses(body: _PythonBody, local: dict[str, int], modules: dict[str, set[str]], method: str | None,
                  class_access: bool, rebound: set[str]) -> list[Use]:
     wanted = set(local) | {f"{name}.{remote}" for name, remotes in modules.items() for remote in remotes}
 
@@ -912,65 +944,61 @@ def _python_uses(tree: ast.Module, local: dict[str, int], modules: dict[str, set
             return node.value.strip() in wanted
         return node is not None and is_owner(node)
 
-    # ``try: from x import a`` with ``except ImportError`` is ready for a missing name.
-    optional = {inner.lineno for node in ast.walk(tree) if isinstance(node, ast.Try)
-                and node.handlers
-                for statement in node.body for inner in ast.walk(statement) if isinstance(inner, ast.ImportFrom)}
-    uses = [] if method else [Use(line) for line in local.values() if line not in optional]
+    uses = [] if method else [Use(line) for line in local.values() if line not in body.optional]
     # A name that the file also binds itself (an argument, a variable) may be something else.
-    shadowed = rebound | {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)}
-    shadowed |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
-    shadowed |= {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-    wanted = {name for name in wanted if name.split(".")[0] not in shadowed}
-    if method:
+    wanted = {name for name in wanted if name.split(".")[0] not in rebound and name.split(".")[0] not in body.bound}
+    if method and wanted:
         # Class attribute access may be unbound. Only infer the receiver for instances.
         objects = set(wanted) if class_access else set()
-        counts = Counter(n.arg for n in ast.walk(tree) if isinstance(n, ast.arg))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                made = isinstance(node.value, ast.Call) and is_owner(node.value.func)
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                if made or isinstance(node, ast.AnnAssign) and annotated(node.annotation):
-                    objects |= {name for t in targets if (name := _dotted(t)) and name.split(".")[0] not in counts}
-            elif isinstance(node, ast.arg) and counts[node.arg] == 1 and annotated(node.annotation):
-                objects.add(node.arg)
+        for node in body.assigned:
+            made = isinstance(node.value, ast.Call) and is_owner(node.value.func)
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if made or isinstance(node, ast.AnnAssign) and annotated(node.annotation):
+                objects |= {name for t in targets if (name := _dotted(t)) and name.split(".")[0] not in body.counts}
+        objects |= {n.arg for n in body.arguments if body.counts[n.arg] == 1 and annotated(n.annotation)}
         # A name that is also bound to something else is not followed.
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and not (isinstance(node.value, ast.Call) and is_owner(node.value.func)):
-                objects -= {_dotted(t) for t in node.targets} - wanted
+        if objects:
+            for node in body.assigned:
+                if isinstance(node, ast.Assign) and not (isinstance(node.value, ast.Call) and is_owner(node.value.func)):
+                    objects -= {_dotted(t) for t in node.targets} - wanted
         wanted = {f"{name}.{method}" for name in objects}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _dotted(node.func) in wanted:
+    for name in wanted:
+        for node in body.calls.get(name, ()):
             spread = any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords)
             uses.append(Use(node.lineno, ANY if spread else len(node.args), tuple(k.arg or "" for k in node.keywords)))
-        elif isinstance(node, ast.Attribute) and not method and _dotted(node) in wanted:
-            uses.append(Use(node.lineno))
+        if not method:
+            uses += [Use(line) for line in body.attributes.get(name, ())]
     return uses
 
 
-def _js_uses(toks, pairs, local: dict[str, int], modules: dict[str, set[str]], path: str) -> list[Use]:
+class _JsBody:
+    """Tokens of one file with the places of every name and the tokens that belong to static imports."""
+
+    def __init__(self, toks, pairs):
+        self.toks, self.pairs = toks, pairs
+        self.places: dict[str, list[int]] = {}
+        for i, tok in enumerate(toks):
+            if tok.kind == "name":
+                self.places.setdefault(tok.text, []).append(i)
+        self.declarations = {j for start, end, when in _js_sources(toks, pairs) if when != "dynamic"
+                             for j in range(start, end + 1)}
+        # JSX children can look exactly like calls to this lightweight tokenizer.
+        self.markup = any(t.text == "<" and toks[i + 1].text in {"/", ">"} for i, t in enumerate(toks[:-1]))
+
+
+def _js_uses(body: _JsBody, local: dict[str, int], modules: dict[str, set[str]], path: str) -> list[Use]:
+    toks, pairs = body.toks, body.pairs
     uses, n = [Use(line) for line in local.values()], len(toks)
-    # JSX children can look exactly like calls to this lightweight tokenizer.
-    if path.endswith((".jsx", ".tsx")) and any(t.text == "<" and toks[i + 1].text in {"/", ">"}
-                                               for i, t in enumerate(toks[:-1])):
+    if body.markup and path.endswith((".jsx", ".tsx")):
         return uses
     typescript = path.endswith((".ts", ".mts", ".cts", ".tsx"))
-    declarations = {j for start, end, when in _js_sources(toks, pairs) if when != "dynamic"
-                    for j in range(start, end + 1)}
-    own = set()
-    for i, tok in enumerate(toks):
-        if i in declarations or tok.kind != "name" or tok.text not in local and tok.text not in modules:
-            continue
-        after = toks[i + 1].text if i + 1 < n else ""
-        if after not in {"(", "<", ".", "?."}:
-            own.add(tok.text)
+    own = {name for name in {*local, *modules} for i in body.places.get(name, ()) if i not in body.declarations
+           and (toks[i + 1].text if i + 1 < n else "") not in {"(", "<", ".", "?."}}
     local = {name: line for name, line in local.items() if name not in own}
     modules = {name: values for name, values in modules.items() if name not in own}
-    for i, tok in enumerate(toks):
-        if tok.kind != "name":
-            continue
+    for i in sorted(i for name in {*local, *modules} for i in body.places.get(name, ())):
+        tok, after = toks[i], i + 1
         previous = toks[i - 1].text if i else ""
-        after = i + 1
         if tok.text in modules and previous != "." and after + 1 < n and toks[after].text == "." and toks[after + 1].text in modules[tok.text]:
             uses.append(Use(tok.line))
             after += 2
