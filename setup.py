@@ -23,6 +23,7 @@ REQUIRED_RUNTIME_MODULES = frozenset({
     "telemetry", "version", "diagnostics", "sanitization", "operations", "update_check", "policy",
     "verify", "verify_hook", "gate", "gate_cases", "codequality", "review_packet", "review_map", "_code_links", "context_clean", "weakened_tests",
     "_js_test_integrity",
+    "_change_parts",
     "_python_test_integrity",
     "_verification_config",
     "_workflow_yaml",

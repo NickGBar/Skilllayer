@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from . import _code_links as code
+from . import _change_parts, _code_links as code
 from .verify import is_test_path
 
 KINDS = ("code", "tests", "config", "docs", "data", "generated")
@@ -69,6 +69,7 @@ class ReviewMap:
     unreadable: list[str] = field(default_factory=list)
     links_note: str = ""  # why the code links were not computed: "", "too_large", "failed", "no_source"
     other_code: int = 0  # changed code files in languages whose links are not read
+    parts: _change_parts.Parts | None = None
 
 
 def kind_of(path: str) -> str:
@@ -308,6 +309,7 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
             _lost_imports(result, before, after, new_tree)
             _compare_links(result, before, after, {f.old_path: f.path for f in result.files if f.status == "R"})
             _interfaces(result, old_tree, new_tree, code.Uses(new_tree, resolver), importers)
+            result.parts = _change_parts.find(result.files, before, after)
         except code.TooLarge:
             result.links_note = "too_large"
         except (subprocess.SubprocessError, OSError, ValueError, RecursionError):
@@ -438,6 +440,8 @@ def render(result: ReviewMap, lang: str = "ru") -> list[str]:
     moved = sum(f.renamed_unchanged for f in result.files)
     if moved:
         lines += ["", text["moved"].format(n=moved)]
+    if result.parts:
+        lines.extend(_change_parts.render(result.parts, lang))
 
     def capped(rows: list[str]) -> list[str]:
         return rows[:MAX_ROWS] + ([text["more"].format(n=len(rows) - MAX_ROWS)] if len(rows) > MAX_ROWS else [])
