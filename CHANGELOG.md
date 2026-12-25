@@ -2,11 +2,16 @@
 
 ## Unreleased
 
-- `skilllayer review-packet` now carries a map of the change: sizes per kind of file, which files to
-  read first, places outside the change that still use what it changed (a removed function, a moved
-  file, a call whose arguments no longer fit), new import cycles and new dependencies between
-  directories. Python, JavaScript and TypeScript; counted from git and imports, nothing is executed.
-  A list of more than 30 changed files is folded.
+- `skilllayer review-packet` now carries a map of the change, counted from git and imports; no AI, nothing
+  is executed. Python, JavaScript, TypeScript and Rust.
+  - Sizes per kind of file and which files to read first. A list of more than 30 changed files is folded.
+  - Parts of a large change that do not import each other and can be read separately, and the one file that
+    ties them together, if there is one.
+  - Places left behind: files outside the change that still use a removed function, a moved file, or call a
+    function with arguments that no longer fit.
+  - Changed code that no test imports, named only where tests do import most of the neighbouring files.
+  - New import cycles and new dependencies between directories.
+- Fix: the JavaScript reader stopped with an error at characters such as `²` outside quotes.
 
 ## 0.4.2 — 2026-12-20
 
