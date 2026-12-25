@@ -54,6 +54,13 @@ python3 -m venv .venv && .venv/bin/pip install . pytest
 examples/gate/run_demo.sh            # DEMO_LANG=ru for Russian
 ```
 
+## Read the check in GitHub
+
+On a SkillLayer pull request, open **Checks → Cross-platform checks → Summary**.
+The **SkillLayer** section shows the Gate result, which checks ran, and what to
+do next. If a check fails or cannot run, open the **ubuntu-full-suite** job for
+details and push the fix. GitHub runs the check again on the updated PR.
+
 ## Add it to CI
 
 Copy [`examples/gate/github-actions.yml`](examples/gate/github-actions.yml) or
