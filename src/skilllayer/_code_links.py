@@ -425,6 +425,37 @@ def _python_params(node, method: bool) -> tuple[Param, ...]:
     return tuple(params)
 
 
+# Standard decorators that leave the arguments of a function as they are written.
+_KEEP_ARGUMENTS = {"contextlib.contextmanager", "contextlib.asynccontextmanager", "functools.lru_cache",
+                   "functools.cache", "typing.final", "typing.no_type_check", "warnings.deprecated"}
+
+
+def _standard_names(tree: ast.Module) -> dict[str, str]:
+    """Names bound once in the module, by a plain import: local name -> what it is."""
+    bound: dict[str, list[str]] = {}
+    for item in tree.body:
+        if isinstance(item, (ast.Import, ast.ImportFrom)):
+            for alias in item.names:
+                full = f"{'.' * item.level}{item.module or ''}.{alias.name}" if isinstance(item, ast.ImportFrom) else alias.name
+                bound.setdefault(alias.asname or alias.name, []).append(full)
+    for node in ast.walk(tree):
+        name = (node.id if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                else node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else None)
+        if name in bound:
+            bound[name].append("")
+    return {name: full[0] for name, full in bound.items() if len(full) == 1}
+
+
+def _decorators(node, standard: dict[str, str]) -> list[str]:
+    """Full names of the decorators: "functools.cache"; "" for one that is not known."""
+    names = []
+    for decorator in node.decorator_list:
+        first, _, rest = _dotted(decorator.func if isinstance(decorator, ast.Call) else decorator).partition(".")
+        full = standard.get(first, "")
+        names.append(f"{full}.{rest}" if full and rest else full)
+    return names
+
+
 def python_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
     """Public names of a module: (name -> shape, whether the list is complete)."""
     tree = parse_python(text)
@@ -432,10 +463,13 @@ def python_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
         return None
     found: dict[str, Callable_] = {}
     complete = True
+    standard = _standard_names(tree)
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            params = None if node.decorator_list or node.name in found else _python_params(node, False)
-            found[node.name] = Callable_(params, isinstance(node, ast.AsyncFunctionDef))
+            decorators = _decorators(node, standard)
+            known = node.name not in found and _KEEP_ARGUMENTS.issuperset(decorators)
+            found[node.name] = Callable_(_python_params(node, False) if known else None, isinstance(node, ast.AsyncFunctionDef)
+                                         and "contextlib.asynccontextmanager" not in decorators)
         elif isinstance(node, ast.ClassDef):
             found[node.name] = Callable_(None)
             for item in node.body:

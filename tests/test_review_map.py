@@ -708,3 +708,40 @@ def test_a_name_still_bound_in_a_branch_is_not_removed(change):
     result = change({"lib/core.py": "def load(path):\n    return path\n", "app.py": APP},
                     {"lib/core.py": "try:\n    from fast import load\nexcept ImportError:\n    load = None\n"})
     assert result.breaks == []
+
+
+@pytest.mark.parametrize("head", [
+    "from contextlib import contextmanager\n\n@contextmanager\n",
+    "import contextlib as c\n\n@c.contextmanager\n",
+    "import functools\n\n@functools.lru_cache(maxsize=None)\n",
+])
+def test_a_standard_decorator_does_not_hide_a_forgotten_call(change, head):
+    result = change({"lib/core.py": head + "def load(path):\n    yield path\n", "app.py": APP},
+                    {"lib/core.py": head + "def load(path, strict):\n    yield path\n"})
+    assert places(result) == [("load", ["app.py:5"])]
+
+
+@pytest.mark.parametrize("head", [
+    "from ours import contextmanager\n\n@contextmanager\n",
+    "from .contextlib import contextmanager\n\n@contextmanager\n",
+    "from contextlib import contextmanager\n\ndef contextmanager(f):\n    return lambda *a: f(*a, 1)\n\n@contextmanager\n",
+    "try:\n    from functools import cache\nexcept ImportError:\n    cache = None\n\n@cache\n",
+    "import functools\n\n@functools.wraps(print)\n",
+    "import functools\n\n@functools.cache\n@ours\n",
+])
+def test_an_unknown_decorator_keeps_the_map_silent(change, head):
+    assert change({"lib/core.py": head + "def load(path):\n    yield path\n", "app.py": APP},
+                  {"lib/core.py": head + "def load(path, strict):\n    yield path\n"}).breaks == []
+
+
+def test_caching_an_async_function_is_not_a_break(change):
+    app = "from lib.core import load\n\n\nasync def main():\n    return await load('a')\n"
+    assert change({"lib/core.py": "async def load(path):\n    return path\n", "app.py": app},
+                  {"lib/core.py": "from functools import cache\n\n@cache\nasync def load(path):\n    return path\n"}).breaks == []
+
+
+def test_many_decorated_functions_are_read_in_reasonable_time():
+    text = "from functools import cache\n" + "@cache\ndef f():\n    pass\n" * 20000
+    start = time.time()
+    code.python_interface(text)
+    assert time.time() - start < 10
