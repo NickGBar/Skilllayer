@@ -29,6 +29,7 @@ class Tok:
 
 
 _NAME = re.compile(r"[A-Za-z_$\u0080-￿][\w$\u0080-￿]*")
+_DIGITS = frozenset("0123456789")  # str.isdigit() also accepts characters such as "²"
 _NUM = re.compile(r"0[xXoObB][\da-fA-F_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?n?")
 _PUNCT = ("===", "!==", "**=", "...", "<<=", ">>=", ">>>", "=>", "==", "!=", "<=", ">=", "&&", "||", "??",
           "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**")
@@ -160,7 +161,7 @@ def tokenize(text: str) -> list[Tok]:
             line += text.count("\n", i, end)
             i = end
             continue
-        if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
+        if c in _DIGITS or (c == "." and i + 1 < n and text[i + 1] in _DIGITS):
             match = _NUM.match(text, i)
             toks.append(Tok("num", match.group(), line))
             i = match.end()
