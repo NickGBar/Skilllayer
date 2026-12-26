@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from . import _change_parts, _code_links as code, _rust_links, _test_reach
+from . import _change_parts, _code_links as code, _rust_links
 from .verify import is_test_path
 
 KINDS = ("code", "tests", "config", "docs", "data", "generated")
@@ -70,7 +70,6 @@ class ReviewMap:
     links_note: str = ""  # why the code links were not computed: "", "too_large", "failed", "no_source"
     other_code: int = 0  # changed code files in languages whose links are not read
     parts: _change_parts.Parts | None = None
-    unreached: list[_test_reach.Unreached] = field(default_factory=list)  # changed code that no test imports
 
 
 def kind_of(path: str) -> str:
@@ -327,7 +326,6 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
                     result.lost.extend(lost)
             _interfaces(result, old_tree, new_tree, code.Uses(new_tree, resolver), importers)
             result.parts = _change_parts.find(result.files, before, after)
-            result.unreached = _test_reach.find(result.files, new_tree, after)
         except code.TooLarge:
             result.links_note = "too_large"
         except (subprocess.SubprocessError, OSError, ValueError, RecursionError):
@@ -489,7 +487,6 @@ def render(result: ReviewMap, lang: str = "ru") -> list[str]:
                     else f"{text['was']} `{_safe(item.old)}`, {text['now']} `{_safe(item.new)}`")
             rows.append(f"- `{_safe(item.path)}`: {what}; {text['places'].format(files=_files(item.places, text['more']))}")
         lines += ["", text["breaks_title"], "", text["breaks_note"], "", *capped(rows)]
-    lines += _test_reach.render(result.unreached, lang)
     if result.cycles or result.new_links:
         rows = []
         for route, size, at_load in result.cycles:

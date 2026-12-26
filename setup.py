@@ -24,7 +24,6 @@ REQUIRED_RUNTIME_MODULES = frozenset({
     "verify", "verify_hook", "gate", "gate_cases", "codequality", "review_packet", "review_map", "_code_links", "_rust_links", "context_clean", "weakened_tests",
     "_js_test_integrity",
     "_change_parts",
-    "_test_reach",
     "_python_test_integrity",
     "_verification_config",
     "_workflow_yaml",

@@ -777,3 +777,8 @@ def test_precision_comparison_handles_nonliteral_and_large_inputs(precision):
 
 def test_numeric_token_does_not_consume_non_ascii_digits():
     assert js.tokenize("1٣")[0].text == "1"
+
+
+@pytest.mark.parametrize("text", ["const odd = ²;", "const size = <p>100 m²</p>", "x = 5²", "const y = ٣"])
+def test_a_character_that_only_looks_like_a_digit_does_not_stop_the_reader(text):
+    assert js.tokenize(text)

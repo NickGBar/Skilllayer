@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `skilllayer review-packet`: the section "Files without a detected import path from tests" is removed. On 24 projects
+  the map had not seen, 14 of its 16 rows were wrong (the tests loaded those files at run time), and it named
+  nothing in JavaScript, TypeScript and Rust.
+
 ## 0.5.0 — 2026-12-26
 
 A map for reading large changes, such as the ones coding agents produce. The gate checks the same things as

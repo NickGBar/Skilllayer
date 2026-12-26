@@ -810,3 +810,9 @@ def test_deep_python_and_javascript_input_terminates_in_a_child_process():
               "assert code.js_interface('export const x = ' + '('.join(['f'] * 5000) + ')' * 4999)"
               " is not None\n")
     subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
+def test_a_module_used_as_an_attribute_of_its_package_is_a_link(change):
+    result = change({"app/__init__.py": "", "app/web.py": "X = 1\n", "main.py": "import app\n\nprint(app.web.X)\n"},
+                    {"app/web.py": "X = 2\n"})
+    assert [(row[0].path, row[1]) for row in result.order] == [("app/web.py", 1)]
