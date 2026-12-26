@@ -72,6 +72,37 @@ def test_a_removed_name_is_found_through_a_re_export(change):
     assert places(result) == [("load", ["app.py:1", "lib/__init__.py:1"])]
 
 
+@pytest.mark.parametrize("line", [
+    "def show(other):\n    return vars(other).items()",
+    "def show():\n    return dict(locals())",
+    "def show():\n    return vars()",
+    "def show(name):\n    return globals()[name], globals().get(name), name in globals()",
+])
+def test_reading_a_namespace_does_not_hide_a_removed_name(change, line):
+    result = change({"lib/core.py": f"def load(path):\n    return path\n\n\n{line}\n", "app.py": APP},
+                    {"lib/core.py": f"def fetch(path):\n    return path\n\n\n{line}\n"})
+    assert places(result) == [("load", ["app.py:1"])]
+
+
+@pytest.mark.parametrize("line", [
+    "globals()['lo' + 'ad'] = fetch",
+    "globals().update(names)",
+    "def bind(target=globals()):\n    target['load'] = fetch",
+    "locals()['load'] = fetch",
+    "vars()['load'] = fetch",
+    "vars(__import__(__name__))['load'] = fetch",
+    "vars(sys.modules[__name__])['load'] = fetch",
+    "setattr(sys.modules[__name__], 'load', fetch)",
+    "exec('load = fetch')",
+    "add = globals\nadd()['load'] = fetch",
+    "[locals().setdefault('load', f) for f in (fetch,)]",
+])
+def test_a_name_put_into_the_module_by_hand_is_not_called_removed(change, line):
+    result = change({"lib/core.py": "def load(path):\n    return path\n", "app.py": APP},
+                    {"lib/core.py": f"import sys\n\n\ndef fetch(path):\n    return path\n\n\n{line}\n"})
+    assert result.breaks == []
+
+
 def test_only_real_uses_count(change):
     """The same word on another object, a guarded import and a shadowed name are not old uses."""
     result = change(

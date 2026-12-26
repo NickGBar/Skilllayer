@@ -470,6 +470,31 @@ def _decorators(node, standard: dict[str, str]) -> list[str]:
     return names
 
 
+def _binds_by_hand(tree: ast.Module) -> bool:
+    """Whether names can be put into the module by hand: globals()[name] = ..., setattr(sys.modules[__name__], ...).
+
+    Reading is no sign of that: globals().get(name), vars(other), locals() inside a function.
+    """
+    stack: list[tuple[ast.AST, bool, bool]] = [(tree, False, False)]  # node, in a function or class, only read
+    while stack:
+        node, inside, read = stack.pop()
+        if (isinstance(node, ast.Attribute) and node.attr == "modules"
+                or isinstance(node, ast.Name) and node.id in {"globals", "locals", "vars", "exec"}):
+            return True
+        children = list(ast.iter_child_nodes(node))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            name = node.func.id
+            other = name == "vars" and node.args and not any(isinstance(n, ast.Name) and n.id == "__name__"
+                                                             for a in node.args for n in ast.walk(a))
+            if other or name == "globals" and read or name in {"locals", "vars"} and not node.args and inside:
+                children.remove(node.func)
+        inside = inside or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+        read = (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) or isinstance(node, ast.Compare)
+                or isinstance(node, ast.Attribute) and node.attr in {"get", "items", "keys", "values", "copy"})
+        stack += [(child, inside, read) for child in children]
+    return False
+
+
 def python_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
     """Public names of a module: (name -> shape, whether the list is complete)."""
     tree = parse_python(text)
@@ -514,10 +539,7 @@ def python_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
                     found[inner.name] = Callable_(None)
                 elif isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Store):
                     found[inner.id] = Callable_(None)
-    # Names can also be put into the module by hand: globals()[name] = ..., setattr(sys.modules[__name__], ...).
-    dynamic = any(isinstance(n, ast.Name) and n.id in {"globals", "locals", "vars", "exec"}
-                  or isinstance(n, ast.Attribute) and n.attr == "modules" for n in ast.walk(tree))
-    return found, complete and not dynamic and "__getattr__" not in found
+    return found, complete and "__getattr__" not in found and not _binds_by_hand(tree)
 
 
 def _js_params(toks, start: int, end: int, pairs) -> tuple[Param, ...]:
