@@ -29,7 +29,8 @@ class Tok:
 
 
 _NAME = re.compile(r"[A-Za-z_$\u0080-￿][\w$\u0080-￿]*")
-_NUM = re.compile(r"0[xXoObB][\da-fA-F_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?n?")
+_DIGITS = frozenset("0123456789")  # str.isdigit() also accepts characters such as "²"
+_NUM = re.compile(r"0[xXoObB][\da-fA-F_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?n?", re.ASCII)
 _PUNCT = ("===", "!==", "**=", "...", "<<=", ">>=", ">>>", "=>", "==", "!=", "<=", ">=", "&&", "||", "??",
           "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**")
 _REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw",
@@ -160,7 +161,7 @@ def tokenize(text: str) -> list[Tok]:
             line += text.count("\n", i, end)
             i = end
             continue
-        if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
+        if c in _DIGITS or (c == "." and i + 1 < n and text[i + 1] in _DIGITS):
             match = _NUM.match(text, i)
             toks.append(Tok("num", match.group(), line))
             i = match.end()
@@ -846,9 +847,14 @@ def _weaker(old: Expect, new: Expect) -> bool:
         return True
     if old.matcher == new.matcher == "toBeCloseTo":
         def digits(args):
-            parts = [part.strip() for part in args.split(",")]
-            return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 2
-        return digits(new.args) < digits(old.args)
+            parts = args.rstrip().removesuffix(",").split(",")
+            value = "2" if len(parts) == 1 else parts[-1].strip()
+            if len(parts) > 2 or not value.isascii() or not value.isdecimal():
+                return None
+            value = value.lstrip("0") or "0"
+            return len(value), value  # numeric order without converting unbounded input to int
+        before, after = digits(old.args), digits(new.args)
+        return before is not None and after is not None and after < before
     if old.matcher in {"deepStrictEqual", "strictEqual"} and new.matcher in {"deepEqual", "equal", "ok"}:
         return True
     return False
