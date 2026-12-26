@@ -238,3 +238,11 @@ def test_reciprocal_typescript_baseurl_imports_join_the_same_group(change):
         files[f"src/{side}/entry.ts"] = "import './core'\n"
     result = change({}, files)
     assert result.parts is None
+
+
+@pytest.mark.parametrize("use", ["import pkg\nclass S(pkg.web.Handler): pass\n", "import pkg as p\nclass S(p.web.Handler): pass\n"])
+def test_a_module_used_through_its_package_joins_the_part(change, use):
+    files = {"web.py": body("w", 250), "socket.py": use + body("s", 250)}
+    files = {"pkg/" + name: text for name, text in files.items()} | {
+        "test_web.py": "import pkg.web\n", "test_socket.py": "import pkg.socket\n"}
+    assert change({"pkg/__init__.py": ""}, files).parts is None

@@ -95,6 +95,63 @@ def _mention_texts(path: str, text: str, test: bool):
         yield text
 
 
+def _open_names(path: str, text: str):
+    """Beginnings of module names completed at run time: import_module(f"pkg.backends.{name}"), import(`./views/${x}`).
+
+    Yields (whether it is a path from the root of the repository, the beginning).
+    """
+    here = str(PurePosixPath(path).parent)
+    if path.endswith(code.JS_SUFFIXES):
+        try:
+            toks = tokenize(text)
+        except (Unreadable, RecursionError):
+            return
+        for tok in toks:
+            start = tok.text.lstrip("`").partition("${")
+            if tok.kind == "tmpl" and start[1] and start[0].startswith(("./", "../")):
+                yield True, _beginning(here, start[0])
+        return
+    parsed = code.parse_python(text) if path.endswith(code.PY_SUFFIXES) else None
+    if parsed is None:
+        return
+    loads = {id(node.args[0]) for node in ast.walk(parsed) if isinstance(node, ast.Call) and node.args
+             and (getattr(node.func, "attr", None) or getattr(node.func, "id", None)) in {"import_module", "__import__"}}
+    for node in ast.walk(parsed):
+        first, whole = node, node
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            first = node.func.value
+        elif isinstance(node, ast.JoinedStr) and node.values:
+            first = node.values[0]
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+            while isinstance(first, ast.BinOp):
+                first = first.left
+        else:
+            continue
+        if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+            continue
+        start = re.split(r"[{%]", first.value)[0]
+        if not re.fullmatch(r"[\w.]*\.\w*", start):
+            continue
+        name = start.lstrip(".")
+        if name != start:
+            if id(whole) in loads:
+                up = "../" * (len(start) - len(name) - 1)
+                yield True, _beginning(here, (up or "./") + name.replace(".", "/"))
+        elif id(whole) in loads or start.count(".") > 1:
+            yield False, start
+
+
+def _beginning(directory: str, relative: str) -> str:
+    folder, _, name = relative.rpartition("/")
+    joined = code._join(directory, folder)
+    return f"{joined}/{name}" if joined else name
+
+
+def _completes(path: str, beginnings: set[tuple[bool, str]]) -> bool:
+    dotted = "." + str(PurePosixPath(path).with_suffix("")).replace("/", ".")
+    return any(path.startswith(start) if from_root else "." + start in dotted for from_root, start in beginnings)
+
+
 def find(files: list[Changed], tree: code.Tree, links: code.Links) -> list[Unreached]:
     candidates = [f for f in files if f.kind == "code" and f.path.endswith(_LANGUAGES) and f.status != "D" and f.lines and not f.renamed_unchanged
                   and f.path in links.all and f.path not in links.unreadable and not _NOT_PRODUCT.search(f.path)]
@@ -135,6 +192,7 @@ def find(files: list[Changed], tree: code.Tree, links: code.Links) -> list[Unrea
     spellings = (re.escape(name) for name in sorted(names, key=len, reverse=True))
     word = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(spellings) + r")(?![A-Za-z0-9_])")
     mentioned: set[str] = set()
+    beginnings: set[tuple[bool, str]] = set()
     for path in tree.blobs:
         test = is_test_path(path)
         if len(mentioned) == len(names):
@@ -146,7 +204,8 @@ def find(files: list[Changed], tree: code.Tree, links: code.Links) -> list[Unrea
         text = tree.text(path) or ""
         for fragment in _mention_texts(path, text, test):
             mentioned.update(match[0] for match in word.finditer(fragment))
-    rows = [row for row in rows if _name(row.file.path) not in mentioned]
+        beginnings.update(_open_names(path, text))
+    rows = [row for row in rows if _name(row.file.path) not in mentioned and not _completes(row.file.path, beginnings)]
     return sorted(rows, key=lambda row: (-row.file.lines, row.file.path))
 
 

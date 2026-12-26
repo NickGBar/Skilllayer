@@ -177,3 +177,30 @@ def test_short_filename_does_not_mask_a_longer_quoted_name(change):
     result = change(TS, {"src/foo.ts": JS, "src/foo-bar.ts": JS,
                          "src/alpha.ts": "export const lazy = () => import(`./foo-bar`)\n"})
     assert "src/foo-bar.ts" not in paths(result)
+
+
+@pytest.mark.parametrize("loader, found", [
+    ("def get(n):\n    return import_module(f'app.back._{n}')\n", False),
+    ("def get(n):\n    return import_module('app.back._' + n)\n", False),
+    ("def get(n):\n    return import_module('app.back._%s' % n)\n", False),
+    ("def get(n):\n    return import_module('app.back._{}'.format(n))\n", False),
+    ("def get(n):\n    name = f'app.back._{n}'\n    return import_module(name)\n", False),
+    ("def get(n):\n    return import_module('.back._' + n, __package__)\n", False),
+    ("def get(n):\n    return import_module(f'app.other.{n}')\n", True),
+    ("def get(n):\n    return f'file.{n}'\n", True),
+    ("def get(n):\n    return 'x.' + n\n", True),
+])
+def test_a_module_name_completed_at_run_time(change, loader, found):
+    result = change(PY, {"app/back/_orphan.py": LOGIC, "app/alpha.py": "from importlib import import_module\n" + loader})
+    assert paths(result) == (["app/back/_orphan.py"] if found else [])
+
+
+@pytest.mark.parametrize("start, found", [("./views/", False), ("./other/", True)])
+def test_a_script_path_completed_at_run_time(change, start, found):
+    loader = "export const open = (n: string) => import(`" + start + "${n}.ts`)\n"
+    assert paths(change(TS, {"src/views/orphan.ts": JS, "src/alpha.ts": loader})) == (["src/views/orphan.ts"] if found else [])
+
+
+def test_a_module_used_as_an_attribute_of_its_package_is_reached(change):
+    used = "import app\n\n\ndef test_it():\n    assert app.orphan.run(1) == 2\n"
+    assert not paths(change(PY, {"app/orphan.py": LOGIC, "app/__init__.py": "import app.alpha\n", "tests/test_more.py": used}))

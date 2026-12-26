@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from typing import TYPE_CHECKING
 from collections import Counter
 from dataclasses import dataclass, field
@@ -104,7 +105,7 @@ class Tree:
             text, found = self.text(path), None
             if text is not None and python:
                 parsed = parse_python(text)
-                found = None if parsed is None else list(_python_imports(parsed))
+                found = None if parsed is None else [*_python_imports(parsed), *_python_submodules(parsed)]
             elif text is not None:
                 try:
                     found = list(_js_imports(text, strict=True))
@@ -142,6 +143,28 @@ def _python_imports(tree: ast.AST):
         elif not isinstance(node, ast.expr):
             inner = "call" if when == "load" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else when
             stack += [(child, inner, guarded) for child in ast.iter_child_nodes(node)]
+
+
+def _python_submodules(tree: ast.AST):
+    """Modules used as attributes: ``import pkg`` and then ``pkg.web.Handler`` also depends on pkg/web.py.
+
+    Marked like type-only imports: a dependency for the reader, but no proof of what runs or when.
+    """
+    bound = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top not in sys.stdlib_module_names:
+                    bound[alias.asname or top] = alias.name if alias.asname else top
+    found = set()
+    for node in ast.walk(tree) if bound else ():
+        if isinstance(node, ast.Attribute):
+            first, _, rest = _dotted(node).partition(".")
+            if first in bound and rest.count(".") < 4:
+                found.add(f"{bound[first]}.{rest}")
+    for module in sorted(found):
+        yield module, (), 0, "type", True
 
 
 def _js_sources(toks, pairs):
