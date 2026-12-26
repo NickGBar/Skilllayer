@@ -398,3 +398,127 @@ def test_a_new_macro_glob_or_attribute_may_supply_the_removed_name(change, after
 def test_an_attribute_macro_hides_only_the_arguments_of_its_own_function(change):
     before = project("#[wrap] pub fn f(x:i32) {} pub fn g(x:i32) {}", "use crate::api::{f, g}; fn run(){ f(1); g(1); }")
     assert places(change(before, {API: "#[wrap] pub fn f() {} pub fn g() {}"})) == [("g", ["src/client.rs:1"])]
+
+
+def test_conditional_module_path_can_select_a_different_file(change):
+    before = project("pub fn f(x:i32) {}", "fn g(){ crate::api::f(1); }",
+                     '#[cfg_attr(all(), path="other.rs")] pub mod api; mod client;')
+    before["src/other.rs"] = before[API]
+    assert not change(before, {API: "pub fn f() {}"}).breaks
+
+
+def test_permanently_disabled_caller_is_not_a_witness(change):
+    before = project("pub fn f(x:i32) {}", "#[cfg(any())] fn dead(){ crate::api::f(1); }\n"
+                     "fn live(){ crate::api::f(2); }")
+    assert places(change(before, {API: "pub fn f() {}"})) == [("f", ["src/client.rs:2"])]
+
+
+def test_textually_scoped_macro_shadows_export_in_same_crate(change):
+    before = project("#[macro_export] macro_rules! ping { () => {} }", "",
+                     "mod api; fn run() { macro_rules! ping { () => {} } ping!(); }")
+    assert not change(before, {API: ""}).breaks
+
+
+def test_changed_macro_definition_supplies_item_at_unchanged_invocation(change):
+    before = project("macro_rules! install { () => {} } install!(); pub fn f() {}",
+                     "use crate::api::f; fn run(){ f(); }")
+    assert not change(before, {API: "macro_rules! install { () => { pub fn f() {} } } install!();"}).breaks
+
+
+@pytest.mark.parametrize("export", ["pub use self::child::*;", "pub use self::child::f;"])
+def test_move_to_child_with_reexport_preserves_caller(change, export):
+    before = project("pub fn f(x:i32) {}", "fn run(){ crate::api::f(1); }")
+    assert not change(before, {API: "mod child; " + export, "src/api/child.rs": before[API]}).breaks
+
+
+def test_visibility_function_values_and_receiver_syntax(change):
+    before = project("pub(in crate::api) fn inner(x:i32) {} pub fn f(x:i32) {}",
+                     "use crate::api::f; struct X; impl X { fn f(&self, x:i32) {} }\n"
+                     "fn run(){ let _callback = f; X.f(1); }")
+    assert not change(before, {API: "pub fn f() {}"}).breaks
+
+
+def test_changed_macro_in_parent_module_supplies_item(change):
+    decl = "macro_rules! install { () => {} }"
+    before = project("install!(); pub fn f() {}", "use crate::api::f;", decl + " mod api; mod client;")
+    assert not change(before, {
+        API: "install!();",
+        "src/lib.rs": "macro_rules! install { () => { pub fn f() {} } } mod api; mod client;",
+    }).breaks
+
+
+def test_large_attribute_list_and_deep_inline_modules(change):
+    before = project("pub fn f() {}", "use crate::api::f;")
+    attrs = "#[cold]" * 100_000
+    result = change(before, {API: attrs + " pub fn f() {}", "src/deep.rs": "mod m {" * 5000 + "}" * 5000,
+                             "src/lib.rs": before["src/lib.rs"] + " mod deep;"})
+    assert result.unreadable == ["src/deep.rs"]
+    assert not result.links_note and not result.breaks
+
+
+def test_conditional_item_and_glob_in_different_configurations(change):
+    api = ("mod fallback { pub fn f(x:i32) {} } pub use self::fallback::*;\n"
+           "#[cfg(unix)] pub fn f(x:i32) {}")
+    before = project(api, "#[cfg(not(unix))] fn g(){ crate::api::f(1); }")
+    assert not change(before, {API: api.replace("#[cfg(unix)] pub fn f(x:i32)", "#[cfg(unix)] pub fn f()")}).breaks
+
+
+def test_disabled_statement_is_not_a_caller(change):
+    before = project("pub fn f(x:i32) {}", "fn g(){ #[cfg(any())] crate::api::f(1);\n crate::api::f(2); }")
+    assert places(change(before, {API: "pub fn f() {}"})) == [("f", ["src/client.rs:2"])]
+
+
+def test_item_moved_to_unchanged_include(change):
+    before = project('include!("generated.rs"); pub fn f() {}', "use crate::api::f;")
+    before["src/generated.rs"] = "pub fn existing() {}"
+    result = change(before, {API: 'include!("generated.rs");', "src/generated.rs": "pub fn existing() {} pub fn f() {}"})
+    assert not result.breaks
+
+
+def test_trait_parameter_shadows_struct_in_nested_test_module(change):
+    before = project("pub struct X; impl X { pub fn open(x:i32) {} }",
+                     "#[cfg(test)] mod tests { mod inner { use crate::api::X; trait T { fn open(x:i32); }\n"
+                     "fn via_trait<X:T>() { X::open(1); }\n"
+                     "fn via_struct() { crate::api::X::open(1); } } }")
+    result = change(before, {API: before[API].replace("x:i32", "")})
+    assert places(result) == [("X::open", ["src/client.rs:3"])]
+
+
+def test_visibility_restriction_inside_an_ancestor(change):
+    before = project("mod service; mod sibling;", "")
+    home = "src/api/service.rs"
+    before[home] = "pub(in crate::api) fn f(x:i32) {}"
+    before["src/api/sibling.rs"] = "fn run(){ super::service::f(1); }"
+    result = change(before, {home: before[home].replace("{}", "{ let _ = x; }")})
+    assert not result.breaks
+
+
+def test_imported_constant_keeps_the_same_named_type(change):
+    before = project("pub struct V {} pub const V: i32 = 1;", "use crate::api::V; type Local = V;")
+    assert not change(before, {API: "pub struct V {} mod values { pub const V:i32 = 1; } pub use self::values::V;"}).breaks
+
+
+def test_second_invocation_of_existing_attribute_can_supply_name(change):
+    # The local attribute adds a factory only for an item named Factory.
+    api = "#[tools::build] pub struct Existing; pub fn create() {}"
+    before = project(api, "use crate::api::create;")
+    before.update({
+        "Cargo.toml": PACKAGE + '[dependencies]\ntools = {path="tools"}\n',
+        "tools/Cargo.toml": '[package]\nname="tools"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n',
+        "tools/src/lib.rs": """use proc_macro::TokenStream;
+#[proc_macro_attribute] pub fn build(_: TokenStream, item: TokenStream) -> TokenStream {
+    let mut out = item.clone();
+    if item.into_iter().any(|t| t.to_string() == "Factory") {
+        out.extend("pub fn create() {}".parse::<TokenStream>().unwrap());
+    }
+    out
+}""",
+    })
+    assert not change(before, {API: "#[tools::build] pub struct Existing; #[tools::build] pub struct Factory;"}).breaks
+
+
+def test_private_glob_cannot_reexport_a_removed_conditional_enum(change):
+    prefix = "mod details { pub enum E { B } } use self::details::*; "
+    before = project(prefix + "#[cfg(unix)] pub enum E { A }",
+                     "#[cfg(unix)] use crate::api::E;")
+    assert places(change(before, {API: prefix})) == [("E", ["src/client.rs:1"])]

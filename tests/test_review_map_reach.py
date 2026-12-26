@@ -46,8 +46,8 @@ def test_a_changed_file_that_no_test_imports_is_named_with_its_neighbours(change
     row = result.unreached[0]
     assert (row.reached, row.directory) == (4 + (path == "app/orphan.py"), path.split("/")[0])
     ru, en = ("\n".join(review_map.render(result, lang)) for lang in ("ru", "en"))
-    assert "### Код, который тесты не импортируют" in ru and f"| `{path}` | +{len(body.splitlines())} / −0 | " in ru
-    assert "### Code that tests do not import" in en
+    assert "### Файлы без найденного пути импорта из тестов" in ru and f"| `{path}` | +{len(body.splitlines())} / −0 | " in ru
+    assert "### Files without a detected import path from tests" in en
 
 
 def test_an_edit_of_an_old_file_counts_and_a_deletion_does_not(change):
@@ -124,3 +124,56 @@ def test_rows_are_capped_and_file_names_are_escaped(change):
 @pytest.mark.parametrize("text", ["const odd = ²;", "const size = <p>100 m²</p>", "x = 5²", "const y = ٣"])
 def test_a_character_that_only_looks_like_a_digit_does_not_stop_the_reader(text):
     assert js.tokenize(text)
+
+
+@pytest.mark.parametrize("prefix", [
+    'NAME = """\napp.orphan\n""".strip()\n',
+    'NAME = "app.or" "phan"\n',
+])
+def test_import_by_a_quoted_name_in_reached_code(change, prefix):
+    loader = prefix + "from importlib import import_module\nloaded = import_module(NAME)\n"
+    assert not paths(change(PY, {"app/orphan.py": LOGIC, "app/alpha.py": loader}))
+
+
+def test_reach_copy_describes_the_static_search_in_both_languages(change):
+    result = change(PY, {"app/orphan.py": LOGIC})
+    for lang, claim in [("en", "No test imports"), ("ru", "Ни один тест не импортирует")]:
+        assert claim not in "\n".join(review_map.render(result, lang))
+
+
+def test_one_megabyte_line_with_repeated_names_is_scanned_once(change):
+    import time
+
+    # One identifier repeated in a comment must not hide the candidate.
+    text = "#" + (" orphan" * 142_857)
+    start = time.monotonic()
+    assert paths(change({**PY, "app/alpha.py": text}, {"app/orphan.py": LOGIC})) == ["app/orphan.py"]
+    assert time.monotonic() - start < 10
+
+
+def test_decoded_string_in_a_test_can_import_the_candidate(change):
+    extra = {"tests/test_more.py": 'from importlib import import_module\nx = import_module("app.or" "phan")\n'}
+    assert not paths(change(PY, {"app/orphan.py": LOGIC, **extra}))
+
+
+def test_conftest_suffix_on_product_code_does_not_create_a_test_root(change):
+    files = dict(PY)
+    files["app/notconftest.py"] = files.pop("tests/test_app.py")
+    assert not paths(change(files, {"app/orphan.py": LOGIC}))
+
+
+def test_hostile_filename_stays_in_one_code_span_in_both_languages(change):
+    path = "app/x`|\n### injected [link](x)\u202ey.py"
+    result = change(PY, {path: LOGIC})
+    for lang in ("en", "ru"):
+        rows = [line for line in review_map.render(result, lang) if "injected" in line]
+        assert len(rows) == 2  # size-ranked row and import-reach row
+        for row in rows:
+            assert "`app/x'¦�### injected [link](x)�y.py`" in row
+            assert len(row.splitlines()) == 1
+
+
+def test_short_filename_does_not_mask_a_longer_quoted_name(change):
+    result = change(TS, {"src/foo.ts": JS, "src/foo-bar.ts": JS,
+                         "src/alpha.ts": "export const lazy = () => import(`./foo-bar`)\n"})
+    assert "src/foo-bar.ts" not in paths(result)

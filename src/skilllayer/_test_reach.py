@@ -33,7 +33,7 @@ class Unreached:
 def _reached(links: code.Links) -> set[str]:
     """Everything the tests import, over any number of files. Python also runs the packages above a module."""
     seen: set[str] = set()
-    pending = [p for p in links.all if is_test_path(p) or p.endswith("conftest.py")]
+    pending = [p for p in links.all if is_test_path(p) or PurePosixPath(p).name == "conftest.py"]
     while pending:
         path = pending.pop()
         if path in seen:
@@ -75,6 +75,26 @@ def _has_logic(path: str, text: str | None) -> bool:
                for i, t in enumerate(toks))
 
 
+def _mention_texts(path: str, text: str, test: bool):
+    if test:
+        yield text  # include comments, commands and fixture data
+    if path.endswith(code.PY_SUFFIXES):
+        parsed = code.parse_python(text)
+        if parsed is not None:
+            for node in ast.walk(parsed):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    yield node.value
+    elif path.endswith(code.JS_SUFFIXES):
+        try:
+            for token in tokenize(text):
+                if token.kind in {"str", "tmpl"}:
+                    yield token.text
+        except (Unreadable, RecursionError):
+            yield text
+    elif not test:
+        yield text
+
+
 def find(files: list[Changed], tree: code.Tree, links: code.Links) -> list[Unreached]:
     candidates = [f for f in files if f.kind == "code" and f.path.endswith(_LANGUAGES) and f.status != "D" and f.lines and not f.renamed_unchanged
                   and f.path in links.all and f.path not in links.unreadable and not _NOT_PRODUCT.search(f.path)]
@@ -112,35 +132,35 @@ def find(files: list[Changed], tree: code.Tree, links: code.Links) -> list[Unrea
         return []
     # A test that names the file may load it in a way that imports do not show: a string, a command, a plugin.
     names = {_name(row.file.path) for row in rows}
-    word = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(sorted(map(re.escape, names))) + r")(?![A-Za-z0-9_])")
+    spellings = (re.escape(name) for name in sorted(names, key=len, reverse=True))
+    word = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(spellings) + r")(?![A-Za-z0-9_])")
     mentioned: set[str] = set()
     for path in tree.blobs:
         test = is_test_path(path)
-        if not test and path not in reached or mentioned >= names:
+        if len(mentioned) == len(names):
+            return []
+        if not test and path not in reached:
             continue
         if tree.blobs[path][1] > code.MAX_FILE_BYTES:
             continue
         text = tree.text(path) or ""
-        for match in word.finditer(text):
-            # In code reached by the tests only a quoted name counts: "pkg.name", "./name".
-            around = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
-            if test or around.count('"') % 2 or around.count("'") % 2 or around.count("`") % 2:
-                mentioned.add(match.group(1))
+        for fragment in _mention_texts(path, text, test):
+            mentioned.update(match[0] for match in word.finditer(fragment))
     rows = [row for row in rows if _name(row.file.path) not in mentioned]
     return sorted(rows, key=lambda row: (-row.file.lines, row.file.path))
 
 
 _RU = {
-    "title": "### Код, который тесты не импортируют",
-    "note": "Ни один тест не импортирует эти файлы, даже через другие файлы, хотя соседние файлы тесты импортируют. Запуск "
-            "программы командой или по сети здесь не виден.",
+    "title": "### Файлы без найденного пути импорта из тестов",
+    "note": "По распознанным импортам из тестовых файлов и conftest.py видны пути к соседним файлам. "
+            "К перечисленным файлам таких путей не найдено. Динамическая загрузка и запуск программы могут быть не видны.",
     "columns": "| Файл | Строк (+/−) | Соседние файлы, до которых доходят тесты |",
     "side": "{hit} из {total} в `{directory}`", "root": "корень", "more": "…и ещё {n}.",
 }
 _EN = {
-    "title": "### Code that tests do not import",
-    "note": "No test imports these files, not even through other files, although tests do import their neighbours. Running "
-            "the program as a command or over the network is not visible here.",
+    "title": "### Files without a detected import path from tests",
+    "note": "Recognized imports from test files and conftest.py lead to neighbouring files. The map found no such path "
+            "to the files listed here. Dynamic loading and program execution can escape this check.",
     "columns": "| File | Lines (+/−) | Neighbouring files that tests reach |",
     "side": "{hit} of {total} in `{directory}`", "root": "root", "more": "…and {n} more.",
 }

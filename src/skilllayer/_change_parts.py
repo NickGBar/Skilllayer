@@ -46,7 +46,7 @@ def _components(graph: dict[str, set[str]], skip: str | None = None) -> list[lis
 
 
 def _least(total: int) -> int:
-    return max(MIN_CODE_LINES, total * MIN_CUT_SHARE // 100)
+    return max(MIN_CODE_LINES, (total * MIN_CUT_SHARE + 99) // 100)
 
 
 def _separator(group: list[str], graph: dict[str, set[str]], weight: dict[str, int]) -> str | None:
@@ -158,11 +158,11 @@ _RU = {
     "separate": "Части можно читать по отдельности: прямых импортов между ними не найдено.",
     "scope": "Через неизменённые файлы, данные и настройки они всё ещё могут быть связаны.",
     "columns": "Основные каталоги | Файлов | Строк (+/−) | Тесты в изменении | С чего начать",
-    "folded": "Мелких групп: {0}, файлов в них: {1}.",
+    "folded": "Других групп: {0}, файлов в них: {1}.",
     "outside": "Не вошли в части",
     "docs": "документы", "config": "настройки", "generated": "сгенерированные",
     "data": "данные", "unsupported": "другие языки", "unread": "не разобраны",
-    "unlinked": "код и тесты без импортов внутри изменения", "more": "и ещё {n}",
+    "unlinked": "код и тесты без найденных связей с другими файлами в группах", "more": "и ещё {n}",
 }
 _EN = {
     "title": "### Parts of the change",
@@ -171,11 +171,11 @@ _EN = {
     "separate": "The parts can be read separately: no direct imports between them were found.",
     "scope": "They may still be connected through unchanged files, data or settings.",
     "columns": "Main directories | Files | Lines (+/−) | Changed tests | Start with",
-    "folded": "Smaller groups: {0} ({1} files).",
+    "folded": "Other groups: {0} ({1} files).",
     "outside": "Not in any part",
     "docs": "docs", "config": "settings", "generated": "generated",
     "data": "data", "unsupported": "other languages", "unread": "unparsed",
-    "unlinked": "code and tests with no imports inside the change", "more": "and {n} more",
+    "unlinked": "code and tests without a detected link to another grouped file", "more": "and {n} more",
 }
 
 

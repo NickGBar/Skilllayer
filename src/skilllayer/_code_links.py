@@ -265,6 +265,7 @@ class Resolver:
                 if known and known != path and known != path + "i" and path != known + "i":
                     self.modules[name] = None  # two files claim the name: do not guess
         self.aliases: list[tuple[str, str, list[str]]] = []  # (directory of the config, pattern, targets)
+        self.ts_bases: dict[str, str | None] = {}
         self.js_packages: dict[str, str] = {}
         configs = [p for p in tree.blobs if "node_modules/" not in p
                    and (PurePosixPath(p).name in _CONFIG_NAMES or PurePosixPath(p).name == "package.json")]
@@ -272,6 +273,9 @@ class Resolver:
         for path in configs:
             directory = str(PurePosixPath(path).parent)
             directory = "" if directory == "." else directory
+            tsconfig = PurePosixPath(path).name == "tsconfig.json"
+            if tsconfig:
+                self.ts_bases[directory] = None
             try:
                 data = _json_with_comments(tree.text(path) or "{}")
                 if path.endswith("package.json"):
@@ -280,6 +284,8 @@ class Resolver:
                     continue
                 options = data.get("compilerOptions") or {}
                 base = _join(directory, options.get("baseUrl") or ".")
+                if tsconfig and isinstance(options.get("baseUrl"), str):
+                    self.ts_bases[directory] = base
                 for pattern, targets in (options.get("paths") or {}).items():
                     self.aliases.append((directory, pattern, [_join(base, t) for t in targets]))
             except (ValueError, AttributeError, TypeError):
@@ -325,6 +331,14 @@ class Resolver:
             for target in targets:
                 if found := _module_file(target.replace("*", middle, 1), exists):
                     return found
+        if self.ts_bases and path.endswith((".ts", ".tsx", ".mts", ".cts")):
+            for parent in PurePosixPath(path).parents:
+                directory = "" if parent == PurePosixPath(".") else str(parent)
+                if directory in self.ts_bases:
+                    base = self.ts_bases[directory]
+                    if base is not None and (found := _module_file(_join(base, module), exists)):
+                        return found
+                    break
         for name in (module, "/".join(module.split("/")[:2]), module.split("/")[0]):
             if name in self.js_packages:
                 directory, rest = self.js_packages[name], module[len(name):].lstrip("/")
@@ -361,6 +375,9 @@ def read_links(tree: Tree, paths=None, resolver: Resolver | None = None) -> Link
             for module, names, level, when, guarded in specs:
                 targets = resolver.python(path, module, names, level)
                 every |= targets
+                if names and module and targets:
+                    # A from-import can load both a package initializer and a child module.
+                    every.update(resolver.python(path, module, (), level))
                 if not guarded:
                     resolved[(module, names, level)] = targets
                 if when != "type" and not path.endswith(".pyi"):
@@ -446,18 +463,23 @@ _KEEP_ARGUMENTS = {"contextlib.contextmanager", "contextlib.asynccontextmanager"
 
 def _standard_names(tree: ast.Module) -> dict[str, str]:
     """Names bound once in the module, by a plain import: local name -> what it is."""
-    bound: dict[str, list[str]] = {}
+    imported = {}
     for item in tree.body:
         if isinstance(item, (ast.Import, ast.ImportFrom)):
             for alias in item.names:
                 full = f"{'.' * item.level}{item.module or ''}.{alias.name}" if isinstance(item, ast.ImportFrom) else alias.name
-                bound.setdefault(alias.asname or alias.name, []).append(full)
+                imported[alias.asname or alias.name] = full
+    bound = Counter()
     for node in ast.walk(tree):
-        name = (node.id if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-                else node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else None)
-        if name in bound:
-            bound[name].append("")
-    return {name: full[0] for name, full in bound.items() if len(full) == 1}
+        if isinstance(node, ast.alias):
+            if node.name == "*":
+                return {}
+            bound[node.asname or node.name.split(".")[0]] += 1
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bound[node.id] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound[node.name] += 1
+    return {name: full for name, full in imported.items() if bound[name] == 1}
 
 
 def _decorators(node, standard: dict[str, str]) -> list[str]:
@@ -931,6 +953,8 @@ class Uses:
 def _dotted(node) -> str:
     parts = []
     while isinstance(node, ast.Attribute):
+        if len(parts) >= 64:
+            return ""  # indexing every full prefix of a deep chain takes quadratic space
         parts.append(node.attr)
         node = node.value
     return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else ""
@@ -1035,7 +1059,7 @@ def _js_uses(body: _JsBody, local: dict[str, int], modules: dict[str, set[str]],
     for i in sorted(i for name in {*local, *modules} for i in body.places.get(name, ())):
         tok, after = toks[i], i + 1
         previous = toks[i - 1].text if i else ""
-        if tok.text in modules and previous != "." and after + 1 < n and toks[after].text == "." and toks[after + 1].text in modules[tok.text]:
+        if tok.text in modules and previous not in {".", "?."} and after + 1 < n and toks[after].text == "." and toks[after + 1].text in modules[tok.text]:
             uses.append(Use(tok.line))
             after += 2
         elif tok.text not in local or previous in {".", "function", "?."}:

@@ -27,6 +27,7 @@ _TOKEN = re.compile(r"""\s+|//[^\n]*|/\*|(?:br|cr|r)(\#{0,255})"|(?:b|c)?"|(?:r\
 _COMMENT = re.compile(r"/\*|\*/")
 _CHAR = re.compile(r"'(?:[^'\\\n]|\\(?:u\{[0-9a-fA-F_]{1,8}\}|x[0-9a-fA-F]{2}|.))'")
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
+_CFG_NEVER = ["cfg", "(", "any", "(", ")", ")"]
 _KINDS = {"fn", "struct", "enum", "trait", "const", "static", "type", "union", "macro_rules"}
 _STANDARD_ATTR = {"cfg", "path", "allow", "warn", "deny", "forbid", "doc", "repr", "inline",
                   "must_use", "test", "ignore", "cold", "no_mangle", "macro_export", "deprecated",
@@ -174,13 +175,16 @@ class Item:
 @dataclass
 class Body:
     items: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))
+    conditional: set[str] = field(default_factory=set)
     mods: dict = field(default_factory=lambda: defaultdict(list))
     externs: dict = field(default_factory=dict)
     aliases: dict[str, list[tuple[str, ...]]] = field(default_factory=lambda: defaultdict(list))
     refs: list[Reference] = field(default_factory=list)
     open: bool = False  # a public glob or a rewritten module could supply further names
     macros: list[str] = field(default_factory=list)  # macro calls between the items: they can define names too
-    makers: set[str] = field(default_factory=set)  # attribute and derive macros: they may add names next to the item
+    includes: set[str] = field(default_factory=set)
+    macro_rules: list[tuple[str, ...]] = field(default_factory=list)
+    makers: Counter[str] = field(default_factory=Counter)  # attribute and derive macro invocations
     glob: bool = False  # a private glob: further names for this module and the ones inside it
     has_test: bool = False
     restricted: dict[str, str] = field(default_factory=dict)
@@ -244,7 +248,11 @@ class Reader:
         block_depth = 0
         while i < end:
             if w[i] == "#" and w[i+1] == "[":
-                i = self.pairs[i+1] + 1
+                close = self.pairs[i+1]
+                disabled = w[i+2:close] == _CFG_NEVER
+                i = close + 1
+                if disabled:
+                    i = self.end(i, end, {";", ",", "}", ")", "]"})
                 continue
             if w[i] == "{":
                 block_depth += 1
@@ -341,8 +349,9 @@ class Reader:
     def read(self, start, end, depth=0, test=False, owner=""):
         if depth >= MAX_DEPTH:
             raise Unreadable()
-        w, body, i = self.w, Body(), start
+        w, module, i = self.w, Body(), start
         while i < end:
+            body = module
             attrs, item_test, path, opaque = set(), test, None, False
             while w[i] == "#":
                 inner = w[i+1] == "!"
@@ -351,6 +360,12 @@ class Reader:
                     raise Unreadable()
                 close = self.pairs[j]
                 attr = w[j+1]
+                if attr == "cfg" and w[j+1:close] == _CFG_NEVER:
+                    if inner:
+                        return Body()
+                    body = Body()  # consume this item without recording its names or callers
+                if attr == "cfg_attr" and "path" in w[j+2:close]:
+                    path = ""  # the active module may live in another file
                 if attr == "path" and attr in attrs:
                     path = ""
                 attrs.add(attr)
@@ -364,7 +379,7 @@ class Reader:
                 opaque |= attr not in _STANDARD_ATTR and not inner
                 if not inner and (attr not in _STANDARD_ATTR or attr == "cfg_attr"
                                   or attr == "derive" and not _STANDARD_DERIVE.issuperset(w[j+2:close])):
-                    body.makers.add(" ".join(w[j:close]))
+                    body.makers[" ".join(w[j:close])] += 1
                 i = close + 1
             public = w[i] == "pub"
             access = "pub" if public else "private"
@@ -445,15 +460,24 @@ class Reader:
                     self.refs(body, name_at+1, self.pairs.get(stop, stop), item_test)
                 if kind == "macro_rules":
                     public = "macro_export" in attrs
+                    body.macro_rules.append(tuple(w[i:self.pairs.get(stop, stop) + 1]))
                 key = owner + "::" + name if owner else name
+                if kind == "fn" and ("cfg" in attrs or "cfg_attr" in attrs):
+                    body.conditional.add(key)
                 body.visibility(key, "pub" if kind == "macro_rules" and public else access)
                 body.items[key].append(Item(kind, public, count))
             else:
                 # Unknown item-position syntax, including include! and proc macros.
                 stop = self.end(i, end, {";", "{"})
+                if kind == "include" and w[i+1] == "!":
+                    value = w[i+3]
+                    if self.pairs.get(i+2) == i+4 and value.startswith('"') and "\\" not in value:
+                        body.includes.add(value[1:-1])
+                    else:
+                        body.open = True  # generated source, possibly from outside the tree
                 body.macros.append(" ".join(w[i:self.pairs.get(stop, stop) + 1]))
             i = self.pairs.get(stop, stop) + 1
-        return body
+        return module
 
 
 def _join(directory, path, opaque=()):
@@ -906,12 +930,37 @@ class Signature:
         return f"fn {name}({args})"
 
 
-def _signature(items):
+def _signature(body, name):
     """Read all cfg alternatives once, even when many files call this item."""
+    items = body.items.get(name)
     if not items or not all(s.public and s.kind == items[0].kind for s in items):
         return None
+    if name in body.conditional and (body.glob or body.macros):
+        return Signature(items[0].kind, None)  # a fallback in another configuration may accept the call
     counts = {s.count for s in items}
     return Signature(items[0].kind, items[0].count if len(counts) == 1 else None)
+
+
+def _uncertain_modules(before, after):
+    """Modules where expansion could supply a name missing from the written items."""
+    def macro_rules(index):
+        return {key: module.body.macro_rules for key, module in index.modules.items() if module.body.macro_rules}
+
+    def included(tree, file, path):
+        return tree.blobs.get(_join(posixpath.dirname(file), path, tree.opaque))
+
+    old_rules, new_rules = macro_rules(before), macro_rules(after)
+    changed_rules = {key[0] for key in old_rules.keys() | new_rules.keys() if old_rules.get(key) != new_rules.get(key)}
+    uncertain_modules = set()
+    for key in before.modules.keys() & after.modules.keys():
+        old_module, head = before.modules[key], after.modules[key]
+        base = old_module.body
+        if (head.body.open or head.body.macros != base.macros or not head.body.makers <= base.makers
+                or any(not (blob := included(after.tree, head.file, p))
+                       or blob != included(before.tree, old_module.file, p) for p in head.body.includes)
+                or head.body.macros and (key[0] in changed_rules or changed_rules.intersection(head.crate.deps.values()))):
+            uncertain_modules.add(key)
+    return uncertain_modules
 
 
 def compare(before, after, changes):
@@ -920,6 +969,7 @@ def compare(before, after, changes):
     moved = {f.old_path for f in changes if f.status in "DR" and f.old_path not in after.tree}
     changed = {f.old_path: f.path for f in changes if f.status in "MR"}
     places, lost = defaultdict(dict), defaultdict(set)
+    uncertain_modules = _uncertain_modules(before, after)
     signatures = {}
     for file in sorted((before.witnesses.keys() & after.witnesses.keys()) - touched):
         old_refs = before.witnesses[file]
@@ -946,8 +996,7 @@ def compare(before, after, changes):
             if not head_home or head_home.file != changed[home.file]:
                 continue
             if old.binding not in signatures:
-                signatures[old.binding] = (_signature(home.body.items.get(name)),
-                                           _signature(head_home.body.items.get(name)))
+                signatures[old.binding] = (_signature(home.body, name), _signature(head_home.body, name))
             previous, current = signatures[old.binding]
             if previous is None or new.binding.name != name:
                 continue
@@ -959,8 +1008,7 @@ def compare(before, after, changes):
             if new.binding.missing:
                 if previous.kind == "macro_rules" and home.crate.root in after.open_crates:
                     continue
-                if head_home.body.open or "::" in name or (
-                        head_home.body.macros != home.body.macros or head_home.body.makers - home.body.makers):
+                if head_home.key in uncertain_modules or "::" in name:
                     continue
                 if ref.kind == "call" and previous.kind not in {"fn", "struct"}:
                     continue

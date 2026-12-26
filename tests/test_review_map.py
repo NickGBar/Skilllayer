@@ -776,3 +776,37 @@ def test_many_decorated_functions_are_read_in_reasonable_time():
     start = time.time()
     code.python_interface(text)
     assert time.time() - start < 10
+
+
+def test_conditional_rebinding_of_standard_decorator(change):
+    prefix = ("from functools import cache\n"
+              "if True:\n    from adapters import flexible as cache\n"
+              "@cache\n")
+    before = {"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP,
+              "adapters.py": "def flexible(fn): return lambda *args: args[0]\n"}
+    assert not change(before, {"lib/core.py": prefix + "def load(path, strict): return path\n"}).breaks
+
+
+def test_optional_member_is_not_the_imported_js_namespace(change):
+    before = {"api.js": "export function read(x) {}", "caller.js":
+              "import * as api from './api.js';\nexport function run(other){ other?.api.read(1); }"}
+    assert not change(before, {"api.js": "export const replacement = 1;"}).breaks
+
+
+def test_attribute_chain_does_not_store_quadratic_prefix_text():
+    # A small, valid caller used to keep a separate long string for every prefix.
+    text = "api.read" + ".attribute" * 900
+    body = code._PythonBody(code.parse_python(text))
+    assert "api.read" in body.attributes
+    assert sum(map(len, body.attributes)) <= 64 * len(text)
+
+
+def test_deep_python_and_javascript_input_terminates_in_a_child_process():
+    import sys
+
+    script = ("from skilllayer import _code_links as code\n"
+              "tree = code.parse_python('obj' + '.attribute' * 100_000)\n"
+              "if tree is not None: code._PythonBody(tree)\n"
+              "assert code.js_interface('export const x = ' + '('.join(['f'] * 5000) + ')' * 4999)"
+              " is not None\n")
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)

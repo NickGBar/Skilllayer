@@ -80,7 +80,7 @@ def test_left_out_files_have_reasons_and_cannot_supply_size_or_test_ownership(ch
     assert result.parts.excluded == {"config": 1, "docs": 1, "generated": 1, "data": 1,
                                      "unsupported": 1, "unread": 1, "unlinked": 2}
     assert "test_core.py" not in block(result)
-    assert "без импортов внутри изменения" in block(result, "ru")
+    assert "без найденных связей" in block(result, "ru")
 
 
 def test_one_changed_type_barrel_between_substantial_groups(change):
@@ -117,7 +117,7 @@ def test_small_disconnected_group_does_not_hide_the_one_file_cut(change):
                          "registry.py": "from a import core\nfrom b import core\n"})
     assert result.parts.shared == "registry.py"
     assert [len(g) for g in result.parts.groups] == [2, 2]
-    assert "Smaller groups: 1 (2 files)." in block(result)
+    assert "Other groups: 1 (2 files)." in block(result)
 
 
 @pytest.mark.parametrize("files", [
@@ -157,7 +157,7 @@ def test_folded_rows_and_hostile_paths(change):
     result = change({}, files)
     text = block(result)
     assert len(result.parts.groups) == 6
-    assert "Smaller groups: 2 (4 files)." in text
+    assert "Other groups: 2 (4 files)." in text
     assert "a'¦�#/core.py" in text
     assert "|\n#" not in block(result, "ru")
 
@@ -209,3 +209,32 @@ def test_long_chain_uses_one_cut_without_recursion():
     result = parts.find(files, code.Links(), links)
     assert result.shared == "m1000.py"
     assert [len(g) for g in result.groups] == [1000, 1000]
+
+
+def test_cut_requires_at_least_one_tenth_including_fractional_lines(change):
+    result = change({}, {**pair("a", 899), **pair("b", 100),
+                         "registry.py": "from a import core\nfrom b import core\n"})
+    assert result.parts is None  # 100 of 1001 changed code lines
+
+
+def test_python_import_from_package_links_its_initializer(change):
+    files = {"pkg/__init__.py": "import helper\n" + body("init", 250), "helper.py": "X=1\n",
+             "pkg/sub.py": body("sub", 250), "caller.py": "from pkg import sub\n"}
+    result = change({}, files)
+    assert result.parts is None or result.parts.shared is not None
+
+
+def test_folded_copy_also_applies_to_equal_sized_groups(change):
+    files = {p: content for d in "abcdefg" for p, content in pair(d, 90).items()}
+    result = change({}, files)
+    assert result.parts.folded_groups == 1
+    assert "Smaller" not in block(result) and "Мелких" not in block(result, "ru")
+
+
+def test_reciprocal_typescript_baseurl_imports_join_the_same_group(change):
+    files = {"tsconfig.json": '{"compilerOptions":{"baseUrl":"./src"}}'}
+    for side, other in [("one", "two"), ("two", "one")]:
+        files[f"src/{side}/core.ts"] = f"import '{other}/core'\n" + "// code\n" * 250
+        files[f"src/{side}/entry.ts"] = "import './core'\n"
+    result = change({}, files)
+    assert result.parts is None

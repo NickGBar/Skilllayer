@@ -766,3 +766,14 @@ def test_a_new_package_whose_jest_section_reaches_outside_is_listed(repo):
     manifest = json.dumps({"name": "example", "jest": {"roots": ["../../src"]}})
     status, _ = protected(repo, {}, {"examples/fresh/package.json": manifest}, "examples/fresh/package.json")
     assert status in {"needs_human_review", "weakening"}
+
+
+@pytest.mark.parametrize("precision", ["²", "customPrecision", "9" * 5000])
+def test_precision_comparison_handles_nonliteral_and_large_inputs(precision):
+    def expectation(p):
+        return js.Expect("value", "toBeCloseTo", "0.3 , " + p, False, "", 1)
+    assert not js._weaker(expectation("8"), expectation(precision))
+
+
+def test_numeric_token_does_not_consume_non_ascii_digits():
+    assert js.tokenize("1٣")[0].text == "1"
