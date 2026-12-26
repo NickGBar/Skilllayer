@@ -106,7 +106,8 @@ Details, trust boundaries and the measurement: [docs/GATE.md](docs/GATE.md).
 - **`skilllayer cases`** — a case log for pilots: label whether each stop by the gate was right
   and get the false-positive share. [docs/GATE.md](docs/GATE.md#case-log).
 - **`skilllayer review-packet`** — a Markdown summary for the reviewer built from git and a
-  matching gate receipt. [docs/REVIEW_PACKET.md](docs/REVIEW_PACKET.md) (in Russian).
+  matching gate receipt, with a map of a large change: where to start, which parts can be read
+  separately, where an old call was left behind. [docs/REVIEW_PACKET.md](docs/REVIEW_PACKET.md) (in Russian).
 - **`skilllayer context clean`** — replace client names, personal data and secrets before context
   goes to a model, prove Python logic unchanged, restore the answer.
   [docs/CONTEXT_CLEAN.md](docs/CONTEXT_CLEAN.md).

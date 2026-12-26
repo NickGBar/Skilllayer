@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-26
+
+A map for reading large changes, such as the ones coding agents produce. The gate checks the same things as
+0.4.2; only the two JavaScript fixes below touch it. Pilots pin this version: `pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.5.0`.
 
 - `skilllayer review-packet` now carries a map of the change, counted from git and imports; no AI, nothing
   is executed. Python, JavaScript, TypeScript and Rust.
@@ -12,7 +15,13 @@
   - Changed files without a detected import path from the tests, named only where tests do reach most of the
     neighbouring files.
   - New import cycles and new dependencies between directories.
-- Fix: the JavaScript reader stopped with an error at characters such as `²` outside quotes.
+- Measured once on 20 Python projects the map was not tuned on: 330 of 361 deliberate breaks found (a renamed
+  function, a new required keyword argument), 0 of 387 harmless edits reported, no crash on 300 real changes,
+  median 1.5 s per change. This covers "places left behind". The sections about parts and about import paths
+  from tests were corrected after that run and have not been measured on new projects yet.
+- Fix: the JavaScript reader stopped with an error at characters such as `²` outside quotes. The number of
+  digits in `toBeCloseTo` is compared only when it is written as a plain number.
+- `docs/PILOT_RU.md`: how to build the map for a large change.
 
 ## 0.4.2 — 2026-12-20
 

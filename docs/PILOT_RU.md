@@ -48,16 +48,16 @@
 ## Шаг 1. Установка
 
 ```bash
-pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.4.2
+pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.5.0
 ```
 
-Метка `v0.4.2` фиксирует версию на весь пилот: всё, что мы посчитаем, будет
+Метка `v0.5.0` фиксирует версию на весь пилот: всё, что мы посчитаем, будет
 относиться к одной версии. Обновляемся, только когда договоримся.
 
 Проверить:
 
 ```bash
-skilllayer --version   # 0.4.2
+skilllayer --version   # 0.5.0
 skilllayer gate --help
 ```
 
@@ -110,7 +110,7 @@ skilllayer gate --base origin/main --mode warn --lang ru \
 
 В скопированном файле поставьте ту же версию, что в шаге 1: замените
 `git+https://github.com/NickGBar/Skilllayer.git` на
-`git+https://github.com/NickGBar/Skilllayer.git@v0.4.2` (на GitHub — в строке
+`git+https://github.com/NickGBar/Skilllayer.git@v0.5.0` (на GitHub — в строке
 `pip install`, на GitLab — в переменной `SKILLLAYER_PIP_SPEC`). Иначе CI поставит
 последнюю версию из `main`.
 
@@ -148,6 +148,21 @@ SIEM и скрипты читались одинаково на любом яз�
 Шаблон GitLab запрашивает имя автора MR через API вашего GitLab.
 Установку пакетов и сетевые обращения команд проекта определяет ваша
 конфигурация. Подробности — [TELEMETRY_PRIVACY.md](TELEMETRY_PRIVACY.md).
+
+## Большое изменение: карта для ревьюера
+
+Если агент принёс изменение на тысячи строк, соберите для ревьюера карту:
+
+```bash
+skilllayer review-packet --base origin/main --head HEAD --lang ru \
+  --output ../review-packet.md
+```
+
+В файле будет видно, с каких файлов начать, какие части можно читать отдельно и
+где за пределами изменения остался старый вызов или импорт. Связи считаются для
+Python, JavaScript, TypeScript и Rust. Карта строится на вашей машине по git и
+импортам, без ИИ; код проекта не запускается, проверки гейта она не меняет.
+Подробности — [REVIEW_PACKET.md](REVIEW_PACKET.md).
 
 ## По ходу пилота: разметить срабатывания
 
