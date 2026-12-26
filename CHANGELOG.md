@@ -9,7 +9,8 @@
     ties them together, if there is one.
   - Places left behind: files outside the change that still use a removed function, a moved file, or call a
     function with arguments that no longer fit.
-  - Changed code that no test imports, named only where tests do import most of the neighbouring files.
+  - Changed files without a detected import path from the tests, named only where tests do reach most of the
+    neighbouring files.
   - New import cycles and new dependencies between directories.
 - Fix: the JavaScript reader stopped with an error at characters such as `²` outside quotes.
 
