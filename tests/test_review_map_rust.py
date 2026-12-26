@@ -522,3 +522,13 @@ def test_private_glob_cannot_reexport_a_removed_conditional_enum(change):
     before = project(prefix + "#[cfg(unix)] pub enum E { A }",
                      "#[cfg(unix)] use crate::api::E;")
     assert places(change(before, {API: prefix})) == [("E", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("attribute, found", [
+    ("cfg_attr(not(windows), allow(unused_variables))", [("f", ["src/client.rs:1"])]),
+    ("cfg_attr(windows, cfg(unix))", []),
+])
+def test_only_a_condition_on_the_item_itself_leaves_room_for_a_fallback(change, attribute, found):
+    api = f"use outside::prelude::*; #[{attribute}] pub fn f(x:i32) {{}}"
+    before = project(api, "fn g(){ crate::api::f(1); }")
+    assert places(change(before, {API: api.replace("x:i32", "")})) == found

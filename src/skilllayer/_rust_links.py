@@ -352,7 +352,7 @@ class Reader:
         w, module, i = self.w, Body(), start
         while i < end:
             body = module
-            attrs, item_test, path, opaque = set(), test, None, False
+            attrs, item_test, path, opaque, conditional = set(), test, None, False, False
             while w[i] == "#":
                 inner = w[i+1] == "!"
                 j = i + 1 + inner
@@ -364,6 +364,7 @@ class Reader:
                     if inner:
                         return Body()
                     body = Body()  # consume this item without recording its names or callers
+                conditional |= attr == "cfg" or attr == "cfg_attr" and "cfg" in w[j+2:close]
                 if attr == "cfg_attr" and "path" in w[j+2:close]:
                     path = ""  # the active module may live in another file
                 if attr == "path" and attr in attrs:
@@ -462,7 +463,7 @@ class Reader:
                     public = "macro_export" in attrs
                     body.macro_rules.append(tuple(w[i:self.pairs.get(stop, stop) + 1]))
                 key = owner + "::" + name if owner else name
-                if kind == "fn" and ("cfg" in attrs or "cfg_attr" in attrs):
+                if kind == "fn" and conditional:
                     body.conditional.add(key)
                 body.visibility(key, "pub" if kind == "macro_rules" and public else access)
                 body.items[key].append(Item(kind, public, count))
