@@ -108,12 +108,24 @@ def find(files: list[Changed], before: Links, after: Links) -> Parts | None:
 
     # Translate base targets only. The old spelling may have a different owner at head.
     old_names = {f.old_path: f.path for f in eligible.values() if f.status in {"D", "R", "M", "T"}}
+    deleted_rust = {f.old_path for f in eligible.values() if f.status == "D" and f.path.endswith(".rs")}
     graph: dict[str, set[str]] = {}
     visited = 0
     for path, f in eligible.items():
         deleted = f.status == "D"
-        targets = (before if deleted else after).all[path]
+        links = before if deleted else after
+        targets = links.all[path]
+        if links.rust and path in links.rust.possible_imports:
+            targets = targets | links.rust.possible_imports[path]
         visited += len(targets)
+        if deleted_rust and before.rust and f.status in {"M", "R", "T"} and f.old_path.endswith(".rs"):
+            # A surviving importer can remove its last reference in the same
+            # change that deletes the target. Only the base can supply this edge.
+            previous = before.all.get(f.old_path, set())
+            if f.old_path in before.rust.possible_imports:
+                previous = previous | before.rust.possible_imports[f.old_path]
+            visited += len(previous)
+            targets = targets | (previous & deleted_rust)
         if visited > MAX_TARGETS:
             return None
         for target in targets:

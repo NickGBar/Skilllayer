@@ -532,3 +532,283 @@ def test_only_a_condition_on_the_item_itself_leaves_room_for_a_fallback(change, 
     api = f"use outside::prelude::*; #[{attribute}] pub fn f(x:i32) {{}}"
     before = project(api, "fn g(){ crate::api::f(1); }")
     assert places(change(before, {API: api.replace("x:i32", "")})) == found
+
+
+FORWARD = 'macro_rules! gate { ($($i:item)*) => { $( #[cfg(feature="a")] $i )* } }'
+IDENTITY = 'macro_rules! plain { ($($i:item)*) => { $($i)* } }'
+META = 'macro_rules! selected { (#![$m:meta] $($i:item)*) => { $( #[$m] $i )* } }'
+
+
+@pytest.mark.parametrize("declarations", [
+    FORWARD + " gate! { pub(crate) mod api; }",
+    FORWARD + " gate! { gate! { mod api; } }",
+    META + ' selected! { #![cfg(feature="a")] pub(crate) mod api; }',
+    META + ' macro_rules! gate { ($($i:item)*) => { selected! { #![cfg(unix)] $($i)* } } } gate! { mod api; }',
+    IDENTITY + " plain! {" + FORWARD + "} gate! { mod api; }",
+    IDENTITY + " macro_rules! gate { ($($i:item)*) => { $(plain! { $i })* } } gate! { mod api; }",
+    FORWARD + " gate! { mod api; } #[cfg(windows)] mod api;",
+])
+def test_forwarded_module_has_an_external_witness(change, declarations):
+    before = project("pub struct Entry;", "use crate::api::Entry;", declarations + " mod client;")
+    assert places(change(before, {API: "pub struct Renamed;"})) == [("Entry", ["src/client.rs:1"])]
+    assert not change(before, {API: "// docs\n" + before[API]}).breaks
+
+
+def test_forwarded_items_and_reexport_keep_the_import_line(change):
+    before = project(META + '\nselected! { #![cfg(unix)] mod inner; pub use self::inner::Entry; }',
+                     "use crate::api::Entry;")
+    target = "src/api/inner.rs"
+    before[target] = "pub struct Entry;"
+    assert places(change(before, {target: ""})) == [("Entry", [API + ":2", "src/client.rs:1"])]
+
+
+def test_forwarded_function_keeps_conditional_arity_rules(change):
+    before = project(FORWARD + " gate! { pub fn f(x:u8) {} }", "fn run(){crate::api::f(1);}")
+    assert places(change(before, {API: before[API].replace("x:u8", "")})) == [("f", ["src/client.rs:1"])]
+    before[API] += " use external::*;"
+    assert not change(before, {API: before[API].replace("x:u8", "")}).breaks
+
+
+@pytest.mark.parametrize("definition", [
+    "macro_rules! gate { ($($i:item)*) => { mod renamed; } }",
+    "macro_rules! gate { ($($i:item)*) => {} }",
+    "macro_rules! gate { ($($i:item)*) => { $($i)* $($i)* } }",
+    "macro_rules! gate { ($($i:item)*) => { $($i)* }; (x) => { mod extra; } }",
+    "macro_rules! gate { ($($i:tt)*) => { $($i)* } }",
+    "macro_rules! gate { ($($i:item)*) => { $( #[rewrite] $i )* } }",
+    "macro_rules! gate { ($($i:item)*) => { $( #[cfg_attr(x, path=\"other.rs\")] $i )* } }",
+    "macro_rules! gate { ($($i:item)*) => { gate! { $($i)* } } }",
+    "macro_rules! gate { ($($i:item)*) => { outside! { $($i)* } } }",
+    "macro_rules! gate { ($($i:item)*) => { $( #[cfg(any())] $i )* } }",
+])
+def test_unproved_macro_does_not_supply_a_module(change, definition):
+    before = project("pub struct Entry;", "use crate::api::Entry;",
+                     definition + " gate! { mod api; } mod client;")
+    assert not change(before, {API: ""}).breaks
+
+
+@pytest.mark.parametrize("call", [
+    'selected! { #![rewrite] mod api; }',
+    'selected! { #![path="elsewhere.rs"] mod api; }',
+    'selected! { #![cfg(any())] mod api; }',
+    'selected! { mod api; }',
+])
+def test_inner_attribute_cannot_rewrite_or_disable_witness(change, call):
+    before = project("pub fn f(){}", "use crate::api::f;", META + call + "mod client;")
+    assert not change(before, {API: ""}).breaks
+
+
+def test_bad_item_list_is_local_to_one_invocation(change):
+    before = project("pub struct Entry;", "use crate::api::Entry; use crate::other::Kept;",
+                     FORWARD + "gate! { mod api; flag => value } gate! { mod other; } mod client;")
+    before["src/other.rs"] = "pub struct Kept;"
+    assert places(change(before, {API: "", "src/other.rs": ""})) == [("Kept", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("root,found", [
+    ("#[macro_use] mod defs; mod feature; mod client;", True),
+    ("mod feature; #[macro_use] mod defs; mod client;", False),
+    ("mod defs; mod feature; mod client;", False),
+    ("#[macro_use] mod defs; macro_rules! gate { ($($i:item)*) => {} } mod feature; mod client;", False),
+    ("#[macro_use] mod defs; #[cfg(x)] macro_rules! gate { ($($i:item)*) => {} } mod feature; mod client;", False),
+])
+def test_macro_use_follows_module_order_and_shadowing(change, root, found):
+    before = {"Cargo.toml": PACKAGE, "src/lib.rs": root, "src/defs.rs": FORWARD,
+              "src/feature.rs": "gate! { pub struct Entry; }", "src/client.rs": "use crate::feature::Entry;"}
+    expected = [("Entry", ["src/client.rs:1"])] if found else []
+    assert places(change(before, {"src/feature.rs": ""})) == expected
+
+
+def test_delegate_is_shadowed_at_the_call(change):
+    root = IDENTITY + " macro_rules! gate { ($($i:item)*) => { plain! { $($i)* } } }"
+    root += "macro_rules! plain { ($($i:item)*) => {} } gate! { mod api; } mod client;"
+    assert not change(project("pub fn f(){}", "use crate::api::f;", root), {API: ""}).breaks
+
+
+def test_changed_wrapper_proof_is_local_to_its_module(change):
+    before = project("pub struct Entry;", "use crate::api::Entry; use crate::direct::Other;",
+                     "#[macro_use] mod defs; gate! { mod api; } mod direct; mod client;")
+    before.update({"src/defs.rs": FORWARD, "src/direct.rs": "pub struct Other;"})
+    result = change(before, {API: "", "src/direct.rs": "", "src/defs.rs": FORWARD.replace('"a"', '"b"')})
+    assert places(result) == [("Other", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("target", ["src/bin/tool/main.rs", "tests/tool.rs", "examples/tool.rs", "benches/tool.rs"])
+def test_package_target_and_glob_do_not_split_linked_files(change, target):
+    before = {"Cargo.toml": PACKAGE + '[lib]\nname="kit"\n', "src/lib.rs": "pub mod prelude; pub mod theme;",
+              "src/prelude.rs": "pub struct Other;", "src/theme.rs": "pub struct Theme;",
+              target: "use kit::prelude::*; use kit::theme::Theme;"}
+    result = change(before, {"src/theme.rs": "pub struct Theme; // docs"})
+    tree = review_map.code.Tree(change.repo, change.head)
+    links = review_map.code.read_links(tree)
+    assert "src/theme.rs" in links.rust.possible_imports[target] | links.all[target]
+    assert not result.breaks
+    # A local module takes precedence over the external crate.
+    change(before, {target: "mod kit { pub mod theme { pub struct Theme; } } " + before[target]})
+    links = review_map.code.read_links(review_map.code.Tree(change.repo, change.head))
+    assert "src/theme.rs" not in links.rust.possible_imports[target] | links.all[target]
+
+
+def test_parts_retain_qualified_path_to_deleted_dependency(change):
+    root = "src/main.rs"
+    lib, inner = "dep/src/lib.rs", "dep/src/table.rs"
+    before = {"Cargo.toml": PACKAGE + '[dependencies]\nlocal-index={path="dep",optional=true}\n',
+              "dep/Cargo.toml": PACKAGE.replace("sample-lib", "local-index"),
+              lib: "pub mod table; pub use table::Index;\n", inner: "pub struct Index;\n",
+              root: "#[cfg(feature=\"index\")] fn read(_:local_index::Index) {}\nmod helper;\n",
+              "src/helper.rs": "pub fn helper() {}\n"}
+    for path in (lib, inner, root, "src/helper.rs"):
+        before[path] += ("// " + path + "\n") * 150
+    result = change(before, {lib: None, inner: None, root: "mod helper;", "src/helper.rs": "pub fn helper() {}"})
+    base = review_map.code.read_links(review_map.code.Tree(change.repo, change.base))
+    assert {lib, inner} <= base.all[root]
+    assert result.parts and result.parts.shared == root
+    assert not result.breaks and not result.lost
+
+
+def test_glob_shadowing_keeps_possible_library_imports_in_the_parts_graph(change):
+    binary, helper = "src/main.rs", "src/helper.rs"
+    library, theme = "src/lib.rs", "src/theme.rs"
+    before = {"Cargo.toml": PACKAGE, library: "pub mod theme;", theme: "pub struct Theme;",
+              binary: "mod helper; use external::*; use sample_lib::theme::Theme;", helper: "fn run() {}"}
+    changed = {p: before[p] + "\n" + ("// docs\n" * 150) for p in (binary, helper, library, theme)}
+    result = change(before, changed)
+    assert result.parts and result.parts.shared in {binary, theme}
+    assert not result.breaks and not result.lost
+
+
+@pytest.mark.parametrize("prefix", ["self::", "crate::", ""])
+def test_module_and_reexported_function_share_a_spelling(change, prefix):
+    root = "mod api; pub use " + prefix + "api::{api, Entry}; mod client;"
+    before = project("pub fn api() {} pub struct Entry;", "use crate::Entry;", root)
+    assert places(change(before, {API: "pub fn api() {}"})) == [("Entry", ["src/client.rs:1", "src/lib.rs:1"])]
+    assert not change(before, {API: before[API] + " // doc"}).breaks
+
+
+def test_calls_inside_assertion_macros_have_no_proven_arity(change):
+    before = project("pub fn route(x:u8) {}", "use crate::api::route; fn run(){assert_eq!(route(1), ());}")
+    assert not change(before, {API: "pub fn route(x:u8,y:u8) {}"}).breaks
+
+
+@pytest.mark.parametrize("extra", [
+    "use self::A => B;",
+    "pub struct Row => renamed;",
+    "pub const VALUE => renamed;",
+    "type Row;",
+    "fn extra() => other {}",
+    "impl => {}",
+    "let value = 1;",
+    ";",
+])
+def test_unmatched_item_tail_discards_only_its_invocation(change, extra):
+    root = IDENTITY + " plain! { mod api; " + extra + " } plain! { mod direct; } mod client;"
+    before = project("pub struct Entry;", "use crate::api::Entry; use crate::direct::Kept;", root)
+    before["src/direct.rs"] = "pub struct Kept;"
+    assert places(change(before, {API: "", "src/direct.rs": ""})) == [("Kept", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("attribute", ["#[rewrite]", "#[cfg_attr(unix, rewrite)]"])
+def test_rewritten_macro_definition_cannot_certify_items(change, attribute):
+    root = attribute + IDENTITY + " plain! { mod api; } mod client;"
+    assert not change(project("pub struct Entry;", "use crate::api::Entry;", root), {API: ""}).breaks
+
+
+def test_multiple_forwarding_arms_and_two_scopes(change):
+    rules = ("macro_rules! choose { ($($i:item)*) => { $($i)* };"
+             " (#![$a:meta] $($i:item)*) => { $( #[$a] $i )* }; }")
+    root = (rules + " choose! { mod api; } mod client;"
+            " mod hidden { macro_rules! choose { ($($i:item)*) => {} } choose! { pub mod unused; } }")
+    before = project("pub struct Entry;", "use crate::api::Entry; use crate::hidden::unused::Other;", root)
+    before["src/hidden/unused.rs"] = "pub struct Other;"
+    assert places(change(before, {API: "", "src/hidden/unused.rs": ""})) == [("Entry", ["src/client.rs:1"])]
+
+
+def test_conditional_macro_use_may_shadow_an_earlier_binding(change):
+    root = IDENTITY + " #[cfg_attr(unix, macro_use)] mod defs; plain! { mod api; } mod client;"
+    before = project("pub struct Entry;", "use crate::api::Entry;", root)
+    before["src/defs.rs"] = "macro_rules! plain { ($($i:item)*) => {} }"
+    assert not change(before, {API: ""}).breaks
+
+
+def test_delegate_rebound_by_an_earlier_input_item(change):
+    root = (IDENTITY + " macro_rules! relay { ($($i:item)*) => { $( plain! { $i } )* } }"
+            " relay! { macro_rules! plain { ($($i:item)*) => {} } mod api; } mod client;")
+    assert not change(project("pub struct Entry;", "use crate::api::Entry;", root), {API: ""}).breaks
+
+
+def test_changed_wrapper_on_a_reexport_invalidates_its_consumers(change):
+    root = "#[macro_use] mod defs; mod api; mod facade; mod client;"
+    before = project("pub struct Entry;", "use crate::facade::Entry; use crate::api::Entry as Direct;", root)
+    before["src/client.rs"] = before["src/client.rs"].replace("; use", ";\nuse")
+    before.update({"src/defs.rs": FORWARD, "src/facade.rs": "gate! {pub use crate::api::Entry;}"})
+    assert places(change(before, {API: "", "src/defs.rs": FORWARD.replace('"a"', '"b"')})) == [
+        ("Entry", ["src/client.rs:2"])]
+
+
+def test_changed_wrapper_on_a_missing_module_does_not_report_lost(change):
+    before = project("pub struct Entry;", "use crate::api::Entry;",
+                     "#[macro_use] mod defs; gate! { mod api; } mod client;")
+    before["src/defs.rs"] = FORWARD
+    assert not change(before, {API: None, "src/defs.rs": FORWARD.replace('"a"', '"b"')}).lost
+
+
+def test_opaque_macro_can_supply_a_local_crate_name(change):
+    target = "src/main.rs"
+    before = {
+        "Cargo.toml": PACKAGE, "src/lib.rs": "pub mod api;", API: "pub struct Entry;",
+        target: "macro_rules! make { () => { mod sample_lib { pub mod api { pub struct Entry; } } } }"
+                " make! {} use sample_lib::api::Entry;",
+    }
+    assert not change(before, {API: ""}).breaks
+    links = review_map.code.read_links(review_map.code.Tree(change.repo, change.base))
+    assert API in links.rust.possible_imports[target] and API not in links.all[target]
+
+
+def test_doc_wrapper_can_forward_a_macro_definition(change):
+    outer = 'macro_rules! docs { ($($i:item)*) => { $( #[doc="entry"] $i )* } }'
+    root = outer + " docs! {" + FORWARD + "} gate! { mod api; } mod client;"
+    assert places(change(project("pub struct Entry;", "use crate::api::Entry;", root), {API: ""})) == [
+        ("Entry", ["src/client.rs:1"])]
+
+
+def test_reordering_two_definitions_changes_the_witness_condition(change):
+    other = FORWARD.replace('"a"', '"b"')
+    root = "#[macro_use] mod defs; mod api; mod client;"
+    before = project("pub struct Entry;", "gate! { use crate::api::Entry; }", root)
+    before["src/defs.rs"] = FORWARD + other
+    assert not change(before, {API: "", "src/defs.rs": other + FORWARD}).breaks
+
+
+def test_changed_rule_only_silences_its_own_items(change):
+    before = project("gate! { pub struct Wrapped; } pub struct Direct;",
+                     "use crate::api::{Wrapped, Direct};", "#[macro_use] mod defs; mod api; mod client;")
+    before["src/defs.rs"] = FORWARD
+    result = change(before, {API: "", "src/defs.rs": FORWARD.replace('"a"', '"b"')})
+    assert places(result) == [("Direct", ["src/client.rs:1"])]
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+def test_inner_macro_use_exports_in_textual_order(change, shadow):
+    initial, imported = ("", FORWARD) if not shadow else (FORWARD, "macro_rules! gate { ($($i:item)*) => {} }")
+    before = project("pub struct Entry;", "use crate::api::Entry;",
+                     initial + "mod defs; gate! { mod api; } mod client;")
+    before["src/defs.rs"] = "#![macro_use]\n" + imported
+    assert places(change(before, {API: ""})) == ([] if shadow else [("Entry", ["src/client.rs:1"])])
+
+
+def test_local_inner_macros_does_not_use_the_callers_delegate(change):
+    root = ("#[macro_export] macro_rules! pass { ($($i:item)*) => {} }"
+            "#[macro_export(local_inner_macros)] macro_rules! relay { ($($i:item)*) => { pass! { $($i)* } } }"
+            "macro_rules! pass { ($($i:item)*) => { $($i)* } } relay! { mod api; } mod client;")
+    assert not change(project("pub struct Entry;", "use crate::api::Entry;", root), {API: ""}).breaks
+
+
+@pytest.mark.parametrize("condition,runtime", [("test", False), ("unix", True)])
+def test_forwarded_cfg_test_sets_the_import_context(change, condition, runtime):
+    root = META + ("macro_rules! gate { ($($i:item)*) => { selected! { #![cfg(" + condition
+                   + ")] $($i)* } } } mod client; pub mod api;")
+    before = project("pub struct Entry;", "gate! { use crate::api::Entry; }", root)
+    change(before, {API: before[API] + " // docs"})
+    links = review_map.code.read_links(review_map.code.Tree(change.repo, change.head))
+    assert API in links.all["src/client.rs"]
+    assert (API in links.runtime["src/client.rs"]) == runtime

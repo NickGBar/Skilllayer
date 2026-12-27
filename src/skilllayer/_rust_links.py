@@ -1,7 +1,7 @@
 """Bounded, text-only Rust name resolution for the review map.
 
 Read item boundaries before looking for paths. In particular, tokens inside a
-macro invocation are input to that macro, not Rust items or calls.
+macro invocation remain opaque unless its lexical definition proves item forwarding.
 """
 from __future__ import annotations
 
@@ -189,6 +189,37 @@ class Body:
     has_test: bool = False
     restricted: dict[str, str] = field(default_factory=dict)
 
+    # Interleave definitions, child module declarations and calls in Rust textual scope order.
+    events: list = field(default_factory=list)
+    inner_macro_use: bool = False
+    inner_cfg: bool = False
+    item_proofs: dict = field(default_factory=dict)
+    alias_proofs: dict = field(default_factory=dict)
+    ref_proofs: dict = field(default_factory=dict)
+
+    def absorb(self, other):
+        for table in ("items", "aliases", "mods"):
+            dest = getattr(self, table)
+            for key, values in getattr(other, table).items():
+                dest[key].extend(values)
+        for name, dep in other.externs.items():
+            self.externs[name] = None if name in self.externs else dep
+        for name, access in other.restricted.items():
+            self.visibility(name, access)
+        self.refs.extend(other.refs)
+        self.macros.extend(other.macros)
+        self.macro_rules.extend(other.macro_rules)
+        self.makers.update(other.makers)
+        self.includes.update(other.includes)
+        self.conditional.update(other.conditional)
+        for name, guards in other.item_proofs.items():
+            self.item_proofs.setdefault(name, set()).update(guards)
+        self.alias_proofs.update(other.alias_proofs)
+        self.ref_proofs.update(other.ref_proofs)
+        self.glob |= other.glob
+        self.open |= other.open
+        self.has_test |= other.has_test
+
     def visibility(self, name, access):
         # Keep the narrowest visibility across conditional alternatives.
         if access != "pub" and self.restricted.get(name) != "private":
@@ -230,6 +261,184 @@ def _imports(w, i, end, prefix=(), depth=0):
             return i
         i += 1
     raise Unreadable()
+
+
+@dataclass(frozen=True)
+class Arm:
+    takes_meta: bool
+    attributes: frozenset[str]
+    delegate: tuple | None
+    per_item: bool
+
+
+@dataclass(frozen=True)
+class Rule:
+    arms: tuple[Arm, ...]
+    tokens: str
+
+
+def _attributes(t, i, end, *, single=False, variable=None):
+    """Only built-in annotations which leave the item's name, path and signature alone."""
+    w = t.words
+    while i < end and w[i:i+2] == ["#", "["]:
+        close = t.pairs[i+1]
+        name = w[i+2]
+        if name == "$" and variable and w[i+2:close] == ["$", variable]:
+            i = close+1
+            continue
+        if w[i+3] == "::":
+            return None
+        if name == "cfg_attr":
+            comma = i+4
+            while comma < close and w[comma] != ",":
+                comma = t.pairs.get(comma, comma) + 1
+            # A conditional doc or lint annotation preserves identity. A path
+            # override or procedural attribute can replace the entire item.
+            if (w[i+3] != "(" or comma >= close or w[comma+1] not in {"doc", "allow", "warn", "deny", "forbid"}
+                    or w[comma+2] != "(" or t.pairs[comma+2] + 1 != t.pairs[i+3]):
+                return None
+        elif name not in {"cfg", "doc", "allow", "warn", "deny", "forbid"} and not (single and name == "macro_export"):
+            return None
+        if w[i+2:close] == _CFG_NEVER:
+            return None
+        i = close + 1
+    return i
+
+
+def _conditions(t, start, end):
+    """Collect only attributes affecting configuration or textual scope."""
+    conditions = set()
+    while start < end:
+        close = t.pairs[start+1]
+        attr = t.words[start+2]
+        if attr in {"cfg", "$"}:
+            conditions.add(attr)
+            if t.words[start+2:close] == ["cfg", "(", "test", ")"]:
+                conditions.add("test")
+        start = close + 1
+    return conditions
+
+
+def _rule(t, opening):
+    w, pairs = t.words, t.pairs
+    end = pairs[opening]
+    i, arms = opening + 1, []
+    while i < end:
+        if i not in pairs:
+            return None
+        lhs = pairs[i]
+        start = i+1
+        meta = w[start:start+4] == ["#", "!", "[", "$"]
+        variable = w[start+4] if meta else None
+        if meta:
+            if not _name(w[start+4]) or w[start+5:start+8] != [":", "meta", "]"]:
+                return None
+            start += 8
+        if (not meta and w[start:start+1] == ["$"] and w[start+2:lhs] == [":", "item"]
+                and w[lhs+1] == "=>" and lhs+2 in pairs and i == opening+1):
+            # This form is never expanded. If its one input is a literal
+            # macro_rules definition, it can only shadow that particular name.
+            stop = pairs[lhs+2]
+            value = _attributes(t, lhs+3, stop, single=True)
+            if (value is not None and w[value:stop] == ["$", w[start+1]]
+                    and w[stop+1:end] in ([], [";"])):
+                return _SINGLE_ITEM
+        if start + 8 != lhs:
+            return None
+        item = w[start+3]
+        if (not _name(item) or w[start:lhs] != ["$", "(", "$", item, ":", "item", ")", "*"]
+                or w[lhs+1] != "=>" or lhs+2 not in pairs):
+            return None
+        stop = pairs[lhs+2]
+        j = _attributes(t, lhs+3, stop, variable=variable)
+        if j is None:
+            return None
+        limit = stop
+        delegate = None
+        per_item = False
+        conditions = _conditions(t, lhs+3, j)
+        if _name(w[j]) and w[j+1] == "!" and j+2 in pairs and pairs[j+2] == stop-1:
+            delegate = _name(w[j])
+            limit = pairs[j+2]
+            j += 3
+            argument = []
+            if w[j:j+3] == ["#", "!", "["]:
+                close = pairs[j+2]
+                limit_start = j+3
+                argument = w[limit_start:close]
+                if (argument in (["any", "(", ")"], _CFG_NEVER)
+                        or argument != ["$", variable] and not _meta(t, limit_start, close)):
+                    return None
+                j = close+1
+            delegate = (delegate, tuple(argument))
+        elif j != lhs+3:
+            return None
+        if w[j:j+2] != ["$", "("] or pairs[j+1] != limit-2 or w[limit-1] != "*":
+            return None
+        end_item = limit-2
+        inner = _attributes(t, j+2, end_item, variable=variable)
+        if inner is None:
+            return None
+        conditions.update(_conditions(t, j+2, inner))
+        if (not delegate and _name(w[inner]) and w[inner+1] == "!"
+                and pairs.get(inner+2) == end_item-1):
+            per_item = True
+            delegate = (_name(w[inner]), ())
+            inner, end_item = inner+3, end_item-1
+        if w[inner:end_item] != ["$", item]:
+            return None
+        arms.append(Arm(meta, frozenset(conditions), delegate, per_item))
+        i = stop + 1
+        if i < end:
+            if w[i] != ";":
+                return None
+            i += 1
+    if arms:
+        tokens = "".join(f"{len(word)}:{word}" for word in w[opening:end+1])
+        return Rule(tuple(dict.fromkeys(arms)), tokens)
+
+
+def _safe_meta(meta):
+    # The caller supplies this attribute verbatim. A procedural attribute,
+    # cfg_attr or path override could change the identity of a forwarded item.
+    return (meta[0] in {"cfg", "allow", "warn", "deny", "forbid", "doc"}
+            and len(meta) > 2 and meta[1] in {"(", "="})
+
+
+def _meta(t, start, end):
+    """Recognize a path, optionally with one argument list or a literal value."""
+    w = t.words
+    if not _name(w[start]):
+        return False
+    i = start + 1
+    while i+1 < end and w[i] == "::" and _name(w[i+1]):
+        i += 2
+    return (i == end or w[i] == "(" and t.pairs[i] == end-1
+            or w[i] == "=" and i+2 == end)
+
+
+_SINGLE_ITEM = object()
+
+
+@dataclass
+class Invocation:
+    reader: Reader
+    name: str
+    start: int
+    end: int
+    test: bool
+    text: str
+    gated: bool
+
+
+@dataclass
+class Declaration:
+    name: str
+    path: str | None
+    inline: Body | None
+    test: bool
+    macro_use: bool
+    conditional: bool
 
 
 class Reader:
@@ -326,8 +535,10 @@ class Reader:
                     ref = replace(ref, path=alias + ref.path[1:])
                 body.refs.append(ref)
 
-    def end(self, i, end, stops):
+    def end(self, i, end, stops, strict=False):
         while i < end and self.w[i] not in stops:
+            if strict and self.w[i] == "=>":
+                raise Unreadable()  # macro DSL between item boundaries
             i = self.pairs.get(i, i) + 1
         return i
 
@@ -336,8 +547,17 @@ class Reader:
         body.refs.append(Reference(path[:-1] if glob else path, pos, self.t.lines[pos],
                                    "glob" if glob else "use", test=test))
 
-    def read_use(self, body, i, end, test, access):
-        for path, alias, pos in _imports(self.w, i, end):
+    def read_use(self, body, i, end, test, access, strict):
+        imports = _imports(self.w, i, end)
+        while True:
+            try:
+                path, alias, pos = next(imports)
+            except StopIteration as done:
+                if strict and done.value != end:
+                    raise Unreadable()
+                return
+            if strict and not alias:
+                raise Unreadable()
             self.use_ref(body, path, pos, test)
             if path[-1] == "*":
                 body.open |= access != "private"
@@ -346,13 +566,17 @@ class Reader:
                 body.aliases[alias].append(path)
                 body.visibility(alias, access)
 
-    def read(self, start, end, depth=0, test=False, owner=""):
+    def read(self, start, end, depth=0, test=False, owner="", strict=False, wrapped=False, gated=False):
         if depth >= MAX_DEPTH:
             raise Unreadable()
         w, module, i = self.w, Body(), start
         while i < end:
             body = module
-            attrs, item_test, path, opaque, conditional = set(), test, None, False, False
+            attrs, item_test, path, opaque, conditional = set(), test, None, False, gated
+            safe_expansion = True
+            local_inner_macros = False
+            conditional_macro_use = False
+            unknown_expansion = False
             while w[i] == "#":
                 inner = w[i+1] == "!"
                 j = i + 1 + inner
@@ -360,9 +584,26 @@ class Reader:
                     raise Unreadable()
                 close = self.pairs[j]
                 attr = w[j+1]
-                if attr == "cfg" and w[j+1:close] == _CFG_NEVER:
-                    if inner:
+                if inner and strict:
+                    raise Unreadable()  # the single optional matcher was consumed at the call boundary
+                if inner:
+                    module.inner_macro_use |= attr == "macro_use" or (
+                        attr == "cfg_attr" and "macro_use" in w[j+2:close])
+                    module.inner_cfg |= attr == "cfg" or (attr == "cfg_attr" and
+                                                          any(a in {"cfg", "macro_use"} for a in w[j+2:close]))
+                    if w[j+1:close] == _CFG_NEVER:
                         return Body()
+                    if w[j+1:close] == ["cfg", "(", "test", ")"]:
+                        item_test = test = True
+                    i = close + 1
+                    continue
+                if not inner and attr == "cfg_attr" and _attributes(self.t, i, close+1) is None:
+                    safe_expansion = False
+                    conditional_macro_use |= "macro_use" in w[j+2:close]
+                if attr == "macro_export" and close != j+2:
+                    # local_inner_macros resolves delegates through $crate, outside textual scope.
+                    local_inner_macros = True
+                if attr == "cfg" and w[j+1:close] == _CFG_NEVER:
                     body = Body()  # consume this item without recording its names or callers
                 conditional |= attr == "cfg" or attr == "cfg_attr" and "cfg" in w[j+2:close]
                 if attr == "cfg_attr" and "path" in w[j+2:close]:
@@ -378,50 +619,72 @@ class Reader:
                     item_test = True
                 # An attribute macro keeps the item and its name, but may rewrite its signature.
                 opaque |= attr not in _STANDARD_ATTR and not inner
+                unknown_expansion |= (not inner and attr == "derive"
+                                      and not _STANDARD_DERIVE.issuperset(w[j+2:close]))
                 if not inner and (attr not in _STANDARD_ATTR or attr == "cfg_attr"
                                   or attr == "derive" and not _STANDARD_DERIVE.issuperset(w[j+2:close])):
                     body.makers[" ".join(w[j:close])] += 1
                 i = close + 1
+            if opaque or unknown_expansion or not safe_expansion and not conditional_macro_use:
+                body.events.append("attribute expansion")
             public = w[i] == "pub"
             access = "pub" if public else "private"
             if public:
                 i += 1
                 if w[i] == "(":
+                    if strict and w[i+1] not in {"self", "super", "crate", "in"}:
+                        raise Unreadable()
                     public = w[i+1:self.pairs[i]] == ["crate"]
                     access = "crate" if public else "private"
                     i = self.pairs[i] + 1
             if w[i:i+2] == ["extern", "crate"] and _name(w[i+2]):
                 dep = _name(w[i+2])
                 alias = _name(w[i+4]) if w[i+3] == "as" else dep
+                if "macro_use" in attrs or conditional_macro_use:
+                    body.events.append("macro_use extern crate")
                 body.visibility(alias, access)
                 body.externs[alias] = None if alias in body.externs else dep
-                i = self.end(i, end, {";"}) + 1
+                stop = self.end(i, end, {";"})
+                if strict and (stop == end or stop != i + (5 if w[i+3] == "as" else 3)):
+                    raise Unreadable()
+                i = stop + 1
                 continue
+            qualifier = i
             while w[i] in {"unsafe", "async", "default", "extern"} or (w[i] == "const" and w[i+1] in {"unsafe", "fn", "extern"}):
                 i += 1
                 if w[i].startswith('"'):
                     i += 1
             kind = w[i]
+            if strict and (opaque or not safe_expansion or qualifier != i and kind not in {"fn", "impl", "trait"}):
+                raise Unreadable()
             if kind == ";":
+                if strict:
+                    raise Unreadable()
                 i += 1
                 continue
             if i >= end:
+                if strict:
+                    raise Unreadable()
                 break
             name_at = i + 1 + (kind == "static" and w[i+1] == "mut") + (kind == "macro_rules" and w[i+1] == "!")
             name = _name(w[name_at])
             if kind == "use":
                 stop = self.end(i+1, end, {";"})
-                self.read_use(body, i+1, stop, item_test, access)
+                self.read_use(body, i+1, stop, item_test, access, strict)
             elif kind == "mod" and name and w[i+2] in {";", "{"}:
                 sub = None
                 if w[i+2] == "{":
-                    sub = self.read(i+3, self.pairs[i+2], depth+1, item_test)
+                    sub = self.read(i+3, self.pairs[i+2], depth+1, item_test, strict=strict)
                     sub.open |= opaque
                 body.visibility(name, access)
-                body.mods[name].append((path, sub, item_test))
+                body.events.append(Declaration(name, path, sub, item_test,
+                                               "macro_use" in attrs or conditional_macro_use,
+                                               conditional or opaque or conditional_macro_use))
                 stop = i+2
             elif kind in {"impl", "trait"}:
-                stop = self.end(i+1, end, {"{", ";"})
+                stop = self.end(i+1, end, {"{", ";"}, strict)
+                if strict and (stop == i+1 or w[stop] != "{" or kind == "trait" and not name):
+                    raise Unreadable()
                 if kind == "trait" and name:
                     body.visibility(name, access)
                     body.items[name].append(Item(kind, public, None))
@@ -433,11 +696,11 @@ class Reader:
                     body.refs.extend(ref for ref in impl.refs if ref.path[0] not in hidden)
                     if simple:
                         for member, shapes in impl.items.items():
-                            if opaque or "cfg" in attrs:
+                            if opaque or conditional or wrapped:
                                 shapes = [replace(shape, count=None) for shape in shapes]
                             body.items[member].extend(shapes)
                             body.visibility(member, impl.restricted.get(member, "pub"))
-                        if impl.open or impl.macros:
+                        if impl.open or impl.macros or impl.events:
                             body.items[name + "::*"].append(Item("impl", False, None))
                     elif kind == "impl" and "for" not in w[i+1:stop]:
                         body.items["*::*"].append(Item("impl", False, None))
@@ -446,12 +709,35 @@ class Reader:
                     stop = name_at+1
                 else:
                     stops = {";"} if kind in {"type", "static", "const"} else {";", "{"}
-                    stop = self.end(name_at+1, end, stops)
+                    stop = self.end(name_at+1, end, stops, strict)
                 count = None
+                if strict and kind in {"const", "static", "type"}:
+                    tail = name_at + 1
+                    if kind == "type" and w[tail] == "<":
+                        tail = self.t.angle(tail, stop) or stop
+                    if kind == "type":
+                        if w[tail] != "=" or tail+1 >= stop:
+                            raise Unreadable()
+                    elif (w[tail] != ":" or
+                          self.end(tail+2, stop, {"="}) + 1 >= stop):
+                        raise Unreadable()
+                if strict and kind in {"struct", "enum", "union"}:
+                    tail = name_at + 1
+                    if w[tail] == "<":
+                        tail = self.t.angle(tail, stop) or end
+                    if w[tail] == "(" and kind == "struct":
+                        tail = self.pairs[tail] + 1
+                    if tail != stop or (kind != "struct" and w[stop] != "{"):
+                        raise Unreadable()
+                if strict and kind == "macro_rules" and (w[i+1] != "!" or stop != name_at+1):
+                    raise Unreadable()
                 if kind == "fn":
                     j = name_at + 1
                     if w[j] == "<":
                         j = self.t.angle(j, stop) or stop
+                    if strict and (w[j] != "(" or w[stop] != "{"
+                                   or w[self.pairs[j]+1] not in {"{", "->", "where"}):
+                        raise Unreadable()
                     if w[j] == "(" and not opaque and not (owner and "cfg" in attrs):
                         count = self.t.count(j, params=True)
                     test_fn = "test" in attrs
@@ -462,8 +748,11 @@ class Reader:
                 if kind == "macro_rules":
                     public = "macro_export" in attrs
                     body.macro_rules.append(tuple(w[i:self.pairs.get(stop, stop) + 1]))
+                    rule = (_rule(self.t, stop) if stop in self.pairs and not opaque
+                            and safe_expansion and not local_inner_macros else None)
+                    body.events.append((name, rule, conditional))
                 key = owner + "::" + name if owner else name
-                if kind == "fn" and conditional:
+                if kind == "fn" and (conditional or wrapped):
                     body.conditional.add(key)
                 body.visibility(key, "pub" if kind == "macro_rules" and public else access)
                 body.items[key].append(Item(kind, public, count))
@@ -476,8 +765,23 @@ class Reader:
                         body.includes.add(value[1:-1])
                     else:
                         body.open = True  # generated source, possibly from outside the tree
-                body.macros.append(" ".join(w[i:self.pairs.get(stop, stop) + 1]))
+                text = " ".join(w[i:self.pairs.get(stop, stop) + 1])
+                is_call = _name(kind) and w[i+1] == "!" and i+2 in self.pairs
+                if is_call and not opaque and safe_expansion and (w[i+2] == "{" or self.pairs[i+2]+1 == stop and w[stop] == ";"):
+                    body.events.append(Invocation(self, kind, i+3, self.pairs[i+2], item_test, text, conditional))
+                elif strict and not (_name(kind) and w[i+1] == "!" and i+2 in self.pairs
+                                     and self.pairs[i+2]+1 == stop and w[stop] == ";"):
+                    raise Unreadable()
+                else:
+                    body.macros.append(text)
+                    body.events.append(text)
+            if strict and stop >= end:
+                raise Unreadable()
             i = self.pairs.get(stop, stop) + 1
+            if strict and kind == "macro_rules" and w[stop] in {"(", "["}:
+                if w[i] != ";":
+                    raise Unreadable()
+                i += 1
         return module
 
 
@@ -641,6 +945,8 @@ class Module:
     crate: Crate
     inline_names: tuple[str, ...] = ()
     children: dict = field(default_factory=dict)
+    proofs: frozenset = frozenset()
+    child_proofs: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -655,6 +961,7 @@ class Binding:
 class Witness:
     ref: Reference
     binding: Binding
+    proofs: frozenset = frozenset()
 
 
 def _syntax(tree, file, budget):
@@ -677,52 +984,79 @@ def _syntax(tree, file, budget):
     return cost, body
 
 
+class Scope:
+    """A child inherits earlier bindings. Only local changes need to be copied back."""
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.local = {}
+        self.version = 0
+
+    def get(self, name):
+        if name in self.local:
+            return self.local[name]
+        return self.parent.get(name) if self.parent else None
+
+    def bind(self, name, value):
+        self.local[name] = value
+        self.version += 1
+
+    def barrier(self):
+        # An opaque expansion may introduce a shadowing macro_rules definition.
+        self.parent = None
+        self.local.clear()
+        self.version += 1
+
+    def import_from(self, child, conditional, guards):
+        if child.parent is None:
+            self.barrier()
+        for name, value in child.local.items():
+            if guards and isinstance(value, tuple):
+                file, rule, enclosing = value
+                combined = enclosing | guards
+                value = (file, rule, combined) if len(combined) <= MAX_DEPTH else None
+            self.bind(name, value if not conditional or self.get(name) == value else None)
+
+
 class Index:
     def __init__(self, tree, paths, links):
         self.tree = tree
         self.modules, self.witnesses = {}, defaultdict(dict)
         self.tests = defaultdict(set)
+        self.possible_imports = defaultdict(set)
         self.work, remaining = MAX_WORK, MAX_TOKENS
         roots = list(_crates(tree, paths))
         self.exports = {}
         self.open_crates = set()
         self.ambiguous_impls = set()
-        parsed = {}
-        pending = deque()
-        files = set(paths)
+        self.parsed = {}
+        self.rules = defaultdict(list)
+        self.remaining = remaining
+        self.files = set(paths)
         claims = Counter(crate.root for crate in roots)
+        pending = deque()
         for crate in roots:
-            if claims[crate.root] != 1:
-                continue  # different Cargo packages give this root different environments
-            pending.append((crate, (), crate.root, None, posixpath.dirname(crate.root), crate.test))
+            if claims[crate.root] == 1:
+                body = self.prepare(self.syntax(crate.root), Scope(), crate.root, posixpath.dirname(crate.root),
+                                    False, 0, frozenset())
+                pending.append((crate, (), crate.root, body, (), crate.test, frozenset()))
         while pending:
-            crate, parts, file, body, directory, test = pending.popleft()
+            crate, parts, file, body, inline_names, test, guards = pending.popleft()
             self.spend()
             key = (crate.root, parts)
-            if len(parts) > MAX_DEPTH or len(self.modules) + len(pending) > MAX_MODULES:
+            if len(self.modules) + len(pending) > MAX_MODULES:
                 raise TooLarge(len(parts))
-            inline = body is not None
-            if not inline and file in files:
-                if file not in parsed:
-                    cost, parsed[file] = _syntax(tree, file, remaining)
-                    remaining -= cost
-                body = parsed[file]
             if body is None:
                 self.open_crates.add(crate.root)
                 self.ambiguous_impls.add(crate.root)
                 links.unreadable.add(file)
-                body = Body(open=True)  # its module declaration still names this file
-            self.spend(sum(map(len, body.items.values())) + len(body.mods) + len(body.refs))
-            module = self.modules[key] = Module(key, file, body, test, crate)
-            if inline:
-                parent = self.modules[(crate.root, parts[:-1])]
-                module.inline_names = parent.inline_names + (parts[-1],)
+                body = Body(open=True)
+            module = self.modules[key] = Module(key, file, body, test, crate, inline_names, proofs=guards)
             if body.open or body.macros:
                 self.open_crates.add(crate.root)
             imported_impl = any("::" in name and name.partition("::")[0] not in body.items for name in body.items)
             if imported_impl or body.open or body.macros:
                 self.ambiguous_impls.add(crate.root)
-            pending.extend(self.children(module, directory, inline))
+            pending.extend(self.children(module))
         for module in self.modules.values():
             for name, shapes in module.body.items.items():
                 if name not in module.body.mods and any(s.kind == "macro_rules" and s.public for s in shapes):
@@ -732,42 +1066,205 @@ class Index:
         for module in self.modules.values():
             self.record(module, links)
 
-    def children(self, module, directory, is_inline):
-        tree, file, crate = self.tree, module.file, module.crate
-        key = module.key
-        _, parts = key
-        for name, declarations in module.body.mods.items():
-            if len(declarations) != 1:
-                self.ambiguous_impls.add(crate.root)
-                self.open_crates.add(crate.root)
-                module.children[name] = None
-                continue
-            override, inline, cfg_test = declarations[0]
-            child = (crate.root, parts + (name,))
-            module.children[name] = None
-            if inline is not None:
-                child_dir = _join(directory, override if override is not None else name, tree.opaque)
-                if child_dir is not None:
-                    module.children[name] = Binding(child)
-                    yield crate, child[1], file, inline, child_dir, module.test or cfg_test
-                continue
-            if override is not None:
-                # Non-inline #[path] is relative to the containing source file.
-                base = directory if is_inline else posixpath.dirname(file)
-                candidates = [_join(base, override, tree.opaque)]
+    def syntax(self, file):
+        if file not in self.files:
+            return None
+        if file not in self.parsed:
+            cost, self.parsed[file] = _syntax(self.tree, file, self.remaining)
+            self.remaining -= cost
+        return self.parsed[file]
+
+    def location(self, decl, file, directory, inline):
+        if decl.inline is not None:
+            folder = _join(directory, decl.path if decl.path is not None else decl.name, self.tree.opaque)
+            return (file, folder) if folder is not None else (None, None)
+        if decl.path is not None:
+            base = directory if inline else posixpath.dirname(file)
+            candidates = [_join(base, decl.path, self.tree.opaque)]
+        else:
+            candidates = [_join(directory, decl.name + suffix) for suffix in (".rs", "/mod.rs")]
+        if None in candidates or any(self.opaque(path) for path in candidates):
+            return None, None
+        existing = [path for path in candidates if path in self.tree]
+        if not existing:
+            return "", None  # a missing file, distinct from an uncertain location
+        if len(existing) != 1:
+            return None, None
+        target = existing[0]
+        folder = posixpath.dirname(target) if decl.path is not None else _join(directory, decl.name)
+        return target, folder
+
+    def declaration(self, decl, file, directory, inline):
+        target, folder = self.location(decl, file, directory, inline)
+        source = decl.inline if decl.inline is not None else self.syntax(target)
+        # An unreadable module may have an inner #![macro_use] of its own.
+        exports = decl.macro_use or source is None or source.inner_macro_use
+        return target, folder, source, exports
+
+    def proof(self, name, scope, attribute):
+        """Check every delegated arm in the invocation's textual scope."""
+        checked, active, evidence = {}, set(), set()
+
+        def visit(key, meta):
+            self.spend()
+            if key in active or len(active) >= MAX_DEPTH:
+                return None
+            if (key, meta) in checked:
+                return checked[key, meta]
+            if len(checked) + len(active) >= MAX_DEPTH:
+                return None
+            entry = scope.get(key)
+            if not isinstance(entry, tuple):
+                return None
+            file, rule, enclosing = entry
+            if not isinstance(rule, Rule):
+                return None
+            evidence.add((file, key, rule.tokens))
+            evidence.update(enclosing)
+            if len(evidence) > MAX_DEPTH:
+                return None  # sequentially generated definitions can otherwise accumulate without bound
+            active.add(key)
+            selected = None
+            for arm in rule.arms:
+                self.spend()
+                attrs = arm.attributes
+                if "$" in attrs and meta and not _safe_meta(meta):
+                    return None
+                gated = "cfg" in attrs or "$" in attrs and meta[:1] == ("cfg",)
+                test = "test" in attrs or "$" in attrs and meta == ("cfg", "(", "test", ")")
+                per_item = arm.per_item
+                if arm.delegate:
+                    dep, arg = arm.delegate
+                    nested = visit(dep, meta if arg[:1] == ("$",) else arg)
+                    if nested is None:
+                        return None
+                    gated |= nested[0]
+                    test |= nested[1]
+                    per_item |= nested[2]
+                if selected is None and arm.takes_meta == bool(meta):
+                    selected = gated, test, per_item
+            active.remove(key)
+            checked[key, meta] = selected
+            return selected
+
+        selected = visit(name, attribute)
+        if selected is not None:
+            return evidence, *selected
+
+    def prepare(self, raw, scope, file, directory, inline, depth, guards=frozenset(), children=None):
+        """Visit declarations when encountered. Only #[macro_use] exports child bindings."""
+        if raw is None:
+            return None
+        if depth >= MAX_DEPTH:
+            return None
+        self.spend(1 + len(raw.events) + sum(map(len, raw.items.values())) + len(raw.refs))
+        body = Body()
+        body.absorb(raw)
+        if guards:
+            body.item_proofs.update((name, set(guards)) for name in raw.items)
+            body.alias_proofs.update(dict.fromkeys(raw.aliases, guards))
+            body.alias_proofs.update(dict.fromkeys(raw.externs, guards))
+            body.ref_proofs.update((ref.pos, guards) for ref in raw.refs)
+        if children is None:
+            children = {}
+        for event in raw.events:
+            if isinstance(event, Declaration):
+                target, folder, source, macro_use = self.declaration(event, file, directory, inline)
+                child = None
+                if target:
+                    # Repeated cfg declarations can name the same file in the same
+                    # environment. Visit once; retain both declarations' guards.
+                    key = (target, folder, id(event.inline), scope.version)
+                    if not macro_use and key in children:
+                        child = children[key]
+                    else:
+                        nested = Scope(scope)
+                        child = self.prepare(source, nested, target, folder, event.inline is not None, depth+1)
+                        if macro_use:
+                            if child is None:
+                                scope.barrier()
+                            else:
+                                scope.import_from(nested, event.conditional or source.inner_cfg, guards)
+                        else:
+                            children[key] = child
+                elif macro_use and target != "":
+                    scope.barrier()
+                body.mods[event.name].append((target, child, event.inline is not None, event.test, guards))
+            elif isinstance(event, Invocation):
+                reader, start = event.reader, event.start
+                meta = reader.w[start:start+3] == ["#", "!", "["]
+                attribute = ()
+                if meta:
+                    close = reader.pairs[start+2]
+                    attribute = tuple(reader.w[start+3:close])
+                    valid_meta = _meta(reader.t, start+3, close)
+                    start = close+1
+                proof = self.proof(event.name, scope, attribute)
+                if meta and (not valid_meta or attribute in (("any", "(", ")"), tuple(_CFG_NEVER))):
+                    proof = None
+                if proof and depth+1 < MAX_DEPTH and len(guards | proof[0]) <= MAX_DEPTH:
+                    evidence, gated, test, per_item = proof
+                    self.spend(event.end - start)
+                    try:
+                        parsed = reader.read(start, event.end, depth+1, event.test or test, strict=True,
+                                             wrapped=True, gated=event.gated or gated)
+                    except Unreadable:
+                        parsed = None
+                    if parsed is not None and per_item and any(
+                            not isinstance(e, Declaration) or self.declaration(e, file, directory, inline)[3]
+                            for e in parsed.events):
+                        # An earlier expansion could rebind the delegate for the next item.
+                        parsed = None
+                    if parsed is not None:
+                        expanded = self.prepare(parsed, scope, file, directory, inline, depth+1,
+                                                guards | evidence, children)
+                        body.absorb(expanded)
+                        continue
+                body.macros.append(event.text)
+                if proof and not any(w in {"#", "!"} for w in reader.w[start:event.end]):
+                    continue  # this input cannot introduce a textual macro binding
+                entry = scope.get(event.name)
+                w = reader.w
+                if (isinstance(entry, tuple) and entry[1] is _SINGLE_ITEM and w[start:start+2] == ["macro_rules", "!"]
+                        and _name(w[start+2]) and reader.pairs.get(start+3) == event.end-1):
+                    scope.bind(_name(w[start+2]), None)
+                else:
+                    scope.barrier()
+            elif isinstance(event, str):
+                scope.barrier()
             else:
-                candidates = [_join(directory, name + ".rs"), _join(directory, name + "/mod.rs")]
-            if None in candidates or any(self.opaque(p) for p in candidates):
+                name, rule, conditional = event
+                if isinstance(rule, Rule):
+                    self.rules[file, name].append(rule.tokens)
+                scope.bind(name, (file, rule, guards) if rule and not conditional else None)
+        return body
+
+    def children(self, module):
+        for name, declarations in module.body.mods.items():
+            key = module.key
+            module.children[name] = None
+            target, body, inline, test, _ = declarations[0]
+            # Conditional declarations of the same external file share its identity.
+            # Distinct lexical environments, paths or inline bodies can change its meaning.
+            if len(declarations) > 1 and (not target or inline or any(
+                    dest != target or sub is not body or is_inline or cfg != test
+                    for dest, sub, is_inline, cfg, _ in declarations[1:])):
+                self.ambiguous_impls.add(module.crate.root)
+                self.open_crates.add(module.crate.root)
                 continue
-            existing = [p for p in candidates if p in tree]
-            if not existing:
-                if not module.body.open and not module.body.macros:
-                    module.children[name] = Binding(key, name, missing=True)
-            elif len(existing) == 1:
-                target = existing[0]
+            guards = module.proofs.union(*(d[4] for d in declarations))
+            if len(guards) > MAX_DEPTH:
+                self.open_crates.add(module.crate.root)
+                self.ambiguous_impls.add(module.crate.root)
+                continue
+            module.child_proofs[name] = guards
+            if target == "" and not module.body.open and not module.body.macros:
+                module.children[name] = Binding(key, name, missing=True)
+            elif target:
+                child = (key[0], key[1] + (name,))
                 module.children[name] = Binding(child)
-                child_dir = posixpath.dirname(target) if override is not None else _join(directory, name)
-                yield crate, child[1], target, None, child_dir, module.test or cfg_test
+                names = module.inline_names + (name,) if inline else ()
+                yield module.crate, child[1], target, body, names, module.test or test, guards
 
     def spend(self, count=1):
         self.work -= count
@@ -781,7 +1278,7 @@ class Index:
             path = posixpath.dirname(path)
         return False
 
-    def resolve(self, module, path, importing, depth=0, via=None, test=False):
+    def resolve(self, module, path, importing, depth=0, via=None, test=False, proofs=None):
         if not path or depth >= MAX_DEPTH:
             return None
         def dependency(name):
@@ -808,13 +1305,15 @@ class Index:
             if importing and module.crate.edition == "unknown" and parts:
                 return None
             origin = self.modules[(root, ())] if importing and module.crate.edition == "2015" else module
-            current = self.member(origin, first, depth, via, module)
+            current = self.member(origin, first, depth, via, module, prefix=bool(rest), proofs=proofs)
             if current and current.missing and module.crate.edition != "2015":
+                if current.unsure:
+                    return None  # an item macro could define a local module of this name
                 if dep := dependency(first):
                     current = Binding((dep, ()))
                 else:
                     return None  # an unqualified first component can come from a prelude
-        for name in rest:
+        for i, name in enumerate(rest):
             self.spend()
             if not current or current.missing:
                 break
@@ -833,7 +1332,7 @@ class Index:
                     return None
                 current = Binding(scope.key, member)
             else:
-                current = self.member(scope, name, depth, via, module)
+                current = self.member(scope, name, depth, via, module, prefix=i+1 < len(rest), proofs=proofs)
                 if via is not None and (not current or current.missing or current.name):
                     via.add(scope.file)
         if current and current.name and not current.missing and current.key[0] != root:
@@ -850,22 +1349,41 @@ class Index:
         root, parts = scope.key
         return requester.key[0] == root and (access == "crate" or requester.key[1][:len(parts)] == parts)
 
-    def member(self, module, name, depth, via=None, requester=None):
+    def member(self, module, name, depth, via=None, requester=None, prefix=False, proofs=None):
         self.spend()
         b = module.body
+        if proofs is not None:
+            proofs.update(module.proofs)
         if requester and not self.visible(module, name, requester):
             return None
         children = name in module.children
         items = name in b.items
         aliases = b.aliases.get(name, ())
+        if prefix and children and len(aliases) == 1:
+            # A module and a value re-exported from it can share a name.
+            # Only the module can be the prefix in a longer path.
+            child = module.children[name]
+            target = self.modules.get(child.key) if child and not child.missing else None
+            path = aliases[0]
+            parent = path[:-1]
+            local = parent in {("self", name), ("crate", *module.key[1], name)}
+            if module.crate.edition in {"2018", "2021", "2024"} or not module.key[1]:
+                local |= parent == (name,)
+            if (target and local and (values := target.body.items.get(path[-1])) and len(values) == 1
+                    and values[0].kind in {"fn", "const", "static"}):
+                aliases = ()
         exports = self.exports.get((module.key, name), ())
         extern = name in b.externs
         if children + items + len(aliases) + len(exports) + extern > 1:
             return None
         if extern:
+            if proofs is not None:
+                proofs.update(b.alias_proofs.get(name, ()))
             dep = module.crate.deps.get(b.externs[name])
             return Binding((dep, ())) if dep else None
         if children:
+            if proofs is not None:
+                proofs.update(module.child_proofs.get(name, ()))
             return module.children[name]
         if items:
             if module.key[1] and b.items[name][0].kind == "macro_rules":
@@ -876,7 +1394,9 @@ class Index:
         if aliases:
             if via is not None:
                 via.add(module.file)
-            return self.resolve(module, aliases[0], True, depth+1, via)
+            if proofs is not None:
+                proofs.update(b.alias_proofs.get(name, ()))
+            return self.resolve(module, aliases[0], True, depth+1, via, proofs=proofs)
         root, parts = module.key
         inside = requester is None or requester.key[0] == root and requester.key[1][:len(parts)] == parts
         return None if b.open or b.glob and inside else Binding(module.key, name, True, bool(b.macros))
@@ -904,19 +1424,34 @@ class Index:
         for ref in module.body.refs:
             self.spend()
             importing = ref.kind in {"use", "glob"}
-            via = set() if importing else None
-            binding = self.resolve(module, ref.path, importing, via=via, test=ref.test)
-            if via:
+            via = set()
+            proofs = set(module.body.ref_proofs.get(ref.pos, ()))
+            binding = self.resolve(module, ref.path, importing, via=via, test=ref.test, proofs=proofs)
+            if via and (importing or binding and not binding.missing):
                 for target in via:
                     edge(target, ref.test or module.test)
+            elif via:
+                self.possible_imports[file].update(via)
             if binding is None:
+                # A glob can hide an extern-prelude name. Keep the possible edge
+                # for grouping only: it cannot witness a break or test reach.
+                first = ref.path[0]
+                b = module.body
+                if ((b.glob or b.macros or b.open) and len(ref.path) > 1
+                        and module.crate.edition in {"2018", "2021", "2024"}
+                        and first in module.crate.deps and first not in b.items and first not in b.mods
+                        and first not in b.aliases and first not in b.externs):
+                    candidates = self.possible_imports[file]
+                    possible = self.resolve(module, ("::", *ref.path), importing, via=candidates, test=ref.test)
+                    if possible and not possible.missing and possible.key in self.modules:
+                        candidates.add(self.modules[possible.key].file)
                 continue
             target = self.modules.get(binding.key)
             if not target:
                 continue
             if not binding.missing:
                 edge(target.file, ref.test or module.test)
-            self.witnesses[file][(key, ref.pos, ref.kind)] = Witness(ref, binding)
+            self.witnesses[file][(key, ref.pos, ref.kind)] = Witness(ref, binding, frozenset(proofs))
 
 
 @dataclass(frozen=True)
@@ -971,12 +1506,20 @@ def compare(before, after, changes):
     changed = {f.old_path: f.path for f in changes if f.status in "MR"}
     places, lost = defaultdict(dict), defaultdict(set)
     uncertain_modules = _uncertain_modules(before, after)
+    changed_rules = {key for key in before.rules.keys() | after.rules.keys()
+                     if before.rules.get(key) != after.rules.get(key)}
+    def changed_proof(proofs):
+        return any((file, name) in changed_rules for file, name, _ in proofs)
+
+    unstable = {key for key, module in before.modules.items() if key in after.modules
+                and (module.proofs != after.modules[key].proofs or changed_proof(module.proofs))}
     signatures = {}
     for file in sorted((before.witnesses.keys() & after.witnesses.keys()) - touched):
         old_refs = before.witnesses[file]
         for key, new in after.witnesses[file].items():
             old = old_refs.get(key)
-            if not old or old.binding.missing:
+            if (not old or old.binding.missing or key[0] in unstable or old.proofs != new.proofs
+                    or changed_proof(old.proofs)):
                 continue
             home = before.modules.get(old.binding.key)
             if home is None:
@@ -989,15 +1532,22 @@ def compare(before, after, changes):
                 if parent:
                     was = before.member(parent, new.binding.name, 0)
                     old_module = before.modules.get(was.key) if was and not was.name else None
-                    if old_module and old_module.file in moved:
+                    if (old_module and old_module.file in moved and parent.key not in unstable
+                            and not changed_proof(old_module.proofs)):
                         lost[old_module.file].add(file)
             if not name or home.file not in changed:
                 continue
             head_home = after.modules.get(old.binding.key)
-            if not head_home or head_home.file != changed[home.file]:
+            if not head_home or head_home.file != changed[home.file] or home.key in unstable:
                 continue
             if old.binding not in signatures:
-                signatures[old.binding] = (_signature(home.body, name), _signature(head_home.body, name))
+                old_guards = home.body.item_proofs.get(name, ())
+                new_guards = head_home.body.item_proofs.get(name, ())
+                if changed_proof(old_guards) or changed_proof(new_guards) or (
+                        name in head_home.body.items and old_guards != new_guards):
+                    signatures[old.binding] = None, None
+                else:
+                    signatures[old.binding] = _signature(home.body, name), _signature(head_home.body, name)
             previous, current = signatures[old.binding]
             if previous is None or new.binding.name != name:
                 continue
