@@ -641,12 +641,12 @@ def test_package_target_and_glob_do_not_split_linked_files(change, target):
     result = change(before, {"src/theme.rs": "pub struct Theme; // docs"})
     tree = review_map.code.Tree(change.repo, change.head)
     links = review_map.code.read_links(tree)
-    assert "src/theme.rs" in links.rust.possible_imports[target] | links.all[target]
+    assert "src/theme.rs" in set().union(*(t[target] for t in links.rust.group_imports({target}, set(links.all)))) | links.all[target]
     assert not result.breaks
     # A local module takes precedence over the external crate.
     change(before, {target: "mod kit { pub mod theme { pub struct Theme; } } " + before[target]})
     links = review_map.code.read_links(review_map.code.Tree(change.repo, change.head))
-    assert "src/theme.rs" not in links.rust.possible_imports[target] | links.all[target]
+    assert "src/theme.rs" not in set().union(*(t[target] for t in links.rust.group_imports({target}, set(links.all)))) | links.all[target]
 
 
 def test_parts_retain_qualified_path_to_deleted_dependency(change):
@@ -761,7 +761,7 @@ def test_opaque_macro_can_supply_a_local_crate_name(change):
     }
     assert not change(before, {API: ""}).breaks
     links = review_map.code.read_links(review_map.code.Tree(change.repo, change.base))
-    assert API in links.rust.possible_imports[target] and API not in links.all[target]
+    assert API in set().union(*(t[target] for t in links.rust.group_imports({target}, set(links.all)))) and API not in links.all[target]
 
 
 def test_doc_wrapper_can_forward_a_macro_definition(change):
@@ -812,3 +812,88 @@ def test_forwarded_cfg_test_sets_the_import_context(change, condition, runtime):
     links = review_map.code.read_links(review_map.code.Tree(change.repo, change.head))
     assert API in links.all["src/client.rs"]
     assert (API in links.runtime["src/client.rs"]) == runtime
+
+
+@pytest.mark.parametrize("before_macro, found", [
+    ('#[cfg(feature="x")] compile_error!("no");', True),
+    ("thread_local! { static A: u8 = const { 1 }; }", True),
+    ('unknown_item_macro!("no");', False),
+    # The repository defines its own compile_error!, so its text can define anything.
+    ("macro_rules! compile_error { ($($t:tt)*) => { $($t)* } } compile_error!(macro_rules! gate { () => {} });", False),
+])
+def test_standard_item_macro_keeps_earlier_definitions(change, before_macro, found):
+    before = project("pub struct Entry;", "use crate::api::Entry;", "#[macro_use] mod defs; gate! { mod api; } mod client;")
+    before["src/defs.rs"] = FORWARD + "\n" + before_macro
+    assert places(change(before, {API: ""})) == ([("Entry", ["src/client.rs:1"])] if found else [])
+
+
+DROP = "macro_rules! inner { ($($i:item)*) => {} }"
+INNER = 'macro_rules! inner { ($($i:item)*) => { selected! { #![cfg(feature="b")] $($i)* } } }'
+
+
+@pytest.mark.parametrize("definitions, found", [
+    ('macro_rules! outer { ($($i:item)*) => { selected! { #![cfg(feature="a")] $($i)* } } } outer! { ' + INNER + " }", True),
+    ('#[cfg(feature="a")] ' + INNER, True),
+    ('#[cfg(feature="a")] ' + INNER + ' #[cfg(not(feature="a"))] ' + INNER.replace('"b"', '"c"'), True),
+    ('#[cfg(feature="a")] ' + INNER + ' #[cfg(not(feature="a"))] ' + DROP, False),
+    (DROP + ' #[cfg(feature="a")] ' + INNER, False),
+    ('unknown_item_macro!(); #[cfg(feature="a")] ' + INNER, False),
+    ("use other::inner; " + '#[cfg(feature="a")] ' + INNER, False),
+    ("use other::*; " + '#[cfg(feature="a")] ' + INNER, False),
+    ("#[macro_use] extern crate other; " + '#[cfg(feature="a")] ' + INNER, False),
+])
+def test_conditional_definition_is_certain_only_without_an_alternative(change, definitions, found):
+    root = META + definitions + " inner! { mod api; } mod client;"
+    result = change(project("pub struct Entry;", "use crate::api::Entry;", root), {API: ""})
+    assert places(result) == ([("Entry", ["src/client.rs:1"])] if found else [])
+
+
+@pytest.mark.parametrize("use, linked", [
+    ("", False),
+    ("use std::sync::Arc;", False),
+    ("use other_crate::net::Socket;", False),
+    ("use sample_lib::net::Socket;", True),              # supplied by an opaque macro, so not resolved to the end
+    ("fn t() { sample_lib::net::connect(); }", True),    # no use item at all
+    ("use sample_lib::net; type T = net::Socket;", True),
+    ("fn t() { assert_eq!(sample_lib::net::connect(), 1); }", True),
+])
+def test_an_unresolved_path_into_the_repository_is_no_proof_of_independence(change, use, linked):
+    caller = "tests/disk.rs"
+    net = {"src/net/mod.rs", "src/net/socket.rs"}
+    before = {"Cargo.toml": PACKAGE, "src/lib.rs": "pub mod net; pub mod store;",
+              "src/net/mod.rs": "mod socket; tokens! { pub use self::socket::*; }",
+              "src/net/socket.rs": "pub struct Socket; pub fn connect() {}",
+              "src/store/mod.rs": "pub mod disk;", "src/store/disk.rs": "pub struct Disk;",
+              caller: "use sample_lib::store::disk::Disk;\n" + use}
+    result = change(before, {p: before[p] + f"\n// {p}" * 150 for p in (*net, "src/store/disk.rs", caller)})
+    groups = [{f.path for f in g} for g in result.parts.groups] if result.parts else []
+    if not linked:
+        assert result.parts.shared is None and net in groups and {caller, "src/store/disk.rs"} in groups
+    else:
+        # The caller may tie the parts together, but the packet must not call it independent of net.
+        assert not groups or result.parts.shared == caller or any(caller in g and net <= g for g in groups)
+
+
+def test_crate_wide_glob_reexport_joins_the_parts(change):
+    front, core, example = "src/lib.rs", "core/src/command.rs", "examples/find.rs"
+    before = {"Cargo.toml": PACKAGE + '[dependencies]\nsample-core={path="core"}\n', front: "pub use sample_core::*;",
+              "core/Cargo.toml": PACKAGE.replace("sample-lib", "sample-core"),
+              "core/src/lib.rs": "mod command; mod parser; pub use command::Command;", core: "pub struct Command;",
+              "core/src/parser.rs": "use crate::command::Command;", example: "mod shared; use sample_lib::Command;",
+              "examples/shared/mod.rs": "pub fn text() {}"}
+    touched = (core, "core/src/parser.rs", example, "examples/shared/mod.rs")
+    result = change(before, {p: before[p] + f"\n// {p}" * 150 for p in touched})
+    groups = [{f.path for f in g} for g in result.parts.groups] if result.parts else []
+    assert not groups or result.parts.shared in {core, example}
+
+
+@pytest.mark.parametrize("old, reported", [
+    ("pub fn run() {}", True),
+    ("type T = crate::client::Sender; pub fn run() {}", False),
+    ("pub fn run() { let _ = vec![crate::client::Sender]; }", False),
+])
+def test_a_full_path_in_the_base_is_already_a_directory_link(change, old, reported):
+    before = {"Cargo.toml": PACKAGE, "src/lib.rs": "mod client; mod proto;", "src/client/mod.rs": "pub struct Sender;",
+              "src/proto/mod.rs": "mod dispatch;", "src/proto/dispatch.rs": old}
+    result = change(before, {"src/proto/dispatch.rs": "use crate::client::Sender;\n" + old})
+    assert [link[:2] for link in result.new_links] == ([("src/proto", "src/client")] if reported else [])

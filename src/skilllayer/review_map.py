@@ -231,6 +231,19 @@ def _compare_links(result: ReviewMap, before: code.Links, after: code.Links, ren
             pairs.add(pair)
             tops = (_directory(a).split("/")[0], _directory(b).split("/")[0])
             result.new_links.append((*pair, a, b, tops[0] != tops[1] and tops not in old_tops))
+    rust = {link[:2] for link in result.new_links if link[2].endswith(".rs")}
+    if rust and before.rust:
+        # Rust can name another module by its full path, without `use`: such a link is older than its import line.
+        at: dict[str, set[str]] = {}
+        for path in before.all:
+            if path.endswith(".rs"):
+                at.setdefault(_directory(path), set()).add(path)
+        try:
+            tables = before.rust.group_imports(*(set().union(*(at.get(d, set()) for d in side)) for side in zip(*rust)))
+            old = {(_directory(a), _directory(b)) for table in tables for a, bs in table.items() for b in bs}
+        except code.TooLarge:
+            old = rust
+        result.new_links = [link for link in result.new_links if link[:2] not in rust & old]
 
     def distance(link) -> tuple:
         a, b = PurePosixPath(link[0]).parts, PurePosixPath(link[1]).parts

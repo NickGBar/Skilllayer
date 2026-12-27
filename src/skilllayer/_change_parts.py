@@ -7,7 +7,7 @@ from heapq import nlargest
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from ._code_links import Links, is_source
+from ._code_links import Links, TooLarge, is_source
 
 if TYPE_CHECKING:
     from .review_map import Changed
@@ -109,21 +109,33 @@ def find(files: list[Changed], before: Links, after: Links) -> Parts | None:
     # Translate base targets only. The old spelling may have a different owner at head.
     old_names = {f.old_path: f.path for f in eligible.values() if f.status in {"D", "R", "M", "T"}}
     deleted_rust = {f.old_path for f in eligible.values() if f.status == "D" and f.path.endswith(".rs")}
+    try:
+        head_sources = {p for p, f in eligible.items() if f.status != "D" and p.endswith(".rs")}
+        named, loose = after.rust.group_imports(head_sources, head_sources) if after.rust else ({}, {})
+        old_sources = {p for p in old_names if p.endswith(".rs")}
+        old_named, old_loose = before.rust.group_imports(old_sources, deleted_rust) if before.rust else ({}, {})
+        # Deleted importers can also point at surviving files under their old names.
+        if before.rust and deleted_rust:
+            for table, more in zip((old_named, old_loose), before.rust.group_imports(deleted_rust, old_sources)):
+                for path, targets in more.items():
+                    table[path].update(targets)
+    except TooLarge:
+        return None
     graph: dict[str, set[str]] = {}
+    proven: dict[str, set[str]] = {}
     visited = 0
     for path, f in eligible.items():
         deleted = f.status == "D"
         links = before if deleted else after
-        targets = links.all[path]
-        if links.rust and path in links.rust.possible_imports:
-            targets = targets | links.rust.possible_imports[path]
+        certain = links.all[path] | (old_named if deleted else named).get(path, set())
+        targets = certain | (old_loose if deleted else loose).get(path, set())
         visited += len(targets)
         if deleted_rust and before.rust and f.status in {"M", "R", "T"} and f.old_path.endswith(".rs"):
             # A surviving importer can remove its last reference in the same
             # change that deletes the target. Only the base can supply this edge.
-            previous = before.all.get(f.old_path, set())
-            if f.old_path in before.rust.possible_imports:
-                previous = previous | before.rust.possible_imports[f.old_path]
+            previous = before.all.get(f.old_path, set()) | old_named.get(f.old_path, set())
+            certain = certain | (previous & deleted_rust)
+            previous = previous | old_loose.get(f.old_path, set())
             visited += len(previous)
             targets = targets | (previous & deleted_rust)
         if visited > MAX_TARGETS:
@@ -133,6 +145,9 @@ def find(files: list[Changed], before: Links, after: Links) -> Parts | None:
             if name in eligible and name != path:
                 graph.setdefault(path, set()).add(name)
                 graph.setdefault(name, set()).add(path)
+                if target in certain:
+                    proven.setdefault(path, set()).add(name)
+                    proven.setdefault(name, set()).add(path)
 
     if sum(eligible[p].lines for p in graph) < MIN_LINKED_LINES:
         return None
@@ -149,6 +164,10 @@ def find(files: list[Changed], before: Links, after: Links) -> Parts | None:
             return None
         least = _least(sum(weight[p] for p in substantial[0]))
         groups = _components(graph, shared)
+
+        # "It ties the parts together" needs a real link to each part, not only an unresolved path.
+        if any(not proven.get(shared, set()).intersection(g) for g in groups if sum(weight[p] for p in g) >= least):
+            return None
 
     # Sort largest code changes first. Paths settle ties across Git and hash orders.
     ranked = sorted(((sum(weight[p] for p in g), min(g), g) for g in groups),
