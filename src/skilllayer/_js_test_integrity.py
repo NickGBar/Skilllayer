@@ -37,14 +37,14 @@ _REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "de
                 "instanceof", "yield", "await"}
 
 
-def _string_end(text: str, i: int) -> int | None:
+def _string_end(text: str, i: int, *, multiline: bool = False) -> int | None:
     quote, j, n = text[i], i + 1, len(text)
     while j < n:
         c = text[j]
         if c == "\\":
             j += 2
             continue
-        if c == "\n":
+        if c == "\n" and not multiline:
             return None
         if c == quote:
             return j + 1
@@ -112,9 +112,12 @@ def _regex_end(text: str, i: int) -> int | None:
     return None
 
 
-def tokenize(text: str) -> list[Tok]:
+def tokenize(text: str, *, review=None) -> list[Tok]:
     toks: list[Tok] = []
     i, n, line = 0, len(text), 1
+    regions = review if review and review.active else None
+    identifier = review.identifier if review and review.identifier else _NAME
+    spacing = review.spacing if review else " \t\r\f\v﻿ "
 
     def regex_allowed() -> bool:
         if not toks:
@@ -128,11 +131,17 @@ def tokenize(text: str) -> list[Tok]:
 
     while i < n:
         c = text[i]
+        if regions is not None and (regions.frames or c in "<`()/"):
+            end = regions.read(text, i, toks, line)
+            if end > i:
+                line += text.count("\n", i, end)
+                i = end
+                continue
         if c == "\n":
             line += 1
             i += 1
             continue
-        if c in " \t\r\f\v﻿ ":
+        if c in spacing:
             i += 1
             continue
         if text.startswith("//", i) or (i == 0 and text.startswith("#!")):
@@ -147,12 +156,17 @@ def tokenize(text: str) -> list[Tok]:
             i = j + 2
             continue
         if c in "'\"":
-            end = _string_end(text, i)
+            end = _string_end(text, i, multiline=review is not None)
             if end is None:  # JSX text such as <p>Don't</p> is not a string
+                if review:
+                    toks.append(Tok("incomplete", "", line))
+                    break
                 toks.append(Tok("punct", c, line))
                 i += 1
                 continue
             toks.append(Tok("str", text[i + 1:end - 1], line))
+            if review:
+                line += text.count("\n", i, end)
             i = end
             continue
         if c == "`":
@@ -166,9 +180,10 @@ def tokenize(text: str) -> list[Tok]:
             toks.append(Tok("num", match.group(), line))
             i = match.end()
             continue
-        match = _NAME.match(text, i)
+        match = identifier.match(text, i)
         if match:
-            toks.append(Tok("name", match.group(), line))
+            word = match.group()
+            toks.append(Tok("name", review.decode_name(word) if review and "\\" in word else word, line))
             i = match.end()
             continue
         if c == "/" and regex_allowed() and not (i and text[i - 1] == "<"):  # </tag> is JSX, not a regex

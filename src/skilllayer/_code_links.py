@@ -17,12 +17,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from ._js_test_integrity import JS_SUFFIXES, Unreadable, _module_file, bracket_pairs, tokenize
+from ._js_test_integrity import JS_SUFFIXES, Unreadable, _module_file, bracket_pairs
+from ._js_review_syntax import Declarations, review_tokens
 
 if TYPE_CHECKING:
     from . import _rust_links
 
 PY_SUFFIXES = (".py", ".pyi")
+_JSX_SUFFIXES = (".jsx", ".tsx", ".js", ".mjs", ".cjs")
 MAX_FILE_BYTES = 1_000_000
 MAX_FILES = 12_000
 MAX_TOTAL_BYTES = 120_000_000
@@ -59,7 +61,7 @@ class Tree:
                 self.opaque.add(path)
         self._text: dict[str, str] = {}
         self.rust_syntax: dict = {}  # token count and parsed module body per blob
-        self._specs: dict[tuple[str, bool], list | None] = {}
+        self._specs: dict[tuple[str, bool, bool], list | None] = {}
         self._python_syntax: dict[str, _PythonSyntax | None] = {}
 
     def __contains__(self, path: str) -> bool:
@@ -112,7 +114,8 @@ class Tree:
     def specs(self, path: str) -> list | None:
         """Imports as written in the file; None if it cannot be read. Kept per blob: base and head share most."""
         python = path.endswith(PY_SUFFIXES)
-        key = (self.blobs[path][0], python)
+        jsx = path.endswith(_JSX_SUFFIXES)
+        key = (self.blobs[path][0], python, jsx)
         if key not in self._specs:
             text, found = self.text(path), None
             if text is not None and python:
@@ -120,7 +123,7 @@ class Tree:
                 found = None if parsed is None else [*_python_imports(parsed), *_python_submodules(parsed)]
             elif text is not None:
                 try:
-                    found = list(_js_imports(text, strict=True))
+                    found = list(_js_imports(text, strict=True, jsx=jsx))
                 except (Unreadable, RecursionError):
                     pass
             self._specs[key] = found
@@ -224,9 +227,9 @@ def _js_sources(toks, pairs):
             yield i, k + 1, "type" if typed else "load"
 
 
-def _js_imports(text: str, *, strict: bool = False):
+def _js_imports(text: str, *, strict: bool = False, jsx: bool = False):
     try:
-        toks = tokenize(text)
+        toks = review_tokens(text, jsx)
         pairs = bracket_pairs(toks)
     except (Unreadable, RecursionError):
         if strict:
@@ -1027,7 +1030,8 @@ def _python_interface(syntax: _PythonSyntax, stars, dynamic: bool, local_modules
     return found, complete and "__getattr__" not in found and not dynamic
 
 
-def _js_params(toks, start: int, end: int, pairs) -> tuple[Param, ...]:
+def _js_params(decls, start: int, end: int) -> tuple[Param, ...] | None:
+    toks, pairs = decls.toks, decls.pairs
     params, i = [], start
     while i < end:
         if toks[i].text == "@":  # parameter decorator
@@ -1041,70 +1045,66 @@ def _js_params(toks, start: int, end: int, pairs) -> tuple[Param, ...]:
         rest = toks[i].text == "..."
         i += rest
         name = toks[i].text if toks[i].kind == "name" else "{…}" if toks[i].text == "{" else "[…]"
-        required, depth_angle = not rest, 0
-        while i < end:
-            text = toks[i].text if toks[i].kind == "punct" else ""
-            if text in {"(", "[", "{"}:
-                i = pairs[i]
-            elif text == "<":
-                depth_angle += 1
-            elif text in {">", ">>", ">>>"}:
-                depth_angle = max(0, depth_angle - len(text))
-            elif text == "," and not depth_angle:
-                break
-            elif text == "=" and not depth_angle:
-                required = False
-            elif text == "?" and i + 1 < end and toks[i + 1].text == ":" and not depth_angle:
-                required = False
-            i += 1
+        after = pairs.get(i, i) + 1
+        stop, _ = decls.binding_end(after, end)
+        default = decls.at(stop) in {"=", ">=", ">>="}
+        required = not rest and not default and decls.at(after) != "?"
+        if default:
+            stop, certain = decls.separator(stop + 1, end)
+            if not certain:
+                return None
+        if stop < end and decls.at(stop) != ",":
+            return None  # unrecognized parameter: keep the export, omit its arity
+        i = stop
         if name != "this":
             params.append(Param(name, "rest" if rest else "pos", required))
         i += 1
     return tuple(params)
 
 
-def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
-    """Exported names of an ES module: (name -> shape, whether the list is complete)."""
+def js_interface(text: str, *, jsx: bool = False) -> tuple[dict[str, Callable_ | None], bool] | None:
+    """ES exports and list completeness. A None entry is only a possible binding."""
     try:
-        toks = tokenize(text)
+        toks = review_tokens(text, jsx)
         pairs = bracket_pairs(toks)
-        found: dict[str, Callable_] = {}
-        complete, i, n = True, 0, len(toks)
-
-        def text_at(k: int) -> str:
-            return toks[k].text if 0 <= k < n else ""
+        found: dict[str, Callable_ | None] = {}
+        complete = not toks or toks[-1].kind != "incomplete"
+        i, n = 0, len(toks)
+        decls = Declarations(toks, pairs)
+        text_at = decls.at
 
         def skip_generics(k: int) -> int:
-            if text_at(k) != "<":
-                return k
-            depth = 0
-            while k < n:
-                piece = text_at(k)
-                if piece in {"(", "[", "{"} and toks[k].kind == "punct":
-                    k = pairs[k]
-                elif piece == "<":
-                    depth += 1
-                elif piece in {">", ">>", ">>>"}:
-                    depth -= len(piece)
-                    if depth <= 0:
-                        return k + 1
-                k += 1
-            return k
+            return decls.angles[k] + 1 if k in decls.angles else k
 
         def function_at(k: int, is_async: bool) -> Callable_:
             k = skip_generics(k)
             if text_at(k) != "(":
                 return Callable_(None)
-            return Callable_(_js_params(toks, k + 1, pairs[k], pairs), is_async)
+            return Callable_(_js_params(decls, k + 1, pairs[k]), is_async)
+
+        def function_expression(k: int, is_async: bool) -> Callable_:
+            opening = skip_generics(k + (k < n and toks[k].kind == "name"))
+            if text_at(opening) == "(":
+                body = pairs[opening] + 1
+                if text_at(body) == ":":
+                    body += 1
+                    while body < n and text_at(body) not in {"{", ";", ",", "export"}:
+                        body = pairs.get(body, decls.angles.get(body, body)) + 1
+                if text_at(body) == "{":
+                    after = pairs[body] + 1
+                    if after == n or text_at(after) in {",", ";", "export", "import", "const", "let", "var"}:
+                        return function_at(opening, is_async)
+            return Callable_(None)  # e.g. the exported value is the result of .bind(...)
 
         while i < n:
             tok = toks[i]
             if tok.kind == "punct" and tok.text in {"(", "[", "{"}:
                 i = pairs[i] + 1
                 continue
-            if tok.kind == "name" and tok.text in {"module", "exports"} and text_at(i + 1) == ".":
+            if (tok.kind == "name" and tok.text in {"module", "exports"} and text_at(i + 1) == "."
+                    and text_at(i - 1) not in {".", "?."}):
                 complete = False  # CommonJS: names can be added in many ways
-            if tok.kind != "name" or tok.text != "export" or text_at(i - 1) == ".":
+            if tok.kind != "name" or tok.text != "export" or text_at(i - 1) in {".", "?."}:
                 i += 1
                 continue
             i += 1
@@ -1117,11 +1117,10 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
             word = text_at(i)
             if default and word != "function":
                 found["default"] = Callable_(None)
-            elif word == "type" and text_at(i + 1) == "*":
-                complete = False
-            elif word == "*":
+            elif word == "*" or word == "type" and text_at(i + 1) == "*":
+                i += word == "type"
                 if text_at(i + 1) == "as":
-                    found[text_at(i + 2)] = Callable_(None)
+                    found[toks[i + 2].text] = Callable_(None)
                 else:
                     complete = False
             elif word == "{" or word == "type" and text_at(i + 1) == "{":
@@ -1133,7 +1132,7 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
                             found.setdefault(piece[-1], Callable_(None))
                         piece = []
                     else:
-                        piece.append(text_at(k))
+                        piece.append(toks[k].text)
                 i = pairs[opening]
             elif word == "function":
                 k = i + 1 + (text_at(i + 1) == "*")
@@ -1142,29 +1141,22 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
                 key = "default" if default else name
                 old = found.get(key)
                 found[key] = shape if old is None else Callable_(None)  # overloads: only presence is compared
-            elif word in {"const", "let", "var"} and text_at(i + 1) in {"{", "["}:
-                complete = False
             elif word in {"const", "let", "var"} and text_at(i + 1) != "enum":
-                name, k = text_at(i + 1), i + 2
-                shape = Callable_(None)
-                if text_at(k) == "=":
-                    wait = text_at(k + 1) == "async"
-                    k += 1 + wait
-                    after = skip_generics(k)
-                    if text_at(after) == "(":
-                        close = pairs[after]
-                        if text_at(close + 1) in {"=>", ":"}:
+                for name, init, certain in decls.variables(i + 1):
+                    if not certain:
+                        found.setdefault(name, None)
+                        continue
+                    shape = Callable_(None)
+                    if init is not None:
+                        wait = text_at(init) == "async"
+                        k = init + wait
+                        after = skip_generics(k)
+                        if text_at(after) == "(" and text_at(pairs[after] + 1) in {"=>", ":"}:
                             shape = function_at(after, wait)
-                    elif text_at(k) == "function":
-                        shape = function_at(k + 1 + (toks[k + 1].kind == "name"), wait)
-                found[name] = shape
-                j = i + 2
-                while j < n and text_at(j) not in {";", "export", "import"}:
-                    if text_at(j) == ",":
-                        complete = False
-                        break
-                    j = pairs.get(j, j) + 1
-            elif word in {"class", "interface", "type", "enum", "namespace", "const"}:
+                        elif text_at(k) == "function":
+                            shape = function_expression(k + 1, wait)
+                    found[name] = shape
+            elif word in {"class", "interface", "type", "enum", "namespace", "const", "import"}:
                 found[text_at(i + 1 + (word == "const"))] = Callable_(None)
             i += 1
         found.pop("", None)
@@ -1174,7 +1166,7 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
 
 
 def interface(path: str, text: str):
-    return python_interface(text) if path.endswith(PY_SUFFIXES) else js_interface(text)
+    return python_interface(text) if path.endswith(PY_SUFFIXES) else js_interface(text, jsx=path.endswith(_JSX_SUFFIXES))
 
 
 def still_callable(old: Callable_, new: Callable_, python: bool) -> bool:
@@ -1378,16 +1370,17 @@ class Uses:
                     self._read[path] = (_python_bindings(path, parsed, self.resolver, self.python), _PythonBody(parsed))
             elif text is not None:
                 try:
-                    toks = tokenize(text)
+                    jsx = path.endswith(_JSX_SUFFIXES)
+                    toks = review_tokens(text, jsx)
                     pairs = bracket_pairs(toks)
                     imports = _js_bindings(path, toks, pairs, self.resolver)
                     if imports.stars:
-                        public = js_interface(text)
+                        public = js_interface(text, jsx=jsx)
                         if public is None:
                             imports.stars.clear()
                         else:
                             imports.shadowed.update(public[0])
-                    self._read[path] = (imports, _JsBody(toks, pairs))
+                    self._read[path] = (imports, _JsBody(toks, pairs, path))
                 except (Unreadable, IndexError, KeyError, RecursionError):
                     pass
         return self._read[path]
@@ -1522,35 +1515,56 @@ def _python_uses(body: _PythonBody, local: dict[str, int], modules: dict[str, se
 class _JsBody:
     """Tokens of one file with the places of every name and the tokens that belong to static imports."""
 
-    def __init__(self, toks, pairs):
+    def __init__(self, toks, pairs, path):
         self.toks, self.pairs = toks, pairs
         self.places: dict[str, list[int]] = {}
-        for i, tok in enumerate(toks):
-            if tok.kind == "name":
+        typescript = path.endswith((".ts", ".mts", ".cts", ".tsx"))
+        decls, i = None, 0
+        signatures = set()
+        while i < len(toks):
+            tok = toks[i]
+            if (typescript and tok.kind == "punct" and tok.text == "{" and i
+                    and toks[i - 1].text in {":", "&", "|", "<"}):
+                # Inline object types can declare methods without a return annotation.
+                # Inspect only direct members. A property's value can still contain calls.
+                j = i + 1
+                while j < pairs[i]:
+                    if (toks[j].kind == "name" and toks[j + 1].text in {"(", "<"}
+                            and (toks[j - 1].text in {"{", ",", ";"} or
+                                 toks[j].line > toks[j - 1].line and toks[j - 1].text != ":")):
+                        signatures.add(j)
+                    j = pairs.get(j, j) + 1
+            elif tok.kind == "name" and i not in signatures:
+                if typescript and tok.text in {"interface", "type"}:
+                    decls = decls or Declarations(toks, pairs)
+                    opening = decls.type_body(i)
+                    if opening is not None:
+                        i = pairs[opening] + 1
+                        continue  # interface methods are declarations
                 self.places.setdefault(tok.text, []).append(i)
+            i += 1
         self.declarations = {j for start, end, when in _js_sources(toks, pairs) if when != "dynamic"
                              for j in range(start, end + 1)}
-        # JSX children can look exactly like calls to this lightweight tokenizer.
-        self.markup = any(t.text == "<" and toks[i + 1].text in {"/", ">"} for i, t in enumerate(toks[:-1]))
 
 
 def _js_uses(body: _JsBody, local: dict[str, int], modules: dict[str, set[str]], path: str) -> list[Use]:
     toks, pairs = body.toks, body.pairs
     uses, n = [Use(line) for line in local.values()], len(toks)
-    if body.markup and path.endswith((".jsx", ".tsx")):
-        return uses
     typescript = path.endswith((".ts", ".mts", ".cts", ".tsx"))
-    own = {name for name in {*local, *modules} for i in body.places.get(name, ()) if i not in body.declarations
-           and (toks[i + 1].text if i + 1 < n else "") not in {"(", "<", ".", "?."}}
+    own = {name for name in {*local, *modules} for i in body.places.get(name, ())
+           if i not in body.declarations and (i == 0 or toks[i - 1].text not in {".", "?.", "#"})
+           and ((toks[i + 1].text if i + 1 < n else "") not in {"(", "<", ".", "?."}
+                or i and toks[i - 1].text == "function"
+                or i >= 2 and toks[i - 2].text == "function" and toks[i - 1].text == "*")}
     local = {name: line for name, line in local.items() if name not in own}
     modules = {name: values for name, values in modules.items() if name not in own}
     for i in sorted(i for name in {*local, *modules} for i in body.places.get(name, ())):
         tok, after = toks[i], i + 1
         previous = toks[i - 1].text if i else ""
-        if tok.text in modules and previous not in {".", "?."} and after + 1 < n and toks[after].text == "." and toks[after + 1].text in modules[tok.text]:
+        if tok.text in modules and previous not in {".", "?.", "#"} and after + 1 < n and toks[after].text == "." and toks[after + 1].text in modules[tok.text]:
             uses.append(Use(tok.line))
             after += 2
-        elif tok.text not in local or previous in {".", "function", "?."}:
+        elif tok.text not in local or previous in {".", "function", "?.", "#"}:
             continue
         if (typescript and after + 3 < n and toks[after].text == "<" and toks[after + 1].kind == "name"
                 and toks[after + 2].text == ">"):
@@ -1558,8 +1572,9 @@ def _js_uses(body: _JsBody, local: dict[str, int], modules: dict[str, set[str]],
         if after >= n or toks[after].text != "(" or toks[after].kind != "punct":
             continue
         close = pairs[after]
-        if close + 1 < n and toks[close + 1].text in {"{", "=>"}:  # a method or function that shadows the name
-            continue
+        following = toks[close + 1].text if close + 1 < n else ""
+        if following in {"{", "=>"} or following == ":" and previous != "?":
+            continue  # a possible method signature, including a TS return annotation
         count, spread, k = int(close > after + 1), False, after + 1
         while k < close:
             piece = toks[k].text if toks[k].kind == "punct" else ""

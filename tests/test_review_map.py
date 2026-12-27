@@ -1048,3 +1048,258 @@ def test_a_module_used_as_an_attribute_of_its_package_is_a_link(change):
     result = change({"app/__init__.py": "", "app/web.py": "X = 1\n", "main.py": "import app\n\nprint(app.web.X)\n"},
                     {"app/web.py": "X = 2\n"})
     assert [(row[0].path, row[1]) for row in result.order] == [("app/web.py", 1)]
+
+
+@pytest.mark.parametrize("declaration", [
+    "export const item: Record<string, A> = pick()",
+    "export const item: Tool<typeof a, typeof b>=pick()",
+    "export const item: <T = Pair<A,B>, U = T>(x: T) => T extends U ? {v: U} : T = pick()",
+    "export const item = make<Map<K,V>, [A,B]>(), another = left < right",
+    "export const item = a < b, another = c > d",
+    "export const item = a >= b, another = c <= d",
+    "export const item = 1, another = (a,b) => a",
+    "export const item = import('./lazy'), another = 2",
+    "export const {item, key: another = make<A,B>(), nested: [{v}, ...tail], ...rest} = obj",
+    "export const [item = choose(a,b), , { key: another }, ...rest] = seq",
+])
+@pytest.mark.parametrize("remove", [True, False])
+def test_js_export_declaration_does_not_hide_a_neighbour(change, declaration, remove):
+    api = declaration + ";\nexport const witness = 1"
+    after = api.replace("witness =", "renamed =" if remove else "witness /* still here */ =")
+    result = change({"api.ts": api, "app.ts": "import {witness} from './api'\n"}, {"api.ts": after})
+    assert places(result) == ([("witness", ["app.ts:1"])] if remove else [])
+
+
+@pytest.mark.parametrize(("decl", "names"), [
+    ("const a = 1, b = 2", {"a", "b"}),
+    ("let a: A<K,V>, b: B = use<C<D,E>,F>()", {"a", "b"}),
+    ("var a = p < q, b = r > s, c = p < q", {"a", "b", "c"}),
+    ("const a = <T=K, U=V>(x:T)=>x, b = 1", {"a", "b"}),
+    ("const a = async <T=K, U=V>(x:T)=>x, b = 1", {"a", "b"}),
+    ("const {a, b: c, d: {x, y: z = choose(1,2)}, ...rest} = source", {"a", "c", "x", "z", "rest"}),
+    ("let [x, , [y = init<A,B>()], {p: z}, ...tail] = source", {"x", "y", "z", "tail"}),
+    ("const {[choose(a,b)]: [x], 'literal': y, 42: z} = source, b = true", {"x", "y", "z", "b"}),
+])
+def test_js_exported_binding_positions(change, decl, names):
+    api = "export " + decl
+    app = "\n".join("import {" + n + "} from './api'" for n in sorted(names))
+    result = change({"api.ts": api, "app.ts": app}, {"api.ts": "export {}"})
+    assert places(result) == [(n, [f"app.ts:{i}"]) for i, n in enumerate(sorted(names), 1)]
+    public, complete = code.js_interface(api)
+    assert complete and set(public) == names
+
+
+@pytest.mark.parametrize("suffix", ["tsx", "jsx", "js"])
+@pytest.mark.parametrize("extra", [", y", ", y = 1"])
+def test_markup_only_reports_real_calls(change, suffix, extra):
+    callers = {
+        "body": "function Component() {\n f(1); return <p>f(1)</p> }",
+        "attr": 'const view = <p title="f(1)"\n onClick={() => f(1)}>f(1)</p>',
+        "child": "const view = <><p>f(1)</p>\n <p>{f(1)}</p></>",
+        "text": "const view = <p>f(1) doesn't balance ( [ // /* `\n f(1)</p>",
+        "template": "const view = <p>{`f(1) ${`nested ${`f(1)`}`}`}</p>",
+        "mixed": "const view = <p>f(1)</p>;\n if (a < b) f(1)",
+        "multiline": 'const view = <p title="first line\n f(1)">{null}</p>',
+    }
+    api = "export function f(x) {}"
+    files = {f"{name}.{suffix}": "import {f} from './api';\n" + text for name, text in callers.items()}
+    result = change({"api.ts": api, **files}, {"api.ts": api.replace("(x)", "(x" + extra + ")")})
+    expected = [f"{key}.{suffix}:3" for key in ("attr", "body", "child", "mixed")]
+    assert places(result) == ([("f", expected)] if extra == ", y" else [])
+
+
+def test_jsx_prose_cannot_supply_imports_or_shadow_a_real_binding(change):
+    callers = {"view.tsx": "import {f} from './api'\nconst view = <p>f means f(1)</p>\nf(1)",
+               "prose.tsx": "const view = <p>import {{f}} from './api'; f(1)</p>"}
+    result = change({"api.ts": "export function f(x) {}", **callers}, {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["view.tsx:3"])]
+
+
+def test_ts_angles_and_templates_next_to_a_real_call(change):
+    files = {"a.tsx": "const id = <T,>(x:T) => x;\nconst v = <p>{id(`a${`b${1}`}`)}</p>;\nf(1)",
+             "b.ts": "const s = <Value>n;\nif (a < b) f(1)"}
+    result = change({"api.ts": "export function f(x) {}", **{p: "import {f} from './api';\n" + s
+                                                             for p, s in files.items()}},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["a.tsx:4", "b.ts:3"])]
+
+
+@pytest.mark.parametrize("replacement", [
+    "export const a: Record<string, Pair<A,B>> = value, kept = 2",
+    "export const a = n < m, kept: Wrap<K,V>= one > two",
+    "export const a = ok ? <T=A,U=B>(x:T)=>x : other, kept = 2",
+    "export const {renamed: [{target: kept = make<T,U>()}]} = value",
+    "export let [ , {kept = check(x,y)}] = value",
+    "export const [x = async < low, kept = high > limit] = data",
+    r"export const {property: k\u0065pt} = value",
+    "export let a = x < y, kept\nother() > limit",  # ASI before the unrelated comparison
+    "export let a = x < y, kept\n+other() > limit",
+])
+def test_surviving_export_in_a_new_declarator_shape(change, replacement):
+    result = change({"api.ts": "export const kept = 1", "app.ts": "import {kept} from './api'"},
+                    {"api.ts": replacement})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize("statement", [
+    "export const a = 0\n!call(), fake = 1",
+    "export let a\n(run()), fake = 1",
+    "export let a: number\n(run()), fake = 1",
+    "export const a = ok ? <T=A,fake=B>(v:T)=>v : other",
+    "export const {key: alias = fake} = value",
+])
+def test_only_proven_bindings_can_be_reported_as_removed(change, statement):
+    result = change({"api.ts": statement, "caller.ts": "import * as ns from './api'; use(ns.fake)"},
+                    {"api.ts": "export {}"})
+    assert not result.breaks
+
+
+def test_argument_edit_to_second_declarator_with_generic_defaults(change):
+    api = "export const a = 1, read = <T=Record<K,V>, U=T>(x:T) => x"
+    result = change({"api.ts": api, "app.ts": "import {read} from './api';\nread(1)"},
+                    {"api.ts": api.replace("(x:T)", "(x:T, y:U)")})
+    assert places(result) == [("read", ["app.ts:2"])]
+
+
+def test_jsx_recovery_is_local_and_declarations_are_not_calls(change):
+    caller = """import { f } from './api'
+type Methods = { f(x: number): void }
+const first = <><tag>f(1)</stray>f(1)</tag><p>f(1)</p></>;
+const second = <Box value = <p>f(1)</p> />;
+const third = <Box<Map<Key, Item>> flag={() => f(1)} />
+"""
+    result = change({"api.ts": "export function f(x) {}", "page.tsx": caller},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["page.tsx:5"])]
+
+
+def test_type_namespace_re_export_leaves_other_names_readable(change):
+    api = "export type * as Types from './types';\nexport const old = 1"
+    result = change({"api.ts": api, "types.ts": "export type T = string", "app.ts": "import {old} from './api'"},
+                    {"api.ts": api.replace("old =", "fresh =")})
+    assert places(result) == [("old", ["app.ts:1"])]
+
+
+def test_minified_jsx_and_deep_bindings_stay_iterative():
+    depth = 6000
+    pattern = "[" * depth + "value" + "]" * depth
+    view = "<p>" * depth + "f(1) {g(1)}" + "</p>" * depth
+    source = f"export const {pattern} = xs, node = {view}, last = 2;"
+    public, complete = code.js_interface(source, jsx=True)
+    assert complete and set(public) == {"value", "node", "last"}
+
+
+def test_templates_and_unbounded_jsx_prose_do_not_supply_calls(change):
+    caller = """import {f} from './api'
+const a = `outside ${ /* } */ `inner f(1)` }`
+const b = `outside ${ /}/.test(`inner f(1)`) }`
+const node = <p>{flag ? f(1) : null}</p>
+const incomplete = <p>f(1)
+"""
+    result = change({"api.ts": "export function f(x) {}", "page.tsx": caller},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["page.tsx:4"])]
+
+
+def test_js_property_and_local_function_in_different_callers(change):
+    callers = {"a.tsx": "import {f} from './api';\nlet p = other.f;\nf(1); const view = <p/>;",
+               "b.tsx": "import {f} from './api';\nfunction view(){ function f(x){} f(1); return <p/>; }"}
+    result = change({"api.ts": "export function f(x) {}", **callers}, {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["a.tsx:3"])]
+
+
+def test_js_keyword_properties_and_generic_function_expressions():
+    public, complete = code.js_interface("export const a = obj.export, b = obj?.import,"
+                                         " c = function<T=A,U=B>(x:T) {}, d = 1;")
+    assert complete and set(public) == {"a", "b", "c", "d"}
+    assert public["c"].params[0].name == "x"
+
+
+def test_nested_template_substitutions_use_a_stack():
+    depth = 6000
+    template = "`value ${" * depth + "1" + "}`" * depth
+    public, complete = code.js_interface(f"export const a = {template}, b = 1", jsx=True)
+    assert complete and set(public) == {"a", "b"}
+
+
+def test_tsx_interface_methods_do_not_supply_call_witnesses(change):
+    caller = """import {f} from './api'
+interface Reader<T> extends Parent<A,B> { f(value) }
+type Another = { f(value: number) }
+const markup = <p>f(1)</p>
+"""
+    result = change({"api.ts": "export function f(x) {}", "app.tsx": caller},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize("extra", [", required", ", optional = 1"])
+def test_tsx_bounded_uncertainty_leaves_the_real_witness(change, extra):
+    expressions = {
+        "generic": "const id = <const T,>(x:T) => x; const el = <p>f(1)</p>;\nf(1)",
+        "comparison": "const cmp = left\n < middle > right; const el = <p>f(1)</p>;\nf(1)",
+        "recovery": "const el = <p>{(f(1)}f(1)</p>;\nf(1)",
+        "text": "const el = <p>{(f(1)}f(1)</p>",
+        "regex": "if (ok) /f(1)/.test(s); const el = <p>f(1)</p>",
+        "method": "type R = Base & { f(x) }; const el = <p>f(1)</p>",
+        "inline": "const use = (target: { f(x) }) => <p>f(1)</p>",
+        "private": "class K { #f(x){} view(){ this.#f(1); return <p>f(1)</p> } }",
+        "attribute": "const el = <p>f(1)</p>;\nf(1); const odd = <p prop='unfinished",
+    }
+    files = {f"{key}.tsx": "import {f} from './api';\n" + body for key, body in expressions.items()}
+    result = change({"api.ts": "export function f(x) {}", **files},
+                    {"api.ts": f"export function f(x{extra}) {{}}"})
+    witnesses = ["attribute.tsx:3", "comparison.tsx:4", "generic.tsx:3", "recovery.tsx:3"]
+    assert places(result) == ([("f", witnesses)] if extra == ", required" else [])
+
+
+def test_es_property_named_module_does_not_open_the_export_list(change):
+    api = "export const info = meta.module.url, value = cfg?.exports.current;\nexport const old = 1"
+    result = change({"api.ts": api, "app.ts": "import {old} from './api'"},
+                    {"api.ts": api.replace("old =", "fresh =")})
+    assert places(result) == [("old", ["app.ts:1"])]
+
+
+def test_export_of_an_adapted_function_has_unknown_arity(change):
+    api = "export const a = 1, read = function(x) {}.bind(null, 0)"
+    result = change({"api.ts": api, "caller.ts": "import {read} from './api'; read(1)"},
+                    {"api.ts": api.replace("function(x)", "function(x, y)")})
+    assert not result.breaks
+
+
+def test_export_gains_a_quoted_namespace_alias(change):
+    result = change({"api.ts": "export const read = 1", "other.ts": "export const a = 1",
+                     "caller.ts": "import {read} from './api'"},
+                    {"api.ts": 'export * as "read" from "./other"'})
+    assert not result.breaks
+
+
+def test_unicode_binding_and_js_whitespace_preserve_exports(change):
+    api = "export const kept = 1, 𝒜item = 2"
+    app = "import {kept, 𝒜item} from './api'"
+    result = change({"api.ts": api, "app.ts": app}, {"api.ts": "export\u2003const {kept\xa0, 𝒜item} = data"})
+    assert not result.breaks
+    assert set(code.js_interface(api)[0]) == {"kept", "𝒜item"}
+
+
+@pytest.mark.parametrize("extra", [", y", ", y = 1"])
+def test_tsx_generic_default_can_resemble_an_attribute(change, extra):
+    api = 'export const first = 0, f = <const T = {tag: "a"}>(x:T) => x, last = 1'
+    result = change({"api.tsx": api, "app.tsx": "import {f} from './api';\nf(1)"},
+                    {"api.tsx": api.replace("(x:T)", f"(x:T{extra})")})
+    assert places(result) == ([("f", ["app.tsx:2"])] if extra == ", y" else [])
+
+
+def test_unfinished_jsx_with_parenthesized_prose(change):
+    callers = {
+        "prose.tsx": "const page = <p>(f(1))",
+        "control.tsx": "if (show) <p>(f(1))",
+        "actual.tsx": "type Id = <T>(x:T) => T;\nf(1);\nconst page = <p>(f(1))",
+        "nested.tsx": "type Box = { map: <T>(x: (t:T) => T) => T };\nf(1)",
+        "attr.tsx": 'const page = <Box extendsInfo="title\n f(1)\n" />',
+        "tag.tsx": 'const page = <const T="x">f(1)</const>',
+        "const.tsx": "const id = <const T extends Foo = Foo>(x:T)=>x;\nf(1)",
+    }
+    files = {p: "import {f} from './api';\n" + s for p, s in callers.items()}
+    result = change({"api.ts": "export function f(x) {}", **files}, {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["actual.tsx:3", "const.tsx:3", "nested.tsx:3"])]

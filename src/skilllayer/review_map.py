@@ -286,6 +286,8 @@ def _interfaces(result: ReviewMap, base: code.Tree, head: code.Tree, uses: code.
                 result.unreadable.append(item.path)
             continue
         for name, shape in old[0].items():
+            if shape is None or name in new[0] and new[0][name] is None:
+                continue  # a possible binding cannot prove a change
             owner, _, member = name.rpartition(".")
             now = new[0].get(name)
             if now is None and (owner or not new[1]):
