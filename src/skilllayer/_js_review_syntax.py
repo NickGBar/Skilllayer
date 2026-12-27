@@ -67,7 +67,7 @@ class _Regions:
 
     def __init__(self, source, jsx):
         self.jsx = jsx
-        self.active = "`" in source or jsx and "<" in source
+        self.active = "/" in source or "`" in source or jsx and "<" in source
         self.identifier = _ESCAPED_NAME if not source.isascii() or r"\u" in source else None
         self.frames = []
         self.open_names = {}

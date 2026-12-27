@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from typing import TYPE_CHECKING
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -139,6 +139,20 @@ def _is_type_checking(node: ast.If) -> bool:
             or isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
 
 
+def _reachable_children(node):
+    if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+        return node.body if node.test.value else node.orelse
+    return ast.iter_child_nodes(node)
+
+
+def _reachable_nodes(tree):
+    pending = deque([tree])
+    while pending:
+        node = pending.popleft()
+        yield node
+        pending.extend(_reachable_children(node))
+
+
 def _python_imports(tree: ast.AST):
     """Yield the spelling, execution phase and exception-guard status of each import."""
     stack = [(tree, "load", False)]
@@ -157,7 +171,7 @@ def _python_imports(tree: ast.AST):
             stack += [(child, "type", guarded) for child in node.body] + [(child, when, guarded) for child in node.orelse]
         elif not isinstance(node, ast.expr):
             inner = "call" if when == "load" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else when
-            stack += [(child, inner, guarded) for child in ast.iter_child_nodes(node)]
+            stack += [(child, inner, guarded) for child in _reachable_children(node)]
 
 
 def _python_submodules(tree: ast.AST):
@@ -166,14 +180,14 @@ def _python_submodules(tree: ast.AST):
     Marked like type-only imports: a dependency for the reader, but no proof of what runs or when.
     """
     bound = {}
-    for node in ast.walk(tree):
+    for node in _reachable_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 if top not in sys.stdlib_module_names:
                     bound[alias.asname or top] = alias.name if alias.asname else top
     found = set()
-    for node in ast.walk(tree) if bound else ():
+    for node in _reachable_nodes(tree) if bound else ():
         if isinstance(node, ast.Attribute):
             first, _, rest = _dotted(node).partition(".")
             if first in bound and rest.count(".") < 4:
@@ -826,22 +840,40 @@ def _module_members(statement: ast.stmt) -> tuple[set[str], list[ast.ImportFrom]
     return names, stars
 
 
+def _namespace_exposes_all(tree: ast.Module) -> bool:
+    """A mutable export list can escape through a namespace lookup or a values view."""
+    namespaces, unrelated = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"globals", "locals", "vars"} and not node.args:
+                namespaces.add(node)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+                key = node.args[0]
+                if isinstance(key, ast.Constant) and key.value != "__all__":
+                    unrelated.add(node.func.value)
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value != "__all__":
+            unrelated.add(node.value)
+    return bool(namespaces - unrelated)
+
+
 def _literal_all(tree: ast.Module, names: set[str]) -> frozenset[str] | None:
     """A single literal __all__ with no other uses that could modify it."""
     literal = None
     binding = None
+    mutable = False
     for node in tree.body:
         targets, value = _assignment(node)
         if (len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id == "__all__"
                 and isinstance(value, (ast.Tuple, ast.List))
                 and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts)):
             binding, literal = targets[0], frozenset(e.value for e in value.elts)
+            mutable = isinstance(value, ast.List)
     if "__all__" not in names:
         return frozenset(name for name in names if not name.startswith("_"))
     if literal is None or any(n is not binding and (_bound_name(n) == "__all__"
                               or isinstance(n, ast.Name) and n.id == "__all__") for n in ast.walk(tree)):
         return None
-    return literal
+    return None if mutable and _namespace_exposes_all(tree) else literal
 
 
 class _PythonSyntax:
@@ -987,6 +1019,7 @@ def python_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
 
 def _python_interface(syntax: _PythonSyntax, stars, dynamic: bool, local_modules: set[str]):
     found: dict[str, Callable_] = {}
+    methods: dict[str, set[str]] = {}
     complete = all(names is not None for names in stars.values())
     public = set().union(*(frozenset() if names is None else names for names in stars.values()))
     last_unknown = max((star.lineno for star, names in stars.items() if names is None), default=0)
@@ -1004,6 +1037,7 @@ def _python_interface(syntax: _PythonSyntax, stars, dynamic: bool, local_modules
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     key = f"{node.name}.{item.name}"
+                    methods.setdefault(node.name, set()).add(key)
                     builtin = [d for d in item.decorator_list
                                if isinstance(d, ast.Name) and d.id in {"staticmethod", "classmethod"}]
                     decorators = _decorators(item, standard)
@@ -1021,8 +1055,9 @@ def _python_interface(syntax: _PythonSyntax, stars, dynamic: bool, local_modules
                 else:
                     imported.update(names)
             if imported:
-                for name in [name for name in found if "." in name and name.partition(".")[0] in imported]:
-                    found[name] = value
+                for owner in imported:
+                    for method in methods.pop(owner, ()):
+                        found[method] = value
                 found.update(dict.fromkeys(imported, value))
     for name in found.keys() | syntax.global_names:
         if name.partition(".")[0] in syntax.global_names:
@@ -1238,7 +1273,7 @@ def _python_bindings(path: str, tree: ast.Module, resolver: Resolver, interfaces
     module_lines = {}
     star_count = 0
     has_star = False
-    for node in ast.walk(tree):
+    for node in _reachable_nodes(tree):
         has_star |= _is_star(node)
         if node not in top_level and isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
@@ -1273,8 +1308,7 @@ def _python_bindings(path: str, tree: ast.Module, resolver: Resolver, interfaces
                     module_lines[local] = node.lineno
     if star_count != 1:
         found.stars.clear()
-    found.shadowed |= {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-    found.shadowed |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    found.shadowed |= {name for n in ast.walk(tree) if not isinstance(n, ast.alias) and (name := _bound_name(n))}
     if has_star:
         lines = {**module_lines, **{name: line for name, (_, _, line) in found.exported.items()}}
         bindings: dict[str, int] = {}
@@ -1448,7 +1482,7 @@ class _PythonBody:
         self.arguments: list[ast.arg] = []
         self.bound: set[str] = set()  # names the file binds itself: arguments, variables, functions, classes
         self.optional: set[int] = set()  # ``try: from x import a`` with ``except ImportError`` is ready for a missing name
-        for node in ast.walk(tree):
+        for node in _reachable_nodes(tree):
             if isinstance(node, ast.Call):
                 if name := _dotted(node.func):
                     self.calls.setdefault(name, []).append(node)

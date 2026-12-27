@@ -222,28 +222,47 @@ def _compare_links(result: ReviewMap, before: code.Links, after: code.Links, ren
     known = {_directory(p) for p in before.runtime}
     historic_edges = edges(before.runtime, {})
     old_dirs = {(_directory(a), _directory(b)) for a, b in historic_edges}
-    old_tops = {(_directory(a).split("/")[0], _directory(b).split("/")[0]) for a, b in historic_edges}
+    def top_pair(a, b):
+        return a.partition("/")[0], b.partition("/")[0]
+
+    old_tops = {top_pair(a, b) for a, b in old_dirs}
     pairs = set()
     for a, b in fresh:
         pair = (_directory(a), _directory(b))
         # A link from or to a new directory is expected; between two old ones it is a new dependency.
         if pair[0] != pair[1] and pair not in old_dirs and pair not in pairs and set(pair) <= known:
             pairs.add(pair)
-            tops = (_directory(a).split("/")[0], _directory(b).split("/")[0])
+            tops = top_pair(*pair)
             result.new_links.append((*pair, a, b, tops[0] != tops[1] and tops not in old_tops))
-    rust = {link[:2] for link in result.new_links if link[2].endswith(".rs")}
-    if rust and before.rust:
-        # Rust can name another module by its full path, without `use`: such a link is older than its import line.
-        at: dict[str, set[str]] = {}
-        for path in before.all:
-            if path.endswith(".rs"):
-                at.setdefault(_directory(path), set()).add(path)
+    if result.new_links and before.rust:
+        # A Rust path can predate a new import in any language. Check the exact
+        # directories and, for a "first" claim, their whole top-level trees.
+        directories = [(_directory(p), p) for p in before.all if p.endswith(".rs")]
+
+        def candidates(side):
+            exact = {link[side] for link in result.new_links}
+            tops = {link[side].split("/")[0] for link in result.new_links if link[4]}
+            return {p for d, p in directories if d in exact or d.split("/")[0] in tops}
+
         try:
-            tables = before.rust.group_imports(*(set().union(*(at.get(d, set()) for d in side)) for side in zip(*rust)))
-            old = {(_directory(a), _directory(b)) for table in tables for a, bs in table.items() for b in bs}
+            possible = before.rust.group_imports(candidates(0), candidates(1))
+            for a, targets in possible.items():
+                directory = _directory(a)
+                for b in targets:
+                    target = _directory(b)
+                    old_dirs.add((directory, target))
+                    old_tops.add(top_pair(directory, target))
         except code.TooLarge:
-            old = rust
-        result.new_links = [link for link in result.new_links if link[:2] not in rust & old]
+            rust_dirs = {d for d, _ in directories}
+            rust_tops = {d.partition("/")[0] for d in rust_dirs}
+            for a, b, _, _, _ in result.new_links:
+                if a in rust_dirs and b in rust_dirs:
+                    old_dirs.add((a, b))
+                tops = top_pair(a, b)
+                if tops[0] in rust_tops and tops[1] in rust_tops:
+                    old_tops.add(tops)
+        result.new_links = [(a, b, x, y, first and top_pair(a, b) not in old_tops)
+                            for a, b, x, y, first in result.new_links if (a, b) not in old_dirs]
 
     def distance(link) -> tuple:
         a, b = PurePosixPath(link[0]).parts, PurePosixPath(link[1]).parts

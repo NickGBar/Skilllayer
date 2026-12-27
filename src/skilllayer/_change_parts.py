@@ -111,14 +111,12 @@ def find(files: list[Changed], before: Links, after: Links) -> Parts | None:
     deleted_rust = {f.old_path for f in eligible.values() if f.status == "D" and f.path.endswith(".rs")}
     try:
         head_sources = {p for p, f in eligible.items() if f.status != "D" and p.endswith(".rs")}
-        named, loose = after.rust.group_imports(head_sources, head_sources) if after.rust else ({}, {})
+        possible = after.rust.group_imports(head_sources, head_sources) if after.rust else {}
         old_sources = {p for p in old_names if p.endswith(".rs")}
-        old_named, old_loose = before.rust.group_imports(old_sources, deleted_rust) if before.rust else ({}, {})
-        # Deleted importers can also point at surviving files under their old names.
+        old_possible = before.rust.group_imports(old_sources, deleted_rust) if before.rust else {}
         if before.rust and deleted_rust:
-            for table, more in zip((old_named, old_loose), before.rust.group_imports(deleted_rust, old_sources)):
-                for path, targets in more.items():
-                    table[path].update(targets)
+            for path, targets in before.rust.group_imports(deleted_rust, old_sources).items():
+                old_possible[path].update(targets)
     except TooLarge:
         return None
     graph: dict[str, set[str]] = {}
@@ -127,15 +125,15 @@ def find(files: list[Changed], before: Links, after: Links) -> Parts | None:
     for path, f in eligible.items():
         deleted = f.status == "D"
         links = before if deleted else after
-        certain = links.all[path] | (old_named if deleted else named).get(path, set())
-        targets = certain | (old_loose if deleted else loose).get(path, set())
+        certain = links.all[path]
+        targets = certain | (old_possible if deleted else possible).get(path, set())
         visited += len(targets)
         if deleted_rust and before.rust and f.status in {"M", "R", "T"} and f.old_path.endswith(".rs"):
             # A surviving importer can remove its last reference in the same
             # change that deletes the target. Only the base can supply this edge.
-            previous = before.all.get(f.old_path, set()) | old_named.get(f.old_path, set())
+            previous = before.all.get(f.old_path, set())
             certain = certain | (previous & deleted_rust)
-            previous = previous | old_loose.get(f.old_path, set())
+            previous = previous | old_possible.get(f.old_path, set())
             visited += len(previous)
             targets = targets | (previous & deleted_rust)
         if visited > MAX_TARGETS:

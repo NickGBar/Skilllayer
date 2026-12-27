@@ -641,12 +641,12 @@ def test_package_target_and_glob_do_not_split_linked_files(change, target):
     result = change(before, {"src/theme.rs": "pub struct Theme; // docs"})
     tree = review_map.code.Tree(change.repo, change.head)
     links = review_map.code.read_links(tree)
-    assert "src/theme.rs" in set().union(*(t[target] for t in links.rust.group_imports({target}, set(links.all)))) | links.all[target]
+    assert "src/theme.rs" in links.rust.group_imports({target}, set(links.all))[target] | links.all[target]
     assert not result.breaks
     # A local module takes precedence over the external crate.
     change(before, {target: "mod kit { pub mod theme { pub struct Theme; } } " + before[target]})
     links = review_map.code.read_links(review_map.code.Tree(change.repo, change.head))
-    assert "src/theme.rs" not in set().union(*(t[target] for t in links.rust.group_imports({target}, set(links.all)))) | links.all[target]
+    assert "src/theme.rs" not in links.rust.group_imports({target}, set(links.all))[target] | links.all[target]
 
 
 def test_parts_retain_qualified_path_to_deleted_dependency(change):
@@ -666,14 +666,21 @@ def test_parts_retain_qualified_path_to_deleted_dependency(change):
     assert not result.breaks and not result.lost
 
 
-def test_glob_shadowing_keeps_possible_library_imports_in_the_parts_graph(change):
+@pytest.mark.parametrize("prefix, proven", [("", False), ("::", True)])
+def test_glob_shadowing_keeps_possible_library_imports_in_the_parts_graph(change, prefix, proven):
     binary, helper = "src/main.rs", "src/helper.rs"
     library, theme = "src/lib.rs", "src/theme.rs"
     before = {"Cargo.toml": PACKAGE, library: "pub mod theme;", theme: "pub struct Theme;",
-              binary: "mod helper; use external::*; use sample_lib::theme::Theme;", helper: "fn run() {}"}
+              binary: f"mod helper; use external::*; use {prefix}sample_lib::theme::Theme;", helper: "fn run() {}",
+              "other/Cargo.toml": PACKAGE.replace("sample-lib", "external"),
+              "other/src/lib.rs": "pub mod sample_lib { pub mod theme { pub struct Theme; } }"}
+    before["Cargo.toml"] += '[dependencies]\nexternal={path="other"}\n'
     changed = {p: before[p] + "\n" + ("// docs\n" * 150) for p in (binary, helper, library, theme)}
     result = change(before, changed)
-    assert result.parts and result.parts.shared in {binary, theme}
+    if proven:
+        assert result.parts and result.parts.shared in {binary, theme}
+    else:
+        assert result.parts is None
     assert not result.breaks and not result.lost
 
 
@@ -761,7 +768,7 @@ def test_opaque_macro_can_supply_a_local_crate_name(change):
     }
     assert not change(before, {API: ""}).breaks
     links = review_map.code.read_links(review_map.code.Tree(change.repo, change.base))
-    assert API in set().union(*(t[target] for t in links.rust.group_imports({target}, set(links.all)))) and API not in links.all[target]
+    assert API in links.rust.group_imports({target}, set(links.all))[target] and API not in links.all[target]
 
 
 def test_doc_wrapper_can_forward_a_macro_definition(change):
@@ -897,3 +904,102 @@ def test_a_full_path_in_the_base_is_already_a_directory_link(change, old, report
               "src/proto/mod.rs": "mod dispatch;", "src/proto/dispatch.rs": old}
     result = change(before, {"src/proto/dispatch.rs": "use crate::client::Sender;\n" + old})
     assert [link[:2] for link in result.new_links] == ([("src/proto", "src/client")] if reported else [])
+
+
+@pytest.mark.parametrize("value, shared", [("stringify!(crate::api::X)", None),
+                                            ("crate::api::X", "src/bridge/mod.rs")])
+def test_macro_input_alone_cannot_prove_a_shared_file(change, value, shared):
+    before = {"Cargo.toml": PACKAGE, "src/lib.rs": "mod bridge; mod api;",
+              "src/bridge/mod.rs": f"mod helper; fn run(){{ let _ = {value}; }}",
+              "src/bridge/helper.rs": "pub struct Helper;", API: "pub struct X;"}
+    touched = ("src/bridge/mod.rs", "src/bridge/helper.rs", API)
+    result = change(before, {p: before[p] + ("\n// " + p) * 180 for p in touched})
+    if shared:
+        assert result.parts and result.parts.shared == shared
+    else:
+        assert result.parts is None
+
+
+@pytest.mark.parametrize("edge", ["use x::beta::item::X;", ""])
+def test_extern_crate_self_alias_keeps_a_direct_import_in_the_group(change, edge):
+    before = {"Cargo.toml": PACKAGE, "src/lib.rs": "extern crate self as x; mod alpha; mod beta;",
+              "src/alpha/mod.rs": "mod helper; " + edge, "src/alpha/helper.rs": "pub struct Helper;",
+              "src/beta/mod.rs": "pub mod item;", "src/beta/item.rs": "pub struct X;"}
+    result = change(before, {p: s + ("\n// " + p) * 150 for p, s in before.items()
+                             if "/alpha/" in p or "/beta/" in p})
+    if edge:
+        assert result.parts is None or result.parts.shared in {"src/alpha/mod.rs", "src/beta/item.rs"}
+    else:
+        assert result.parts and result.parts.shared is None and len(result.parts.groups) == 2
+
+
+@pytest.mark.parametrize("ambiguous", [True, False])
+def test_grouping_handles_a_dependency_with_two_cargo_owners(change, ambiguous):
+    before = {"p/Cargo.toml": PACKAGE + '[dependencies]\nkit={path="../b"}\n',
+              "b/Cargo.toml": PACKAGE.replace("sample-lib", "kit"), "b/src/lib.rs": "pub struct X;",
+              "p/src/lib.rs": "mod one; mod two;", "p/src/one.rs": "use kit; type T = kit::X;",
+              "p/src/two.rs": "pub struct Y;"}
+    if ambiguous:
+        before["c/Cargo.toml"] = PACKAGE.replace("sample-lib", "other") + '[lib]\npath="../b/src/lib.rs"'
+    result = change(before, {p: s + ("\n// " + p) * 200 for p, s in before.items() if p.endswith(".rs")})
+    assert not result.links_note
+    links = review_map.code.read_links(review_map.code.Tree(change.repo, change.head))
+    possible = links.rust.group_imports({"p/src/one.rs"}, {"b/src/lib.rs"})
+    assert ("b/src/lib.rs" in possible["p/src/one.rs"]) == (not ambiguous)
+
+
+@pytest.mark.parametrize("previous", [True, False])
+@pytest.mark.parametrize("same_dirs", [True, False])
+def test_directory_history_includes_rust_macro_arguments_for_all_languages(change, previous, same_dirs):
+    before = {"a/Cargo.toml": PACKAGE + '[dependencies]\nkit={path="../b"}\n',
+              "b/Cargo.toml": PACKAGE.replace("sample-lib", "kit"),
+              "a/src/lib.rs": "mod old; mod new;", "a/src/new/mod.rs": "",
+              "a/src/old/mod.rs": "fn run(){let _ = vec![kit::old::X];}" if previous else "fn run(){}",
+              "b/src/lib.rs": "pub mod old; pub mod new;", "b/src/new/mod.rs": "pub struct Y;",
+              "b/src/old/mod.rs": "pub struct X;", "a/src/old/app.py": "", "b/src/old/api.py": "VALUE=1"}
+    if same_dirs:
+        result = change(before, {"a/src/old/app.py": "from b.src.old.api import VALUE"})
+        assert [(a, b, first) for a, b, _, _, first in result.new_links] == (
+            [] if previous else [("a/src/old", "b/src/old", True)])
+    else:
+        result = change(before, {"a/src/new/mod.rs": "use kit::new::Y;"})
+        assert [(a, b, first) for a, b, _, _, first in result.new_links] == [
+            ("a/src/new", "b/src/new", not previous)]
+
+
+@pytest.mark.parametrize("body", ["use " * 1000, "use crate::helper::X;"])
+def test_group_path_scanner_does_not_rescan_the_rest_of_a_macro_for_each_use(change, monkeypatch, body):
+    before = {"Cargo.toml": PACKAGE, "src/lib.rs": "mod helper; fn run(){let _=stringify!(" + body + ");}",
+              "src/helper.rs": "pub struct X;"}
+    scanned = 0
+    original = rust.Reader.end
+
+    def measured(reader, start, end, stops, strict=False):
+        nonlocal scanned
+        stop = original(reader, start, end, stops, strict)
+        scanned += stop - start
+        return stop
+
+    monkeypatch.setattr(rust.Reader, "end", measured)
+    result = change(before, {p: s + ("\n// " + p) * 260 for p, s in before.items() if p.endswith(".rs")})
+    assert not result.links_note and not result.breaks
+    assert scanned < 10 * len(body)
+
+
+@pytest.mark.parametrize("condition, found", [("not(all())", False), ("not(any())", True)])
+def test_negated_constant_cfg_on_macro_call(change, condition, found):
+    root = "macro_rules! pass { ($($i:item)*) => { $($i)* } } mod api; mod client;"
+    caller = f"#[cfg({condition})] pass! {{ use crate::api::Entry; }}"
+    result = change(project("pub struct Entry;", caller, root), {API: ""})
+    assert places(result) == ([("Entry", ["src/client.rs:1"])] if found else [])
+
+
+def test_rust_history_budget_preserves_links_between_python_only_trees(change, monkeypatch):
+    def exhausted(*_):
+        raise review_map.code.TooLarge()
+
+    monkeypatch.setattr(rust.Index, "group_imports", exhausted)
+    before = {"Cargo.toml": PACKAGE, "src/lib.rs": "mod left; mod right;",
+              "src/left/mod.rs": "", "src/right/mod.rs": "pub struct X;", "web/app.py": "", "core/api.py": "Y = 1"}
+    result = change(before, {"src/left/mod.rs": "use crate::right::X;", "web/app.py": "from core.api import Y"})
+    assert [(a, b, first) for a, b, _, _, first in result.new_links] == [("web", "core", True)]

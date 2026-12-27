@@ -1303,3 +1303,54 @@ def test_unfinished_jsx_with_parenthesized_prose(change):
     files = {p: "import {f} from './api';\n" + s for p, s in callers.items()}
     result = change({"api.ts": "export function f(x) {}", **files}, {"api.ts": "export function f(x,y) {}"})
     assert places(result) == [("f", ["actual.tsx:3", "const.tsx:3", "nested.tsx:3"])]
+
+
+@pytest.mark.parametrize("expression, reported", [
+    ("if (true) /f(1)/.test('f1')", False),
+    ("if (true) f(1)", True),
+    ("const ratio = (1) / f(1) / 2", True),
+])
+def test_plain_ts_control_statement_regex_is_not_a_call(change, expression, reported):
+    before = {"api.ts": "export function f(x:number) {}",
+              "app.ts": "import {f} from './api';\n" + expression}
+    result = change(before, {"api.ts": "export function f(x:number,y:number) {}"})
+    assert places(result) == ([("f", ["app.ts:2"])] if reported else [])
+
+
+@pytest.mark.parametrize("binding, reported", [("f", False), ("other", True)])
+def test_match_capture_can_replace_an_imported_caller(change, binding, reported):
+    before = {"api.py": "def f(x): pass",
+              "app.py": f"from api import f\nmatch [lambda _: None]:\n case [{binding}]: f(1)"}
+    result = change(before, {"api.py": "def f(x,y): pass"})
+    assert places(result) == ([("f", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize("condition", ["False", "True"])
+@pytest.mark.parametrize("new_api", ["", None])
+def test_dead_import_is_neither_a_break_nor_a_lost_file(change, condition, new_api):
+    before = {"api.py": "def f(x): pass", "app.py": f"if {condition}:\n from api import f"}
+    result = change(before, {"api.py": new_api})
+    assert places(result) == ([("f", ["app.py:2"])] if condition == "True" and new_api == "" else [])
+    assert result.lost == ([("api.py", ["app.py"])] if condition == "True" and new_api is None else [])
+
+
+@pytest.mark.parametrize("owner, reported", [("Service", False), ("Other", True)])
+def test_generated_module_assignments_invalidate_only_their_owners_methods(change, owner, reported):
+    constants = "".join(f"X{i} = {i}\n" for i in range(2000))
+    api = "class Service:\n def run(self, x): pass\n" + constants + f"{owner} = dict\n"
+    result = change({"api.py": api, "app.py": "from api import Service\ns = Service()\ns.run(1)"},
+                    {"api.py": api.replace("self, x", "self, x, y")})
+    assert places(result) == ([("Service.run", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize("lookup, key, reported", [
+    ("globals()[key]", "'__all__'", False),
+    ("globals().get('__all__')", "None", False),
+    ("globals()['other']", "None", True),
+    ("globals().get('other')", "None", True),
+])
+def test_star_exports_can_change_through_a_namespace_lookup(change, lookup, key, reported):
+    helpers = f"__all__=[]\nother=[]\ndef f(x): return x\nkey={key}\n{lookup}.append('f')"
+    result = change({"api.py": "def f(x): return x", "helpers.py": helpers,
+                     "app.py": "from api import f\nf(1)"}, {"api.py": "from helpers import *"})
+    assert places(result) == ([("f", ["app.py:1"])] if reported else [])

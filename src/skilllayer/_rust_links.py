@@ -27,7 +27,6 @@ _TOKEN = re.compile(r"""\s+|//[^\n]*|/\*|(?:br|cr|r)(\#{0,255})"|(?:b|c)?"|(?:r\
 _COMMENT = re.compile(r"/\*|\*/")
 _CHAR = re.compile(r"'(?:[^'\\\n]|\\(?:u\{[0-9a-fA-F_]{1,8}\}|x[0-9a-fA-F]{2}|.))'")
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
-_CFG_NEVER = ["cfg", "(", "any", "(", ")", ")"]
 _KINDS = {"fn", "struct", "enum", "trait", "const", "static", "type", "union", "macro_rules"}
 _STANDARD_ATTR = {"cfg", "path", "allow", "warn", "deny", "forbid", "doc", "repr", "inline",
                   "must_use", "test", "ignore", "cold", "no_mangle", "macro_export", "deprecated",
@@ -280,6 +279,17 @@ class Rule:
     tokens: str
 
 
+def _disabled_cfg(words):
+    """cfg(any()) and cfg(all()) have constant values, including under not()."""
+    if len(words) < 6 or words[0] != "cfg" or words[1] != "(" or words[-1] != ")":
+        return False
+    start, end, negated = 2, len(words) - 1, False
+    while end - start > 3 and words[start] == "not" and words[start + 1] == "(" and words[end - 1] == ")":
+        start, end, negated = start + 2, end - 1, not negated
+    return (end - start == 3 and words[start] == ("all" if negated else "any")
+            and words[start + 1] == "(" and words[start + 2] == ")")
+
+
 def _attributes(t, i, end, *, single=False, variable=None):
     """Only built-in annotations which leave the item's name, path and signature alone."""
     w = t.words
@@ -302,7 +312,7 @@ def _attributes(t, i, end, *, single=False, variable=None):
                 return None
         elif name not in {"cfg", "doc", "allow", "warn", "deny", "forbid"} and not (single and name == "macro_export"):
             return None
-        if w[i+2:close] == _CFG_NEVER:
+        if _disabled_cfg(w[i+2:close]):
             return None
         i = close + 1
     return i
@@ -369,7 +379,7 @@ def _rule(t, opening):
                 close = pairs[j+2]
                 limit_start = j+3
                 argument = w[limit_start:close]
-                if (argument in (["any", "(", ")"], _CFG_NEVER)
+                if (argument == ["any", "(", ")"] or _disabled_cfg(argument)
                         or argument != ["$", variable] and not _meta(t, limit_start, close)):
                     return None
                 j = close+1
@@ -472,7 +482,7 @@ class Reader:
         while i < end:
             if w[i] == "#" and w[i+1] == "[":
                 close = self.pairs[i+1]
-                disabled = w[i+2:close] == _CFG_NEVER
+                disabled = _disabled_cfg(w[i+2:close])
                 i = close + 1
                 if disabled:
                     i = self.end(i, end, {";", ",", "}", ")", "]"})
@@ -557,9 +567,10 @@ class Reader:
         i = start
         while i < end:
             if w[i] == "use":
-                stop = self.end(i + 1, end, {";"})
+                # _imports consumes one use tree. Macro input can contain many
+                # literal "use" tokens with no semicolon between them.
                 try:
-                    for path, alias, _ in _imports(w, i + 1, stop):
+                    for path, alias, _ in _imports(w, i + 1, end):
                         paths.add(path)
                         if alias != "*":
                             aliases[alias].add(path)
@@ -649,7 +660,7 @@ class Reader:
                         attr == "cfg_attr" and "macro_use" in w[j+2:close])
                     module.inner_cfg |= attr == "cfg" or (attr == "cfg_attr" and
                                                           any(a in {"cfg", "macro_use"} for a in w[j+2:close]))
-                    if w[j+1:close] == _CFG_NEVER:
+                    if _disabled_cfg(w[j+1:close]):
                         return Body()
                     if w[j+1:close] == ["cfg", "(", "test", ")"]:
                         item_test = test = True
@@ -661,7 +672,7 @@ class Reader:
                 if attr == "macro_export" and close != j+2:
                     # local_inner_macros resolves delegates through $crate, outside textual scope.
                     local_inner_macros = True
-                if attr == "cfg" and w[j+1:close] == _CFG_NEVER:
+                if attr == "cfg" and _disabled_cfg(w[j+1:close]):
                     body = Body()  # consume this item without recording its names or callers
                 conditional |= attr == "cfg" or attr == "cfg_attr" and "cfg" in w[j+2:close]
                 if attr == "cfg_attr" and "path" in w[j+2:close]:
@@ -1103,14 +1114,14 @@ class Index:
         self.tree = tree
         self.modules, self.witnesses = {}, defaultdict(dict)
         self.tests = defaultdict(set)
-        self.work, remaining = MAX_WORK, MAX_TOKENS
+        self.work = MAX_WORK
         roots = list(_crates(tree, paths))
         self.exports = {}
         self.open_crates = set()
         self.ambiguous_impls = set()
         self.parsed = {}
         self.rules = defaultdict(list)
-        self.remaining = remaining
+        self.remaining = MAX_TOKENS
         self.files = set(paths)
         claims = Counter(crate.root for crate in roots)
         pending = deque()
@@ -1290,7 +1301,7 @@ class Index:
                     valid_meta = _meta(reader.t, start+3, close)
                     start = close+1
                 proof = self.proof(event.name, scope, attribute)
-                if meta and (not valid_meta or attribute in (("any", "(", ")"), tuple(_CFG_NEVER))):
+                if meta and (not valid_meta or attribute == ("any", "(", ")") or _disabled_cfg(attribute)):
                     proof = None
                 if proof and depth+1 < MAX_DEPTH and len(guards | proof[0]) <= MAX_DEPTH:
                     evidence, gated, test, per_item = proof
@@ -1474,6 +1485,8 @@ class Index:
         if extern:
             if proofs is not None:
                 proofs.update(b.alias_proofs.get(name, ()))
+            if b.externs[name] == "self":
+                return Binding((module.crate.root, ()))
             dep = module.crate.deps.get(b.externs[name])
             return Binding((dep, ())) if dep else None
         if children:
@@ -1497,13 +1510,13 @@ class Index:
         return None if b.open or b.glob and inside else Binding(module.key, name, True, bool(b.macros))
 
     def group_imports(self, sources, targets):
-        """Files among ``targets`` a source names, and those an unresolved path of it may still reach.
+        """Possible grouping edges, including tokens in unexpanded macro input.
 
-        An unresolved path can lead to any target under the last module that is known for certain.
+        Only record() supplies evidence for a positive dependency claim.
         """
-        result, loose, descendants = defaultdict(set), defaultdict(set), defaultdict(set)
+        result, descendants = defaultdict(set), defaultdict(set)
         if not sources or not targets:
-            return result, loose
+            return result
         for (root, parts), module in self.modules.items():
             if module.file in targets:
                 for i in range(len(parts) + 1):
@@ -1512,17 +1525,19 @@ class Index:
         for module in self.modules.values():
             if module.file not in sources:
                 continue
-            paths = {ref.path for ref in module.body.refs}
+            found, unknown, seen = result[module.file], set(), set()
+            for ref in module.body.refs:
+                self.group_path(module, ref.path, found, unknown, seen)
             for reader, start, end in module.body.group_ranges:
                 self.spend(end - start)
-                paths.update(reader.group_paths(start, end))
-            found, unknown, seen = result[module.file], set(), set()
-            for path in paths:
-                self.group_path(module, path, found, unknown, seen)
+                for path in reader.group_paths(start, end):
+                    self.spend()
+                    self.group_path(module, path, found, unknown, seen)
             for key in unknown:
                 self.spend(len(descendants[key]))
-                loose[module.file].update(descendants[key])
-        return result, loose
+                found.update(descendants[key])
+            found.intersection_update(targets)
+        return result
 
     def group_path(self, module, path, found, unknown, seen, depth=0):
         if not path or (module.key, path) in seen:
@@ -1539,7 +1554,7 @@ class Index:
                 return
             head = tail.pop(0)
             dep = crate.deps.get(head) or crate.dev_deps.get(head)
-            scope = self.modules.get((dep, ()))
+            scope = root if root.body.externs.get(head) == "self" else self.modules.get((dep, ()))
         elif head in {"crate", "::"}:
             scope = root
         elif head == "self":
@@ -1550,6 +1565,8 @@ class Index:
             b = module.body
             if head in module.children or head in b.aliases or head in b.items or head in b.externs:
                 scope, tail = module, [head, *tail]
+            elif root.body.externs.get(head) == "self":
+                scope = root
             elif dep := crate.deps.get(head) or crate.dev_deps.get(head):
                 scope = self.modules.get((dep, ()))
             elif crate.edition == "2015" and module is not root:
@@ -1574,8 +1591,9 @@ class Index:
                     # The extern prelude can share the imported name (use dep;).
                     if alias[:1] == (name,):
                         dep = scope.crate.deps.get(name) or scope.crate.dev_deps.get(name)
-                        if dep:
-                            self.group_path(self.modules[dep, ()], ("crate", *alias[1:], *tail),
+                        dep_root = self.modules.get((dep, ()))
+                        if dep_root:
+                            self.group_path(dep_root, ("crate", *alias[1:], *tail),
                                             found, unknown, seen, depth + 1)
                         elif name in scope.children:
                             unknown.add(scope.key)
