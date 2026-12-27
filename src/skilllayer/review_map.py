@@ -263,15 +263,24 @@ def _lost_imports(result: ReviewMap, before: code.Links, after: code.Links, head
 
 def _interfaces(result: ReviewMap, base: code.Tree, head: code.Tree, uses: code.Uses, importers) -> None:
     touched = {f.path for f in result.files}
+    old_python = code.PythonInterfaces(base)
+    new_python = uses.python
     for item in result.files:
         if item.kind not in {"code", "tests"} or item.status in "AD" or not code.is_source(item.old_path):
             continue
         if item.old_path.endswith(".rs") or item.path.endswith(".rs"):
             continue
         python = item.old_path.endswith(code.PY_SUFFIXES)
-        old_text, new_text = base.text(item.old_path), head.text(item.path)
-        old = code.interface(item.old_path, old_text) if old_text is not None else None
-        new = code.interface(item.path, new_text) if new_text is not None else None
+        if python:
+            old = old_python.interface(item.old_path)
+        else:
+            old_text = base.text(item.old_path)
+            old = code.interface(item.old_path, old_text) if old_text is not None else None
+        if item.path.endswith(code.PY_SUFFIXES):
+            new = new_python.interface(item.path)
+        else:
+            new_text = head.text(item.path)
+            new = code.interface(item.path, new_text) if new_text is not None else None
         if old is None or new is None:
             if item.path not in result.unreadable:
                 result.unreadable.append(item.path)
@@ -286,7 +295,8 @@ def _interfaces(result: ReviewMap, base: code.Tree, head: code.Tree, uses: code.
                                     or code.still_callable(shape, now, python)):
                 continue
             method = member if owner and member != "__init__" else None
-            offers = uses.offered(item.path, owner or name, importers)
+            offers = uses.offered(item.path, owner or name, importers, old_python if python else None,
+                                  new_python if python else None, removed=now is None)
             places = []
             for path in sorted({p for target, _ in offers for p in importers.get(target, ())} - touched):
                 misfit = [u.line for u in uses.find(path, offers, method, bool(now and now.class_access and shape.class_access))

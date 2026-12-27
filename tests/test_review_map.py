@@ -787,6 +787,238 @@ def test_conditional_rebinding_of_standard_decorator(change):
     assert not change(before, {"lib/core.py": prefix + "def load(path, strict): return path\n"}).breaks
 
 
+@pytest.mark.parametrize(("exports", "reported"), [
+    ("DEFAULT = 1\n", True),
+    ("load = 1\n", False),
+    ("load = 1\n__all__ = ['DEFAULT']\nDEFAULT = 1\n", True),
+    ("load = 1\n__all__: list[str] = ['load']\n", False),
+    ("load = 1\n__all__ = ('load',)\n", False),
+    ("load = 1\n__all__ = ['DEFAULT'] + ['load']\n", False),
+    ("load = 1\n__all__ = []\n__all__.append('load')\n", False),
+    ("def __getattr__(name): return 1\n", False),
+    ("invalid python!\n", False),
+])
+def test_removed_name_with_local_star_import(change, exports, reported):
+    prefix = "from .constants import *\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP,
+                     "lib/constants.py": exports},
+                    {"lib/core.py": prefix + "def fetch(path): return path\n"})
+    assert places(result) == ([("load", ["app.py:1"])] if reported else [])
+
+
+@pytest.mark.parametrize(("before_exports", "after_exports", "reported"), [
+    ("load = 1\n", "DEFAULT = 1\n", True),
+    ("DEFAULT = 1\n", "load = 1\n", False),
+])
+def test_nested_absolute_and_relative_stars_use_each_git_tree(change, before_exports, after_exports, reported):
+    prefix = "from lib.defaults import *\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP,
+                     "lib/defaults/__init__.py": "from ..constants import *\n", "lib/constants.py": before_exports},
+                    {"lib/core.py": prefix + "def fetch(path): return path\n", "lib/constants.py": after_exports})
+    assert (("load", ["app.py:1"]) in places(result)) is reported
+
+
+@pytest.mark.parametrize("shape", ["external", "missing", "stub", "cycle", "depth", "ambiguous"])
+def test_unresolved_star_import_keeps_absence_uncertain(change, shape):
+    before = {"lib/core.py": "def load(path): return path\n", "app.py": APP}
+    star = "from .constants import *\n"
+    if shape == "external":
+        star = "from external_package import *\n"
+    elif shape == "stub":
+        before["lib/constants.pyi"] = "DEFAULT: int\n"
+    elif shape == "cycle":
+        before["lib/constants.py"] = "from .core import *\n"
+    elif shape == "depth":
+        before["lib/constants.py"] = "from .d0 import *\n"
+        before.update({f"lib/d{i}.py": f"from .d{i+1} import *\n" for i in range(13)})
+        before["lib/d13.py"] = "DEFAULT = 1\n"
+    elif shape == "ambiguous":
+        before.update({"lib/constants.py": "DEFAULT = 1\n", "lib/constants/__init__.py": "load = 1\n"})
+    result = change(before, {"lib/core.py": star + "def fetch(path): return path\n"})
+    assert not result.breaks
+    assert not result.links_note
+
+
+@pytest.mark.parametrize(("old_exports", "new_exports", "reported"), [
+    ("DEFAULT = 1\n", "load = lambda *args: None\n", False),
+    ("load = lambda *args: None\n", "DEFAULT = 1\n", False),
+    ("DEFAULT = 1\n", "DEFAULT = 2\n", True),
+])
+def test_trailing_star_can_replace_the_function_in_either_tree(change, old_exports, new_exports, reported):
+    star = "from .constants import *\n"
+    result = change({"lib/core.py": "def load(path): return path\n" + star, "app.py": APP,
+                     "lib/constants.py": old_exports},
+                    {"lib/core.py": "def load(path, strict): return path\n" + star, "lib/constants.py": new_exports})
+    assert places(result) == ([("load", ["app.py:5"])] if reported else [])
+
+
+@pytest.mark.parametrize(("exports", "reported"), [("", True), ("__all__ = []\n", False)])
+def test_star_reexport_witness_requires_the_exported_name(change, exports, reported):
+    before = {"api.py": exports + "def load(path): return path\n", "bar.py": "from api import *\n",
+              "app.py": "from bar import load\nload('a')\n"}
+    result = change(before, {"api.py": exports + "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:2"])] if reported else [])
+
+
+def test_changed_star_reexport_cannot_supply_a_before_and_after_witness(change):
+    before = {"api.py": "def load(path): return path\n",
+              "bar.py": "from other import *\n",
+              "other.py": "def load(path, strict): return path\n",
+              "app.py": "from bar import load\nload('a')\n"}
+    result = change(before, {"api.py": "def load(path, strict): return path\n",
+                             "bar.py": "from api import *\n"})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize(("offered", "reported"), [("OTHER = 1\n", True), ("load = print\n", False)])
+def test_star_in_a_caller_can_rebind_the_imported_function(change, offered, reported):
+    caller = "from lib.core import load\nfrom helpers import *\nload('a')\n"
+    before = {"lib/core.py": "def load(path): return path\n", "helpers.py": offered, "app.py": caller}
+    result = change(before, {"lib/core.py": "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize(("star_first", "reported"), [(True, True), (False, False)])
+def test_an_explicit_caller_import_can_overwrite_an_unknown_star(change, star_first, reported):
+    star, explicit = "from external import *\n", "import lib.core as _core\n"
+    caller = (star + explicit if star_first else explicit + star) + "_core.load('a')\n"
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": caller},
+                    {"lib/core.py": "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:3"])] if reported else [])
+
+
+def test_type_checking_import_is_not_a_runtime_removal_witness(change):
+    caller = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from lib.core import load\n"
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": caller},
+                    {"lib/core.py": "def fetch(path): return path\n"})
+    assert not result.breaks
+
+
+def test_type_checking_import_is_not_a_missing_module_witness(change):
+    caller = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import lib.core\n"
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": caller}, {"lib/core.py": None})
+    assert not result.lost
+
+
+def test_a_star_blob_is_parsed_once_and_resolved_where_it_is_imported(change, monkeypatch):
+    root = "from .constants import *\n"
+    change({"pkg/a/core.py": root, "pkg/b/core.py": root, "pkg/a/constants.py": "first = 1\n",
+            "pkg/b/constants.py": "second = 1\n"}, {"pkg/a/constants.py": "third = 1\n"})
+    base = code.Tree(change.repo, change.base)
+    head = code.Tree(change.repo, change.head)
+    head.share(base)
+    old_python, new_python = code.PythonInterfaces(base), code.PythonInterfaces(head)
+    calls = []
+    parse = code.parse_python
+
+    def count(text):
+        calls.append(text)
+        return parse(text)
+
+    monkeypatch.setattr(code, "parse_python", count)
+    assert old_python.exports("pkg/a/core.py") == {"first"}
+    assert new_python.exports("pkg/a/core.py") == {"third"}
+    assert new_python.exports("pkg/b/core.py") == {"second"}
+    assert calls.count(root) == 1
+
+
+@pytest.mark.parametrize(("registry", "reported"), [
+    ("def inspect(name): return name in sys.modules\n", True),
+    ("def inspect(name): return sys.modules.get(name)\n", True),
+    ("def lookup(name):\n    if ready and (mod := sys.modules.get(name)):\n"
+     "        return mod\n    mod = make_module()\n    configure(mod)\n    return mod\n", True),
+    ("def install(spec, mod): sys.modules[spec.name] = mod\n", True),
+    ("def inspect(): return __name__ in sys.modules\n", True),
+    ("def inspect(other): return other.modules\n", True),
+    ("def inspect(): return sys.modules['other_module']\n", True),
+    ("def inspect(): return sys.modules[__name__]\n", False),
+    ("sys.modules[__name__] = replacement\n", False),
+    ("name = __name__\nself_module = sys.modules.get(name)\n", False),
+    ("name = 'lib.core'\nself_module = sys.modules.get(name)\n", False),
+    ("spec = find_spec(__name__)\nsys.modules[spec.name] = replacement\n", False),
+    ("spec.name = __name__\nloader_spec = spec\nsys.modules[loader_spec.name] = replacement\n", False),
+    ("table = sys.modules\nkey = __spec__.name\ntable[key] = replacement\n", False),
+    ("from sys import modules as table\nmodule = table[__name__]\n", False),
+    ("def install(name):\n    target = sys.modules.get(name)\n    target.load = fetch\n", False),
+    ("def install(name):\n    target = sys.modules.get(name)\n    configure(target)\n", False),
+    ("def install(name):\n    if (target := sys.modules.get(name)) and configure(target):\n"
+     "        return target\n", False),
+    ("def inspect(name): return sys.modules[name]\n", False),
+    ("def execute(self, source):\n    namespace = vars(sys.modules[self.__module__])\n"
+     "    exec(source, namespace, locals())\n", False),
+])
+def test_sys_modules_only_opens_a_potential_self_access(change, registry, reported):
+    prefix = "import sys\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n" + registry, "app.py": APP},
+                    {"lib/core.py": prefix + "def fetch(path): return path\n" + registry})
+    assert places(result) == ([("load", ["app.py:1"])] if reported else [])
+
+
+@pytest.mark.parametrize(("replacement", "reported"), [
+    ("globals()['unrelated'] = fetch\n", True),
+    ("globals()['load'] = fetch\n", False),
+    ("globals()[key] = fetch\n", False),
+    ("def fetch(path, x=(load := object())): return path\n", False),
+    ("[(load := item) for item in items]\n", False),
+    ("[item for load in items for item in load]\n", True),
+])
+def test_literal_and_scoped_namespace_bindings_are_name_local(change, replacement, reported):
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": APP},
+                    {"lib/core.py": "def fetch(path): return path\n" + replacement})
+    assert places(result) == ([("load", ["app.py:1"])] if reported else [])
+
+
+@pytest.mark.parametrize(("binding", "reported"), [("OTHER", True), ("Store", False)])
+def test_literal_namespace_write_can_replace_a_class_and_its_methods(change, binding, reported):
+    prefix = "class Store:\n    def load(self, path{}): return path\n"
+    after = prefix.format(", strict") + f"\nglobals()[{binding!r}] = alternate\n"
+    result = change({"lib/core.py": prefix.format(""),
+                     "app.py": "from lib.core import Store\nstore = Store()\nstore.load('a')\n"},
+                    {"lib/core.py": after})
+    assert places(result) == ([("Store.load", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize(("prefix", "reported"), [
+    ("import functools as ft\n@ft.cache\n", True),
+    ("import functools as ft\n@ft.lru_cache\n", True),
+    ("from functools import lru_cache as memo\n@memo(-1, typed=True)\n", True),
+    ("import functools\nmemo = functools.lru_cache\n@memo(maxsize=64)\n", True),
+    ("from functools import cache as memo\n@memo\n", True),
+    ("from functools import singledispatch\n@singledispatch\n", False),
+    ("from functools import lru_cache\n@lru_cache(wrapper)\n", False),
+    ("from functools import cache\n@cache()\n", False),
+    ("from .functools import cache\n@cache\n", False),
+    ("import functools as ft\nother = ft\nother.cache = flexible\n@ft.cache\n", False),
+    ("import functools as ft\nif enabled:\n    other = ft\n    other.cache = flexible\n@ft.cache\n", False),
+    ("from functools import cache\nfrom external import *\n@cache\n", False),
+    ("from external import *\nfrom functools import cache\n@cache\n", True),
+    ("import functools\nif alternative:\n    memo = flexible\nelse:\n"
+     "    memo = functools.lru_cache\n@memo(maxsize=64)\n", False),
+])
+def test_cache_decorator_must_be_known(change, prefix, reported):
+    before = {"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP}
+    result = change(before, {"lib/core.py": prefix + "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:5"])] if reported else [])
+
+
+def test_repo_module_shadowing_functools_is_not_a_standard_cache(change):
+    prefix = "import functools\n@functools.cache\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP,
+                     "src/functools.py": "def cache(fn): return lambda *a: a\n"},
+                    {"lib/core.py": prefix + "def load(path, strict): return path\n"})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize(("decorator", "reported"), [("lru_cache()", True), ("singledispatch", False)])
+def test_only_signature_preserving_standard_decorators_are_used_for_methods(change, decorator, reported):
+    source = ("from functools import lru_cache, singledispatch\nclass Store:\n"
+              f"    @{decorator}\n    def load(self, path{{}}): return path\n")
+    caller = "from lib.core import Store\nstore = Store()\nstore.load('a')\n"
+    result = change({"lib/core.py": source.format(""), "app.py": caller},
+                    {"lib/core.py": source.format(", strict")})
+    assert places(result) == ([("Store.load", ["app.py:3"])] if reported else [])
+
+
 def test_optional_member_is_not_the_imported_js_namespace(change):
     before = {"api.js": "export function read(x) {}", "caller.js":
               "import * as api from './api.js';\nexport function run(other){ other?.api.read(1); }"}
