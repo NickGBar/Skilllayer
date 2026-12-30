@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from . import _change_parts, _code_links as code, _rust_links, _test_reach
+from . import _change_parts, _code_links as code, _rust_links
 from .verify import is_test_path
 
 KINDS = ("code", "tests", "config", "docs", "data", "generated")
@@ -70,7 +70,6 @@ class ReviewMap:
     links_note: str = ""  # why the code links were not computed: "", "too_large", "failed", "no_source"
     other_code: int = 0  # changed code files in languages whose links are not read
     parts: _change_parts.Parts | None = None
-    unreached: list[_test_reach.Unreached] = field(default_factory=list)  # changed code that no test imports
 
 
 def kind_of(path: str) -> str:
@@ -223,15 +222,47 @@ def _compare_links(result: ReviewMap, before: code.Links, after: code.Links, ren
     known = {_directory(p) for p in before.runtime}
     historic_edges = edges(before.runtime, {})
     old_dirs = {(_directory(a), _directory(b)) for a, b in historic_edges}
-    old_tops = {(_directory(a).split("/")[0], _directory(b).split("/")[0]) for a, b in historic_edges}
+    def top_pair(a, b):
+        return a.partition("/")[0], b.partition("/")[0]
+
+    old_tops = {top_pair(a, b) for a, b in old_dirs}
     pairs = set()
     for a, b in fresh:
         pair = (_directory(a), _directory(b))
         # A link from or to a new directory is expected; between two old ones it is a new dependency.
         if pair[0] != pair[1] and pair not in old_dirs and pair not in pairs and set(pair) <= known:
             pairs.add(pair)
-            tops = (_directory(a).split("/")[0], _directory(b).split("/")[0])
+            tops = top_pair(*pair)
             result.new_links.append((*pair, a, b, tops[0] != tops[1] and tops not in old_tops))
+    if result.new_links and before.rust:
+        # A Rust path can predate a new import in any language. Check the exact
+        # directories and, for a "first" claim, their whole top-level trees.
+        directories = [(_directory(p), p) for p in before.all if p.endswith(".rs")]
+
+        def candidates(side):
+            exact = {link[side] for link in result.new_links}
+            tops = {link[side].split("/")[0] for link in result.new_links if link[4]}
+            return {p for d, p in directories if d in exact or d.split("/")[0] in tops}
+
+        try:
+            possible = before.rust.group_imports(candidates(0), candidates(1))
+            for a, targets in possible.items():
+                directory = _directory(a)
+                for b in targets:
+                    target = _directory(b)
+                    old_dirs.add((directory, target))
+                    old_tops.add(top_pair(directory, target))
+        except code.TooLarge:
+            rust_dirs = {d for d, _ in directories}
+            rust_tops = {d.partition("/")[0] for d in rust_dirs}
+            for a, b, _, _, _ in result.new_links:
+                if a in rust_dirs and b in rust_dirs:
+                    old_dirs.add((a, b))
+                tops = top_pair(a, b)
+                if tops[0] in rust_tops and tops[1] in rust_tops:
+                    old_tops.add(tops)
+        result.new_links = [(a, b, x, y, first and top_pair(a, b) not in old_tops)
+                            for a, b, x, y, first in result.new_links if (a, b) not in old_dirs]
 
     def distance(link) -> tuple:
         a, b = PurePosixPath(link[0]).parts, PurePosixPath(link[1]).parts
@@ -264,20 +295,31 @@ def _lost_imports(result: ReviewMap, before: code.Links, after: code.Links, head
 
 def _interfaces(result: ReviewMap, base: code.Tree, head: code.Tree, uses: code.Uses, importers) -> None:
     touched = {f.path for f in result.files}
+    old_python = code.PythonInterfaces(base)
+    new_python = uses.python
     for item in result.files:
         if item.kind not in {"code", "tests"} or item.status in "AD" or not code.is_source(item.old_path):
             continue
         if item.old_path.endswith(".rs") or item.path.endswith(".rs"):
             continue
         python = item.old_path.endswith(code.PY_SUFFIXES)
-        old_text, new_text = base.text(item.old_path), head.text(item.path)
-        old = code.interface(item.old_path, old_text) if old_text is not None else None
-        new = code.interface(item.path, new_text) if new_text is not None else None
+        if python:
+            old = old_python.interface(item.old_path)
+        else:
+            old_text = base.text(item.old_path)
+            old = code.interface(item.old_path, old_text) if old_text is not None else None
+        if item.path.endswith(code.PY_SUFFIXES):
+            new = new_python.interface(item.path)
+        else:
+            new_text = head.text(item.path)
+            new = code.interface(item.path, new_text) if new_text is not None else None
         if old is None or new is None:
             if item.path not in result.unreadable:
                 result.unreadable.append(item.path)
             continue
         for name, shape in old[0].items():
+            if shape is None or name in new[0] and new[0][name] is None:
+                continue  # a possible binding cannot prove a change
             owner, _, member = name.rpartition(".")
             now = new[0].get(name)
             if now is None and (owner or not new[1]):
@@ -287,7 +329,8 @@ def _interfaces(result: ReviewMap, base: code.Tree, head: code.Tree, uses: code.
                                     or code.still_callable(shape, now, python)):
                 continue
             method = member if owner and member != "__init__" else None
-            offers = uses.offered(item.path, owner or name, importers)
+            offers = uses.offered(item.path, owner or name, importers, old_python if python else None,
+                                  new_python if python else None, removed=now is None)
             places = []
             for path in sorted({p for target, _ in offers for p in importers.get(target, ())} - touched):
                 misfit = [u.line for u in uses.find(path, offers, method, bool(now and now.class_access and shape.class_access))
@@ -327,7 +370,6 @@ def build(repo: Path, base: str, head: str) -> ReviewMap:
                     result.lost.extend(lost)
             _interfaces(result, old_tree, new_tree, code.Uses(new_tree, resolver), importers)
             result.parts = _change_parts.find(result.files, before, after)
-            result.unreached = _test_reach.find(result.files, new_tree, after)
         except code.TooLarge:
             result.links_note = "too_large"
         except (subprocess.SubprocessError, OSError, ValueError, RecursionError):
@@ -489,7 +531,6 @@ def render(result: ReviewMap, lang: str = "ru") -> list[str]:
                     else f"{text['was']} `{_safe(item.old)}`, {text['now']} `{_safe(item.new)}`")
             rows.append(f"- `{_safe(item.path)}`: {what}; {text['places'].format(files=_files(item.places, text['more']))}")
         lines += ["", text["breaks_title"], "", text["breaks_note"], "", *capped(rows)]
-    lines += _test_reach.render(result.unreached, lang)
     if result.cycles or result.new_links:
         rows = []
         for route, size, at_load in result.cycles:

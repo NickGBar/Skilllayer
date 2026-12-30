@@ -787,6 +787,238 @@ def test_conditional_rebinding_of_standard_decorator(change):
     assert not change(before, {"lib/core.py": prefix + "def load(path, strict): return path\n"}).breaks
 
 
+@pytest.mark.parametrize(("exports", "reported"), [
+    ("DEFAULT = 1\n", True),
+    ("load = 1\n", False),
+    ("load = 1\n__all__ = ['DEFAULT']\nDEFAULT = 1\n", True),
+    ("load = 1\n__all__: list[str] = ['load']\n", False),
+    ("load = 1\n__all__ = ('load',)\n", False),
+    ("load = 1\n__all__ = ['DEFAULT'] + ['load']\n", False),
+    ("load = 1\n__all__ = []\n__all__.append('load')\n", False),
+    ("def __getattr__(name): return 1\n", False),
+    ("invalid python!\n", False),
+])
+def test_removed_name_with_local_star_import(change, exports, reported):
+    prefix = "from .constants import *\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP,
+                     "lib/constants.py": exports},
+                    {"lib/core.py": prefix + "def fetch(path): return path\n"})
+    assert places(result) == ([("load", ["app.py:1"])] if reported else [])
+
+
+@pytest.mark.parametrize(("before_exports", "after_exports", "reported"), [
+    ("load = 1\n", "DEFAULT = 1\n", True),
+    ("DEFAULT = 1\n", "load = 1\n", False),
+])
+def test_nested_absolute_and_relative_stars_use_each_git_tree(change, before_exports, after_exports, reported):
+    prefix = "from lib.defaults import *\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP,
+                     "lib/defaults/__init__.py": "from ..constants import *\n", "lib/constants.py": before_exports},
+                    {"lib/core.py": prefix + "def fetch(path): return path\n", "lib/constants.py": after_exports})
+    assert (("load", ["app.py:1"]) in places(result)) is reported
+
+
+@pytest.mark.parametrize("shape", ["external", "missing", "stub", "cycle", "depth", "ambiguous"])
+def test_unresolved_star_import_keeps_absence_uncertain(change, shape):
+    before = {"lib/core.py": "def load(path): return path\n", "app.py": APP}
+    star = "from .constants import *\n"
+    if shape == "external":
+        star = "from external_package import *\n"
+    elif shape == "stub":
+        before["lib/constants.pyi"] = "DEFAULT: int\n"
+    elif shape == "cycle":
+        before["lib/constants.py"] = "from .core import *\n"
+    elif shape == "depth":
+        before["lib/constants.py"] = "from .d0 import *\n"
+        before.update({f"lib/d{i}.py": f"from .d{i+1} import *\n" for i in range(13)})
+        before["lib/d13.py"] = "DEFAULT = 1\n"
+    elif shape == "ambiguous":
+        before.update({"lib/constants.py": "DEFAULT = 1\n", "lib/constants/__init__.py": "load = 1\n"})
+    result = change(before, {"lib/core.py": star + "def fetch(path): return path\n"})
+    assert not result.breaks
+    assert not result.links_note
+
+
+@pytest.mark.parametrize(("old_exports", "new_exports", "reported"), [
+    ("DEFAULT = 1\n", "load = lambda *args: None\n", False),
+    ("load = lambda *args: None\n", "DEFAULT = 1\n", False),
+    ("DEFAULT = 1\n", "DEFAULT = 2\n", True),
+])
+def test_trailing_star_can_replace_the_function_in_either_tree(change, old_exports, new_exports, reported):
+    star = "from .constants import *\n"
+    result = change({"lib/core.py": "def load(path): return path\n" + star, "app.py": APP,
+                     "lib/constants.py": old_exports},
+                    {"lib/core.py": "def load(path, strict): return path\n" + star, "lib/constants.py": new_exports})
+    assert places(result) == ([("load", ["app.py:5"])] if reported else [])
+
+
+@pytest.mark.parametrize(("exports", "reported"), [("", True), ("__all__ = []\n", False)])
+def test_star_reexport_witness_requires_the_exported_name(change, exports, reported):
+    before = {"api.py": exports + "def load(path): return path\n", "bar.py": "from api import *\n",
+              "app.py": "from bar import load\nload('a')\n"}
+    result = change(before, {"api.py": exports + "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:2"])] if reported else [])
+
+
+def test_changed_star_reexport_cannot_supply_a_before_and_after_witness(change):
+    before = {"api.py": "def load(path): return path\n",
+              "bar.py": "from other import *\n",
+              "other.py": "def load(path, strict): return path\n",
+              "app.py": "from bar import load\nload('a')\n"}
+    result = change(before, {"api.py": "def load(path, strict): return path\n",
+                             "bar.py": "from api import *\n"})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize(("offered", "reported"), [("OTHER = 1\n", True), ("load = print\n", False)])
+def test_star_in_a_caller_can_rebind_the_imported_function(change, offered, reported):
+    caller = "from lib.core import load\nfrom helpers import *\nload('a')\n"
+    before = {"lib/core.py": "def load(path): return path\n", "helpers.py": offered, "app.py": caller}
+    result = change(before, {"lib/core.py": "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize(("star_first", "reported"), [(True, True), (False, False)])
+def test_an_explicit_caller_import_can_overwrite_an_unknown_star(change, star_first, reported):
+    star, explicit = "from external import *\n", "import lib.core as _core\n"
+    caller = (star + explicit if star_first else explicit + star) + "_core.load('a')\n"
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": caller},
+                    {"lib/core.py": "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:3"])] if reported else [])
+
+
+def test_type_checking_import_is_not_a_runtime_removal_witness(change):
+    caller = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from lib.core import load\n"
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": caller},
+                    {"lib/core.py": "def fetch(path): return path\n"})
+    assert not result.breaks
+
+
+def test_type_checking_import_is_not_a_missing_module_witness(change):
+    caller = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import lib.core\n"
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": caller}, {"lib/core.py": None})
+    assert not result.lost
+
+
+def test_a_star_blob_is_parsed_once_and_resolved_where_it_is_imported(change, monkeypatch):
+    root = "from .constants import *\n"
+    change({"pkg/a/core.py": root, "pkg/b/core.py": root, "pkg/a/constants.py": "first = 1\n",
+            "pkg/b/constants.py": "second = 1\n"}, {"pkg/a/constants.py": "third = 1\n"})
+    base = code.Tree(change.repo, change.base)
+    head = code.Tree(change.repo, change.head)
+    head.share(base)
+    old_python, new_python = code.PythonInterfaces(base), code.PythonInterfaces(head)
+    calls = []
+    parse = code.parse_python
+
+    def count(text):
+        calls.append(text)
+        return parse(text)
+
+    monkeypatch.setattr(code, "parse_python", count)
+    assert old_python.exports("pkg/a/core.py") == {"first"}
+    assert new_python.exports("pkg/a/core.py") == {"third"}
+    assert new_python.exports("pkg/b/core.py") == {"second"}
+    assert calls.count(root) == 1
+
+
+@pytest.mark.parametrize(("registry", "reported"), [
+    ("def inspect(name): return name in sys.modules\n", True),
+    ("def inspect(name): return sys.modules.get(name)\n", True),
+    ("def lookup(name):\n    if ready and (mod := sys.modules.get(name)):\n"
+     "        return mod\n    mod = make_module()\n    configure(mod)\n    return mod\n", True),
+    ("def install(spec, mod): sys.modules[spec.name] = mod\n", True),
+    ("def inspect(): return __name__ in sys.modules\n", True),
+    ("def inspect(other): return other.modules\n", True),
+    ("def inspect(): return sys.modules['other_module']\n", True),
+    ("def inspect(): return sys.modules[__name__]\n", False),
+    ("sys.modules[__name__] = replacement\n", False),
+    ("name = __name__\nself_module = sys.modules.get(name)\n", False),
+    ("name = 'lib.core'\nself_module = sys.modules.get(name)\n", False),
+    ("spec = find_spec(__name__)\nsys.modules[spec.name] = replacement\n", False),
+    ("spec.name = __name__\nloader_spec = spec\nsys.modules[loader_spec.name] = replacement\n", False),
+    ("table = sys.modules\nkey = __spec__.name\ntable[key] = replacement\n", False),
+    ("from sys import modules as table\nmodule = table[__name__]\n", False),
+    ("def install(name):\n    target = sys.modules.get(name)\n    target.load = fetch\n", False),
+    ("def install(name):\n    target = sys.modules.get(name)\n    configure(target)\n", False),
+    ("def install(name):\n    if (target := sys.modules.get(name)) and configure(target):\n"
+     "        return target\n", False),
+    ("def inspect(name): return sys.modules[name]\n", False),
+    ("def execute(self, source):\n    namespace = vars(sys.modules[self.__module__])\n"
+     "    exec(source, namespace, locals())\n", False),
+])
+def test_sys_modules_only_opens_a_potential_self_access(change, registry, reported):
+    prefix = "import sys\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n" + registry, "app.py": APP},
+                    {"lib/core.py": prefix + "def fetch(path): return path\n" + registry})
+    assert places(result) == ([("load", ["app.py:1"])] if reported else [])
+
+
+@pytest.mark.parametrize(("replacement", "reported"), [
+    ("globals()['unrelated'] = fetch\n", True),
+    ("globals()['load'] = fetch\n", False),
+    ("globals()[key] = fetch\n", False),
+    ("def fetch(path, x=(load := object())): return path\n", False),
+    ("[(load := item) for item in items]\n", False),
+    ("[item for load in items for item in load]\n", True),
+])
+def test_literal_and_scoped_namespace_bindings_are_name_local(change, replacement, reported):
+    result = change({"lib/core.py": "def load(path): return path\n", "app.py": APP},
+                    {"lib/core.py": "def fetch(path): return path\n" + replacement})
+    assert places(result) == ([("load", ["app.py:1"])] if reported else [])
+
+
+@pytest.mark.parametrize(("binding", "reported"), [("OTHER", True), ("Store", False)])
+def test_literal_namespace_write_can_replace_a_class_and_its_methods(change, binding, reported):
+    prefix = "class Store:\n    def load(self, path{}): return path\n"
+    after = prefix.format(", strict") + f"\nglobals()[{binding!r}] = alternate\n"
+    result = change({"lib/core.py": prefix.format(""),
+                     "app.py": "from lib.core import Store\nstore = Store()\nstore.load('a')\n"},
+                    {"lib/core.py": after})
+    assert places(result) == ([("Store.load", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize(("prefix", "reported"), [
+    ("import functools as ft\n@ft.cache\n", True),
+    ("import functools as ft\n@ft.lru_cache\n", True),
+    ("from functools import lru_cache as memo\n@memo(-1, typed=True)\n", True),
+    ("import functools\nmemo = functools.lru_cache\n@memo(maxsize=64)\n", True),
+    ("from functools import cache as memo\n@memo\n", True),
+    ("from functools import singledispatch\n@singledispatch\n", False),
+    ("from functools import lru_cache\n@lru_cache(wrapper)\n", False),
+    ("from functools import cache\n@cache()\n", False),
+    ("from .functools import cache\n@cache\n", False),
+    ("import functools as ft\nother = ft\nother.cache = flexible\n@ft.cache\n", False),
+    ("import functools as ft\nif enabled:\n    other = ft\n    other.cache = flexible\n@ft.cache\n", False),
+    ("from functools import cache\nfrom external import *\n@cache\n", False),
+    ("from external import *\nfrom functools import cache\n@cache\n", True),
+    ("import functools\nif alternative:\n    memo = flexible\nelse:\n"
+     "    memo = functools.lru_cache\n@memo(maxsize=64)\n", False),
+])
+def test_cache_decorator_must_be_known(change, prefix, reported):
+    before = {"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP}
+    result = change(before, {"lib/core.py": prefix + "def load(path, strict): return path\n"})
+    assert places(result) == ([("load", ["app.py:5"])] if reported else [])
+
+
+def test_repo_module_shadowing_functools_is_not_a_standard_cache(change):
+    prefix = "import functools\n@functools.cache\n"
+    result = change({"lib/core.py": prefix + "def load(path): return path\n", "app.py": APP,
+                     "src/functools.py": "def cache(fn): return lambda *a: a\n"},
+                    {"lib/core.py": prefix + "def load(path, strict): return path\n"})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize(("decorator", "reported"), [("lru_cache()", True), ("singledispatch", False)])
+def test_only_signature_preserving_standard_decorators_are_used_for_methods(change, decorator, reported):
+    source = ("from functools import lru_cache, singledispatch\nclass Store:\n"
+              f"    @{decorator}\n    def load(self, path{{}}): return path\n")
+    caller = "from lib.core import Store\nstore = Store()\nstore.load('a')\n"
+    result = change({"lib/core.py": source.format(""), "app.py": caller},
+                    {"lib/core.py": source.format(", strict")})
+    assert places(result) == ([("Store.load", ["app.py:3"])] if reported else [])
+
+
 def test_optional_member_is_not_the_imported_js_namespace(change):
     before = {"api.js": "export function read(x) {}", "caller.js":
               "import * as api from './api.js';\nexport function run(other){ other?.api.read(1); }"}
@@ -810,3 +1042,315 @@ def test_deep_python_and_javascript_input_terminates_in_a_child_process():
               "assert code.js_interface('export const x = ' + '('.join(['f'] * 5000) + ')' * 4999)"
               " is not None\n")
     subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
+def test_a_module_used_as_an_attribute_of_its_package_is_a_link(change):
+    result = change({"app/__init__.py": "", "app/web.py": "X = 1\n", "main.py": "import app\n\nprint(app.web.X)\n"},
+                    {"app/web.py": "X = 2\n"})
+    assert [(row[0].path, row[1]) for row in result.order] == [("app/web.py", 1)]
+
+
+@pytest.mark.parametrize("declaration", [
+    "export const item: Record<string, A> = pick()",
+    "export const item: Tool<typeof a, typeof b>=pick()",
+    "export const item: <T = Pair<A,B>, U = T>(x: T) => T extends U ? {v: U} : T = pick()",
+    "export const item = make<Map<K,V>, [A,B]>(), another = left < right",
+    "export const item = a < b, another = c > d",
+    "export const item = a >= b, another = c <= d",
+    "export const item = 1, another = (a,b) => a",
+    "export const item = import('./lazy'), another = 2",
+    "export const {item, key: another = make<A,B>(), nested: [{v}, ...tail], ...rest} = obj",
+    "export const [item = choose(a,b), , { key: another }, ...rest] = seq",
+])
+@pytest.mark.parametrize("remove", [True, False])
+def test_js_export_declaration_does_not_hide_a_neighbour(change, declaration, remove):
+    api = declaration + ";\nexport const witness = 1"
+    after = api.replace("witness =", "renamed =" if remove else "witness /* still here */ =")
+    result = change({"api.ts": api, "app.ts": "import {witness} from './api'\n"}, {"api.ts": after})
+    assert places(result) == ([("witness", ["app.ts:1"])] if remove else [])
+
+
+@pytest.mark.parametrize(("decl", "names"), [
+    ("const a = 1, b = 2", {"a", "b"}),
+    ("let a: A<K,V>, b: B = use<C<D,E>,F>()", {"a", "b"}),
+    ("var a = p < q, b = r > s, c = p < q", {"a", "b", "c"}),
+    ("const a = <T=K, U=V>(x:T)=>x, b = 1", {"a", "b"}),
+    ("const a = async <T=K, U=V>(x:T)=>x, b = 1", {"a", "b"}),
+    ("const {a, b: c, d: {x, y: z = choose(1,2)}, ...rest} = source", {"a", "c", "x", "z", "rest"}),
+    ("let [x, , [y = init<A,B>()], {p: z}, ...tail] = source", {"x", "y", "z", "tail"}),
+    ("const {[choose(a,b)]: [x], 'literal': y, 42: z} = source, b = true", {"x", "y", "z", "b"}),
+])
+def test_js_exported_binding_positions(change, decl, names):
+    api = "export " + decl
+    app = "\n".join("import {" + n + "} from './api'" for n in sorted(names))
+    result = change({"api.ts": api, "app.ts": app}, {"api.ts": "export {}"})
+    assert places(result) == [(n, [f"app.ts:{i}"]) for i, n in enumerate(sorted(names), 1)]
+    public, complete = code.js_interface(api)
+    assert complete and set(public) == names
+
+
+@pytest.mark.parametrize("suffix", ["tsx", "jsx", "js"])
+@pytest.mark.parametrize("extra", [", y", ", y = 1"])
+def test_markup_only_reports_real_calls(change, suffix, extra):
+    callers = {
+        "body": "function Component() {\n f(1); return <p>f(1)</p> }",
+        "attr": 'const view = <p title="f(1)"\n onClick={() => f(1)}>f(1)</p>',
+        "child": "const view = <><p>f(1)</p>\n <p>{f(1)}</p></>",
+        "text": "const view = <p>f(1) doesn't balance ( [ // /* `\n f(1)</p>",
+        "template": "const view = <p>{`f(1) ${`nested ${`f(1)`}`}`}</p>",
+        "mixed": "const view = <p>f(1)</p>;\n if (a < b) f(1)",
+        "multiline": 'const view = <p title="first line\n f(1)">{null}</p>',
+    }
+    api = "export function f(x) {}"
+    files = {f"{name}.{suffix}": "import {f} from './api';\n" + text for name, text in callers.items()}
+    result = change({"api.ts": api, **files}, {"api.ts": api.replace("(x)", "(x" + extra + ")")})
+    expected = [f"{key}.{suffix}:3" for key in ("attr", "body", "child", "mixed")]
+    assert places(result) == ([("f", expected)] if extra == ", y" else [])
+
+
+def test_jsx_prose_cannot_supply_imports_or_shadow_a_real_binding(change):
+    callers = {"view.tsx": "import {f} from './api'\nconst view = <p>f means f(1)</p>\nf(1)",
+               "prose.tsx": "const view = <p>import {{f}} from './api'; f(1)</p>"}
+    result = change({"api.ts": "export function f(x) {}", **callers}, {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["view.tsx:3"])]
+
+
+def test_ts_angles_and_templates_next_to_a_real_call(change):
+    files = {"a.tsx": "const id = <T,>(x:T) => x;\nconst v = <p>{id(`a${`b${1}`}`)}</p>;\nf(1)",
+             "b.ts": "const s = <Value>n;\nif (a < b) f(1)"}
+    result = change({"api.ts": "export function f(x) {}", **{p: "import {f} from './api';\n" + s
+                                                             for p, s in files.items()}},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["a.tsx:4", "b.ts:3"])]
+
+
+@pytest.mark.parametrize("replacement", [
+    "export const a: Record<string, Pair<A,B>> = value, kept = 2",
+    "export const a = n < m, kept: Wrap<K,V>= one > two",
+    "export const a = ok ? <T=A,U=B>(x:T)=>x : other, kept = 2",
+    "export const {renamed: [{target: kept = make<T,U>()}]} = value",
+    "export let [ , {kept = check(x,y)}] = value",
+    "export const [x = async < low, kept = high > limit] = data",
+    r"export const {property: k\u0065pt} = value",
+    "export let a = x < y, kept\nother() > limit",  # ASI before the unrelated comparison
+    "export let a = x < y, kept\n+other() > limit",
+])
+def test_surviving_export_in_a_new_declarator_shape(change, replacement):
+    result = change({"api.ts": "export const kept = 1", "app.ts": "import {kept} from './api'"},
+                    {"api.ts": replacement})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize("statement", [
+    "export const a = 0\n!call(), fake = 1",
+    "export let a\n(run()), fake = 1",
+    "export let a: number\n(run()), fake = 1",
+    "export const a = ok ? <T=A,fake=B>(v:T)=>v : other",
+    "export const {key: alias = fake} = value",
+])
+def test_only_proven_bindings_can_be_reported_as_removed(change, statement):
+    result = change({"api.ts": statement, "caller.ts": "import * as ns from './api'; use(ns.fake)"},
+                    {"api.ts": "export {}"})
+    assert not result.breaks
+
+
+def test_argument_edit_to_second_declarator_with_generic_defaults(change):
+    api = "export const a = 1, read = <T=Record<K,V>, U=T>(x:T) => x"
+    result = change({"api.ts": api, "app.ts": "import {read} from './api';\nread(1)"},
+                    {"api.ts": api.replace("(x:T)", "(x:T, y:U)")})
+    assert places(result) == [("read", ["app.ts:2"])]
+
+
+def test_jsx_recovery_is_local_and_declarations_are_not_calls(change):
+    caller = """import { f } from './api'
+type Methods = { f(x: number): void }
+const first = <><tag>f(1)</stray>f(1)</tag><p>f(1)</p></>;
+const second = <Box value = <p>f(1)</p> />;
+const third = <Box<Map<Key, Item>> flag={() => f(1)} />
+"""
+    result = change({"api.ts": "export function f(x) {}", "page.tsx": caller},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["page.tsx:5"])]
+
+
+def test_type_namespace_re_export_leaves_other_names_readable(change):
+    api = "export type * as Types from './types';\nexport const old = 1"
+    result = change({"api.ts": api, "types.ts": "export type T = string", "app.ts": "import {old} from './api'"},
+                    {"api.ts": api.replace("old =", "fresh =")})
+    assert places(result) == [("old", ["app.ts:1"])]
+
+
+def test_minified_jsx_and_deep_bindings_stay_iterative():
+    depth = 6000
+    pattern = "[" * depth + "value" + "]" * depth
+    view = "<p>" * depth + "f(1) {g(1)}" + "</p>" * depth
+    source = f"export const {pattern} = xs, node = {view}, last = 2;"
+    public, complete = code.js_interface(source, jsx=True)
+    assert complete and set(public) == {"value", "node", "last"}
+
+
+def test_templates_and_unbounded_jsx_prose_do_not_supply_calls(change):
+    caller = """import {f} from './api'
+const a = `outside ${ /* } */ `inner f(1)` }`
+const b = `outside ${ /}/.test(`inner f(1)`) }`
+const node = <p>{flag ? f(1) : null}</p>
+const incomplete = <p>f(1)
+"""
+    result = change({"api.ts": "export function f(x) {}", "page.tsx": caller},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["page.tsx:4"])]
+
+
+def test_js_property_and_local_function_in_different_callers(change):
+    callers = {"a.tsx": "import {f} from './api';\nlet p = other.f;\nf(1); const view = <p/>;",
+               "b.tsx": "import {f} from './api';\nfunction view(){ function f(x){} f(1); return <p/>; }"}
+    result = change({"api.ts": "export function f(x) {}", **callers}, {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["a.tsx:3"])]
+
+
+def test_js_keyword_properties_and_generic_function_expressions():
+    public, complete = code.js_interface("export const a = obj.export, b = obj?.import,"
+                                         " c = function<T=A,U=B>(x:T) {}, d = 1;")
+    assert complete and set(public) == {"a", "b", "c", "d"}
+    assert public["c"].params[0].name == "x"
+
+
+def test_nested_template_substitutions_use_a_stack():
+    depth = 6000
+    template = "`value ${" * depth + "1" + "}`" * depth
+    public, complete = code.js_interface(f"export const a = {template}, b = 1", jsx=True)
+    assert complete and set(public) == {"a", "b"}
+
+
+def test_tsx_interface_methods_do_not_supply_call_witnesses(change):
+    caller = """import {f} from './api'
+interface Reader<T> extends Parent<A,B> { f(value) }
+type Another = { f(value: number) }
+const markup = <p>f(1)</p>
+"""
+    result = change({"api.ts": "export function f(x) {}", "app.tsx": caller},
+                    {"api.ts": "export function f(x,y) {}"})
+    assert not result.breaks
+
+
+@pytest.mark.parametrize("extra", [", required", ", optional = 1"])
+def test_tsx_bounded_uncertainty_leaves_the_real_witness(change, extra):
+    expressions = {
+        "generic": "const id = <const T,>(x:T) => x; const el = <p>f(1)</p>;\nf(1)",
+        "comparison": "const cmp = left\n < middle > right; const el = <p>f(1)</p>;\nf(1)",
+        "recovery": "const el = <p>{(f(1)}f(1)</p>;\nf(1)",
+        "text": "const el = <p>{(f(1)}f(1)</p>",
+        "regex": "if (ok) /f(1)/.test(s); const el = <p>f(1)</p>",
+        "method": "type R = Base & { f(x) }; const el = <p>f(1)</p>",
+        "inline": "const use = (target: { f(x) }) => <p>f(1)</p>",
+        "private": "class K { #f(x){} view(){ this.#f(1); return <p>f(1)</p> } }",
+        "attribute": "const el = <p>f(1)</p>;\nf(1); const odd = <p prop='unfinished",
+    }
+    files = {f"{key}.tsx": "import {f} from './api';\n" + body for key, body in expressions.items()}
+    result = change({"api.ts": "export function f(x) {}", **files},
+                    {"api.ts": f"export function f(x{extra}) {{}}"})
+    witnesses = ["attribute.tsx:3", "comparison.tsx:4", "generic.tsx:3", "recovery.tsx:3"]
+    assert places(result) == ([("f", witnesses)] if extra == ", required" else [])
+
+
+def test_es_property_named_module_does_not_open_the_export_list(change):
+    api = "export const info = meta.module.url, value = cfg?.exports.current;\nexport const old = 1"
+    result = change({"api.ts": api, "app.ts": "import {old} from './api'"},
+                    {"api.ts": api.replace("old =", "fresh =")})
+    assert places(result) == [("old", ["app.ts:1"])]
+
+
+def test_export_of_an_adapted_function_has_unknown_arity(change):
+    api = "export const a = 1, read = function(x) {}.bind(null, 0)"
+    result = change({"api.ts": api, "caller.ts": "import {read} from './api'; read(1)"},
+                    {"api.ts": api.replace("function(x)", "function(x, y)")})
+    assert not result.breaks
+
+
+def test_export_gains_a_quoted_namespace_alias(change):
+    result = change({"api.ts": "export const read = 1", "other.ts": "export const a = 1",
+                     "caller.ts": "import {read} from './api'"},
+                    {"api.ts": 'export * as "read" from "./other"'})
+    assert not result.breaks
+
+
+def test_unicode_binding_and_js_whitespace_preserve_exports(change):
+    api = "export const kept = 1, 𝒜item = 2"
+    app = "import {kept, 𝒜item} from './api'"
+    result = change({"api.ts": api, "app.ts": app}, {"api.ts": "export\u2003const {kept\xa0, 𝒜item} = data"})
+    assert not result.breaks
+    assert set(code.js_interface(api)[0]) == {"kept", "𝒜item"}
+
+
+@pytest.mark.parametrize("extra", [", y", ", y = 1"])
+def test_tsx_generic_default_can_resemble_an_attribute(change, extra):
+    api = 'export const first = 0, f = <const T = {tag: "a"}>(x:T) => x, last = 1'
+    result = change({"api.tsx": api, "app.tsx": "import {f} from './api';\nf(1)"},
+                    {"api.tsx": api.replace("(x:T)", f"(x:T{extra})")})
+    assert places(result) == ([("f", ["app.tsx:2"])] if extra == ", y" else [])
+
+
+def test_unfinished_jsx_with_parenthesized_prose(change):
+    callers = {
+        "prose.tsx": "const page = <p>(f(1))",
+        "control.tsx": "if (show) <p>(f(1))",
+        "actual.tsx": "type Id = <T>(x:T) => T;\nf(1);\nconst page = <p>(f(1))",
+        "nested.tsx": "type Box = { map: <T>(x: (t:T) => T) => T };\nf(1)",
+        "attr.tsx": 'const page = <Box extendsInfo="title\n f(1)\n" />',
+        "tag.tsx": 'const page = <const T="x">f(1)</const>',
+        "const.tsx": "const id = <const T extends Foo = Foo>(x:T)=>x;\nf(1)",
+    }
+    files = {p: "import {f} from './api';\n" + s for p, s in callers.items()}
+    result = change({"api.ts": "export function f(x) {}", **files}, {"api.ts": "export function f(x,y) {}"})
+    assert places(result) == [("f", ["actual.tsx:3", "const.tsx:3", "nested.tsx:3"])]
+
+
+@pytest.mark.parametrize("expression, reported", [
+    ("if (true) /f(1)/.test('f1')", False),
+    ("if (true) f(1)", True),
+    ("const ratio = (1) / f(1) / 2", True),
+])
+def test_plain_ts_control_statement_regex_is_not_a_call(change, expression, reported):
+    before = {"api.ts": "export function f(x:number) {}",
+              "app.ts": "import {f} from './api';\n" + expression}
+    result = change(before, {"api.ts": "export function f(x:number,y:number) {}"})
+    assert places(result) == ([("f", ["app.ts:2"])] if reported else [])
+
+
+@pytest.mark.parametrize("binding, reported", [("f", False), ("other", True)])
+def test_match_capture_can_replace_an_imported_caller(change, binding, reported):
+    before = {"api.py": "def f(x): pass",
+              "app.py": f"from api import f\nmatch [lambda _: None]:\n case [{binding}]: f(1)"}
+    result = change(before, {"api.py": "def f(x,y): pass"})
+    assert places(result) == ([("f", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize("condition", ["False", "True"])
+@pytest.mark.parametrize("new_api", ["", None])
+def test_dead_import_is_neither_a_break_nor_a_lost_file(change, condition, new_api):
+    before = {"api.py": "def f(x): pass", "app.py": f"if {condition}:\n from api import f"}
+    result = change(before, {"api.py": new_api})
+    assert places(result) == ([("f", ["app.py:2"])] if condition == "True" and new_api == "" else [])
+    assert result.lost == ([("api.py", ["app.py"])] if condition == "True" and new_api is None else [])
+
+
+@pytest.mark.parametrize("owner, reported", [("Service", False), ("Other", True)])
+def test_generated_module_assignments_invalidate_only_their_owners_methods(change, owner, reported):
+    constants = "".join(f"X{i} = {i}\n" for i in range(2000))
+    api = "class Service:\n def run(self, x): pass\n" + constants + f"{owner} = dict\n"
+    result = change({"api.py": api, "app.py": "from api import Service\ns = Service()\ns.run(1)"},
+                    {"api.py": api.replace("self, x", "self, x, y")})
+    assert places(result) == ([("Service.run", ["app.py:3"])] if reported else [])
+
+
+@pytest.mark.parametrize("lookup, key, reported", [
+    ("globals()[key]", "'__all__'", False),
+    ("globals().get('__all__')", "None", False),
+    ("globals()['other']", "None", True),
+    ("globals().get('other')", "None", True),
+])
+def test_star_exports_can_change_through_a_namespace_lookup(change, lookup, key, reported):
+    helpers = f"__all__=[]\nother=[]\ndef f(x): return x\nkey={key}\n{lookup}.append('f')"
+    result = change({"api.py": "def f(x): return x", "helpers.py": helpers,
+                     "app.py": "from api import f\nf(1)"}, {"api.py": "from helpers import *"})
+    assert places(result) == ([("f", ["app.py:1"])] if reported else [])

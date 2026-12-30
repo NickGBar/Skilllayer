@@ -13,16 +13,18 @@ import re
 import subprocess
 import sys
 from typing import TYPE_CHECKING
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from ._js_test_integrity import JS_SUFFIXES, Unreadable, _module_file, bracket_pairs, tokenize
+from ._js_test_integrity import JS_SUFFIXES, Unreadable, _module_file, bracket_pairs
+from ._js_review_syntax import Declarations, review_tokens
 
 if TYPE_CHECKING:
     from . import _rust_links
 
 PY_SUFFIXES = (".py", ".pyi")
+_JSX_SUFFIXES = (".jsx", ".tsx", ".js", ".mjs", ".cjs")
 MAX_FILE_BYTES = 1_000_000
 MAX_FILES = 12_000
 MAX_TOTAL_BYTES = 120_000_000
@@ -59,7 +61,8 @@ class Tree:
                 self.opaque.add(path)
         self._text: dict[str, str] = {}
         self.rust_syntax: dict = {}  # token count and parsed module body per blob
-        self._specs: dict[tuple[str, bool], list | None] = {}
+        self._specs: dict[tuple[str, bool, bool], list | None] = {}
+        self._python_syntax: dict[str, _PythonSyntax | None] = {}
 
     def __contains__(self, path: str) -> bool:
         return path in self.blobs
@@ -96,11 +99,23 @@ class Tree:
         """Use the other tree's cache: most blobs are the same in base and head."""
         self._text, self._specs = other._text, other._specs
         self.rust_syntax = other.rust_syntax
+        self._python_syntax = other._python_syntax
+
+    def python_syntax(self, path: str) -> _PythonSyntax | None:
+        if path not in self.blobs:
+            return None
+        blob = self.blobs[path][0]
+        if blob not in self._python_syntax:
+            text = self.text(path)
+            tree = parse_python(text) if text is not None else None
+            self._python_syntax[blob] = _PythonSyntax(tree) if tree is not None else None
+        return self._python_syntax[blob]
 
     def specs(self, path: str) -> list | None:
         """Imports as written in the file; None if it cannot be read. Kept per blob: base and head share most."""
         python = path.endswith(PY_SUFFIXES)
-        key = (self.blobs[path][0], python)
+        jsx = path.endswith(_JSX_SUFFIXES)
+        key = (self.blobs[path][0], python, jsx)
         if key not in self._specs:
             text, found = self.text(path), None
             if text is not None and python:
@@ -108,7 +123,7 @@ class Tree:
                 found = None if parsed is None else [*_python_imports(parsed), *_python_submodules(parsed)]
             elif text is not None:
                 try:
-                    found = list(_js_imports(text, strict=True))
+                    found = list(_js_imports(text, strict=True, jsx=jsx))
                 except (Unreadable, RecursionError):
                     pass
             self._specs[key] = found
@@ -122,6 +137,20 @@ def _is_type_checking(node: ast.If) -> bool:
     test = node.test
     return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING"
             or isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
+
+
+def _reachable_children(node):
+    if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+        return node.body if node.test.value else node.orelse
+    return ast.iter_child_nodes(node)
+
+
+def _reachable_nodes(tree):
+    pending = deque([tree])
+    while pending:
+        node = pending.popleft()
+        yield node
+        pending.extend(_reachable_children(node))
 
 
 def _python_imports(tree: ast.AST):
@@ -142,7 +171,7 @@ def _python_imports(tree: ast.AST):
             stack += [(child, "type", guarded) for child in node.body] + [(child, when, guarded) for child in node.orelse]
         elif not isinstance(node, ast.expr):
             inner = "call" if when == "load" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else when
-            stack += [(child, inner, guarded) for child in ast.iter_child_nodes(node)]
+            stack += [(child, inner, guarded) for child in _reachable_children(node)]
 
 
 def _python_submodules(tree: ast.AST):
@@ -151,14 +180,14 @@ def _python_submodules(tree: ast.AST):
     Marked like type-only imports: a dependency for the reader, but no proof of what runs or when.
     """
     bound = {}
-    for node in ast.walk(tree):
+    for node in _reachable_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 if top not in sys.stdlib_module_names:
                     bound[alias.asname or top] = alias.name if alias.asname else top
     found = set()
-    for node in ast.walk(tree) if bound else ():
+    for node in _reachable_nodes(tree) if bound else ():
         if isinstance(node, ast.Attribute):
             first, _, rest = _dotted(node).partition(".")
             if first in bound and rest.count(".") < 4:
@@ -212,9 +241,9 @@ def _js_sources(toks, pairs):
             yield i, k + 1, "type" if typed else "load"
 
 
-def _js_imports(text: str, *, strict: bool = False):
+def _js_imports(text: str, *, strict: bool = False, jsx: bool = False):
     try:
-        toks = tokenize(text)
+        toks = review_tokens(text, jsx)
         pairs = bracket_pairs(toks)
     except (Unreadable, RecursionError):
         if strict:
@@ -335,6 +364,34 @@ class Resolver:
                 found.add(target)
         return found - {path}
 
+    def python_star(self, path: str, module: str, level: int) -> str | None:
+        """Resolve the source of a star import to an unambiguous runtime file."""
+        if level:
+            directory = PurePosixPath(path).parent
+            if level - 1 >= len(directory.parts):
+                return None
+            for _ in range(level - 1):
+                directory = directory.parent
+            stem = _join(str(directory), module.replace(".", "/"))
+        else:
+            target = self.modules.get(module)
+            if not target or module.split(".")[0] in sys.stdlib_module_names:
+                return None
+            stem = target.removesuffix("/__init__.py") if target.endswith("/__init__.py") else target.removesuffix(".py")
+            suffix = module.replace(".", "/")
+            if stem not in {suffix, f"src/{suffix}"}:
+                if not stem.endswith(f"/{suffix}") or not path.startswith(stem[:-len(suffix)]):
+                    return None
+        def candidates_at(stem: str):
+            return (f"{stem}.py", f"{stem}/__init__.py")
+
+        if not level and any(candidate in self.tree.opaque
+                             for root in ("", "src/") for candidate in candidates_at(f"{root}{suffix}")):
+            return None
+        candidates = [candidate for candidate in candidates_at(stem)
+                      if candidate in self.tree or candidate in self.tree.opaque]
+        return candidates[0] if len(candidates) == 1 and candidates[0] in self.tree else None
+
     def javascript(self, path: str, module: str) -> str | None:
         def exists(candidate):
             return candidate in self.tree or candidate in self.tree.opaque
@@ -401,7 +458,7 @@ def read_links(tree: Tree, paths=None, resolver: Resolver | None = None) -> Link
                 if names and module and targets:
                     # A from-import can load both a package initializer and a child module.
                     every.update(resolver.python(path, module, (), level))
-                if not guarded:
+                if not guarded and when != "type":
                     resolved[(module, names, level)] = targets
                 if when != "type" and not path.endswith(".pyi"):
                     executable = {t for t in targets if not t.endswith(".pyi")}
@@ -484,71 +541,492 @@ _KEEP_ARGUMENTS = {"contextlib.contextmanager", "contextlib.asynccontextmanager"
                    "functools.cache", "typing.final", "typing.no_type_check", "warnings.deprecated"}
 
 
-def _standard_names(tree: ast.Module) -> dict[str, str]:
-    """Names bound once in the module, by a plain import: local name -> what it is."""
-    imported = {}
+def _bound_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.alias):
+        return node.asname or node.name.split(".")[0]
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return node.id
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                         ast.MatchAs, ast.MatchStar)):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    return None
+
+
+def _assignment(node: ast.AST):
+    if isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+        return [node.target], node.value
+    if isinstance(node, ast.Assign):
+        return node.targets, node.value
+    return [], None
+
+
+def _standard_names(tree: ast.Module, star_names: set[str], last_unknown_star: int,
+                    local_modules: set[str]) -> dict[str, tuple[str, int]]:
+    """Track plain imports and aliases that have no competing bindings in this module."""
+    bound = Counter()
+    patched = set()
+    alias_sources: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if name := _bound_name(node):
+            bound[name] += 1
+        if isinstance(node, ast.Attribute) and (isinstance(node.ctx, (ast.Store, ast.Del)) or node.attr == "__dict__"):
+            patched.add(_dotted(node.value).partition(".")[0])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"setattr", "delattr", "vars"}:
+            if node.args:
+                patched.add(_dotted(node.args[0]).partition(".")[0])
+        targets, value = _assignment(node)
+        if targets and (source := _dotted(value).partition(".")[0]):
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    alias_sources.setdefault(target.id, set()).add(source)
+    known: dict[str, tuple[str, int]] = {}
+    # A star with an unknown name list may rebind any earlier decorator import.
     for item in tree.body:
+        bindings = []
         if isinstance(item, (ast.Import, ast.ImportFrom)):
             for alias in item.names:
-                full = f"{'.' * item.level}{item.module or ''}.{alias.name}" if isinstance(item, ast.ImportFrom) else alias.name
-                imported[alias.asname or alias.name] = full
-    bound = Counter()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.alias):
-            if node.name == "*":
-                return {}
-            bound[node.asname or node.name.split(".")[0]] += 1
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            bound[node.id] += 1
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound[node.name] += 1
-    return {name: full for name, full in imported.items() if bound[name] == 1}
+                if isinstance(item, ast.ImportFrom):
+                    if item.level or not item.module:
+                        continue
+                    full = f"{item.module}.{alias.name}"
+                else:
+                    full = alias.name if alias.asname else alias.name.split(".")[0]
+                bindings.append((_bound_name(alias), full))
+        elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+            targets, value = _assignment(item)
+            full = _standard_reference(value, known, item.lineno)
+            bindings.extend((t.id, full) for t in targets if isinstance(t, ast.Name))
+        for name, full in bindings:
+            if (full and full.partition(".")[0] not in local_modules and bound[name] == 1
+                    and name not in star_names and item.lineno > last_unknown_star):
+                known[name] = full, item.lineno
+    # Mutations through an alias of the module can also replace a standard decorator.
+    pending = list(patched)
+    while pending:
+        sources = alias_sources.get(pending.pop(), set()) - patched
+        patched.update(sources)
+        pending.extend(sources)
+    unsafe = {full for name, (full, _) in known.items() if name in patched}
+    return {name: value for name, value in known.items()
+            if value[0] not in unsafe and value[0].partition(".")[0] not in unsafe}
 
 
-def _decorators(node, standard: dict[str, str]) -> list[str]:
+def _standard_reference(node, standard: dict[str, tuple[str, int]], line: int) -> str:
+    first, _, rest = _dotted(node).partition(".")
+    full, bound_at = standard.get(first, ("", line))
+    if bound_at >= line:
+        return ""
+    return f"{full}.{rest}" if rest else full
+
+
+def _decorators(node, standard: dict[str, tuple[str, int]]) -> list[str]:
     """Full names of the decorators: "functools.cache"; "" for one that is not known."""
     names = []
     for decorator in node.decorator_list:
-        first, _, rest = _dotted(decorator.func if isinstance(decorator, ast.Call) else decorator).partition(".")
-        full = standard.get(first, "")
-        names.append(f"{full}.{rest}" if full and rest else full)
+        called = isinstance(decorator, ast.Call)
+        full = _standard_reference(decorator.func if called else decorator, standard, decorator.lineno)
+        if called and full == "functools.cache":
+            full = ""
+        if called and full == "functools.lru_cache":
+            # An lru_cache call can also wrap a function directly. Recognize only cache configuration.
+            def size(value):
+                if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub)):
+                    return isinstance(value.operand, ast.Constant) and type(value.operand.value) is int
+                return isinstance(value, ast.Constant) and (value.value is None or type(value.value) is int)
+
+            def flag(value):
+                return isinstance(value, ast.Constant) and type(value.value) is bool
+
+            args = decorator.args
+            keywords = {k.arg: k.value for k in decorator.keywords}
+            if (len(args) > 2 or len(keywords) != len(decorator.keywords)
+                    or args and ("maxsize" in keywords or not size(args[0]))
+                    or len(args) == 2 and ("typed" in keywords or not flag(args[1]))
+                    or any(not (key == "maxsize" and size(value) or key == "typed" and flag(value))
+                           for key, value in keywords.items())):
+                full = ""
+        names.append(full)
     return names
 
 
-def _binds_by_hand(tree: ast.Module) -> bool:
-    """Whether names can be put into the module by hand: globals()[name] = ..., setattr(sys.modules[__name__], ...).
+def _is_star(node: ast.AST) -> bool:
+    return isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+
+
+def _registry_can_bind(tree: ast.Module, path: str) -> bool:
+    """Look for an escape of sys.modules or an access that may refer to this module."""
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    sys_names, table_names = {"sys"}, set()
+    loads: dict[str, list[ast.Name]] = {}
+    assigned: dict[str, set[str]] = {}
+    keys: dict[str, set[str]] = {}
+    parts = PurePosixPath(path).with_suffix("").parts if path else ()
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+
+    def own_literal(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            return False
+        key_parts = tuple(node.value.split("."))
+        return not parts or node.value == "__main__" or parts[-len(key_parts):] == key_parts
+
+    for node in parents:
+        if isinstance(node, ast.Import):
+            sys_names.update(alias.asname or "sys" for alias in node.names if alias.name == "sys")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "sys":
+            table_names.update(alias.asname or "modules" for alias in node.names if alias.name == "modules")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loads.setdefault(node.id, []).append(node)
+        targets, value = _assignment(node)
+        destinations = {t.id for t in targets if isinstance(t, ast.Name)}
+        key_targets = destinations | {name.partition(".")[0] for t in targets
+                                      if isinstance(t, ast.Attribute) and (name := _dotted(t))}
+        if not key_targets or value is None:
+            continue
+        if source := _dotted(value):
+            if destinations:
+                assigned.setdefault(source, set()).update(destinations)
+            key = "__name__" if source.endswith(".__module__") else source.partition(".")[0]
+            keys.setdefault(key, set()).update(key_targets)
+        else:
+            # For example, `spec = find_spec(__name__)` may select this module.
+            references = (value, *value.args, *(k.value for k in value.keywords)) if isinstance(value, ast.Call) else (value,)
+            for reference in references:
+                if source := _dotted(reference):
+                    keys.setdefault(source.partition(".")[0], set()).update(key_targets)
+                elif own_literal(reference):
+                    keys.setdefault("__name__", set()).update(key_targets)
+
+    def follow(names: set[str], edges: dict[str, set[str]]) -> set[str]:
+        aliases, pending = set(names), list(names)
+        while pending:
+            for alias in edges.get(pending.pop(), set()) - aliases:
+                aliases.add(alias)
+                pending.append(alias)
+        return aliases
+
+    tables = follow(table_names | {f"{name}.modules" for name in follow(sys_names, assigned)}, assigned)
+    own = follow({"__name__", "__spec__", "__package__"}, keys)
+
+    def own_key(key: ast.AST) -> bool:
+        for node in ast.walk(key):
+            name = _dotted(node)
+            if name and (name.partition(".")[0] in own or name.endswith(".__module__")):
+                return True
+            if own_literal(node):
+                return True
+        return False
+
+    def can_edit(value: ast.AST) -> bool:
+        """An unproven lookup matters when the result is used as a writable namespace."""
+        assignment = parents.get(value)
+        targets, assigned_value = _assignment(assignment)
+        if isinstance(assignment, ast.NamedExpr) and isinstance(assignment.target, ast.Name):
+            # A loader can return a truthy cached module immediately. A falsy result
+            # cannot provide that module to the remainder of the function.
+            test = assignment
+            condition = parents.get(test)
+            while isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.And) and condition.values[-1] is test:
+                test, condition = condition, parents.get(condition)
+            if (isinstance(condition, ast.If) and condition.test is test and len(condition.body) == 1
+                    and isinstance(condition.body[0], ast.Return)
+                    and _dotted(condition.body[0].value) == assignment.target.id):
+                return False
+        aliases = (follow({t.id for t in targets if isinstance(t, ast.Name)}, assigned)
+                   if assigned_value is value else set())
+        uses = [value]
+        for alias in aliases:
+            uses.extend(loads.get(alias, ()))
+        for use in uses:
+            container = parents.get(use)
+            while (isinstance(container, (ast.Attribute, ast.Subscript)) and container.value is use):
+                if (isinstance(container.ctx, (ast.Store, ast.Del))
+                        or isinstance(container, ast.Attribute) and container.attr == "__dict__"):
+                    return True
+                use, container = container, parents.get(container)
+            if isinstance(container, ast.Call):
+                return True
+        return False
+
+    for node, parent in parents.items():
+        if not isinstance(node, (ast.Name, ast.Attribute)) or _dotted(node) not in tables:
+            continue
+        targets, value = _assignment(parent)
+        if value is node and targets and all(isinstance(t, ast.Name) for t in targets):
+            continue  # accesses through these aliases are checked below
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            continue
+        if isinstance(parent, ast.Compare) and all(isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops):
+            if parent.left is not node:
+                continue
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            key = parent.slice
+            # A named module spec is the registry key used by import loaders.
+            if not own_key(key):
+                if isinstance(key, ast.Constant):
+                    continue
+                if isinstance(parent.ctx, ast.Store) and _dotted(key).endswith(".name"):
+                    continue
+        if isinstance(parent, ast.Attribute) and parent.attr in {"get", "keys", "__contains__"}:
+            call = parents.get(parent)
+            if isinstance(call, ast.Call) and call.func is parent:
+                if parent.attr != "get":
+                    continue
+                if call.args and not own_key(call.args[0]):
+                    if isinstance(call.args[0], ast.Constant) or not can_edit(call):
+                        continue
+        return True
+    return False
+
+
+def _namespace_edits(tree: ast.Module) -> tuple[set[str], bool]:
+    """Names written through a literal namespace key, and whether other names may change.
 
     Reading is no sign of that: globals().get(name), vars(other), locals() inside a function.
     """
-    stack: list[tuple[ast.AST, bool, bool]] = [(tree, False, False)]  # node, in a function or class, only read
+    names = set()
+    open_namespace = False
+    stack: list[tuple[ast.AST, bool, ast.AST | None]] = [(tree, False, None)]
     while stack:
-        node, inside, read = stack.pop()
-        if (isinstance(node, ast.Attribute) and node.attr == "modules"
-                or isinstance(node, ast.Name) and node.id in {"globals", "locals", "vars", "exec"}):
-            return True
+        node, inside, parent = stack.pop()
+        if isinstance(node, ast.Name) and node.id in {"globals", "locals", "vars", "exec"}:
+            open_namespace = True
         children = list(ast.iter_child_nodes(node))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             name = node.func.id
             other = name == "vars" and node.args and not any(isinstance(n, ast.Name) and n.id == "__name__"
                                                              for a in node.args for n in ast.walk(a))
-            if other or name == "globals" and read or name in {"locals", "vars"} and not node.args and inside:
+            read = (isinstance(parent, ast.Subscript) and isinstance(parent.ctx, ast.Load)
+                    or isinstance(parent, ast.Compare)
+                    or isinstance(parent, ast.Attribute) and parent.attr in {"get", "items", "keys", "values", "copy"})
+            literal_key = (isinstance(parent, ast.Subscript) and parent.value is node
+                           and isinstance(parent.ctx, (ast.Store, ast.Del))
+                           and isinstance(parent.slice, ast.Constant) and isinstance(parent.slice.value, str))
+            if (literal_key and not node.args and not node.keywords
+                    and (name == "globals" or name in {"locals", "vars"} and not inside)):
+                names.add(parent.slice.value)
                 children.remove(node.func)
-        inside = inside or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
-        read = (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) or isinstance(node, ast.Compare)
-                or isinstance(node, ast.Attribute) and node.attr in {"get", "items", "keys", "values", "copy"})
-        stack += [(child, inside, read) for child in children]
-    return False
+            elif other or name == "globals" and read or name in {"locals", "vars"} and not node.args and inside:
+                children.remove(node.func)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            # Defaults, annotations, bases and decorators use the surrounding scope.
+            body = {node.body} if isinstance(node, ast.Lambda) else set(node.body)
+            stack.extend((child, inside or child in body, node) for child in children)
+        else:
+            stack.extend((child, inside, node) for child in children)
+    return names, open_namespace
+
+
+def _module_members(statement: ast.stmt) -> tuple[set[str], list[ast.ImportFrom]]:
+    """Names and star imports a statement may bind in the module's scope."""
+    pending = [statement]
+    names, stars = set(), []
+    while pending:
+        node = pending.pop()
+        if (name := _bound_name(node)) and name != "*":
+            names.add(name)
+        if _is_star(node):
+            stars.append(node)
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            body = {node.body} if isinstance(node, ast.Lambda) else set(node.body)
+            pending.extend(child for child in ast.iter_child_nodes(node) if child not in body)
+        elif isinstance(node, ast.comprehension):
+            # The iteration target stays local. Walrus targets in the expression can escape.
+            pending.extend([node.iter, *node.ifs])
+        else:
+            pending.extend(ast.iter_child_nodes(node))
+    return names, stars
+
+
+def _namespace_exposes_all(tree: ast.Module) -> bool:
+    """A mutable export list can escape through a namespace lookup or a values view."""
+    namespaces, unrelated = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"globals", "locals", "vars"} and not node.args:
+                namespaces.add(node)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+                key = node.args[0]
+                if isinstance(key, ast.Constant) and key.value != "__all__":
+                    unrelated.add(node.func.value)
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value != "__all__":
+            unrelated.add(node.value)
+    return bool(namespaces - unrelated)
+
+
+def _literal_all(tree: ast.Module, names: set[str]) -> frozenset[str] | None:
+    """A single literal __all__ with no other uses that could modify it."""
+    literal = None
+    binding = None
+    mutable = False
+    for node in tree.body:
+        targets, value = _assignment(node)
+        if (len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id == "__all__"
+                and isinstance(value, (ast.Tuple, ast.List))
+                and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts)):
+            binding, literal = targets[0], frozenset(e.value for e in value.elts)
+            mutable = isinstance(value, ast.List)
+    if "__all__" not in names:
+        return frozenset(name for name in names if not name.startswith("_"))
+    if literal is None or any(n is not binding and (_bound_name(n) == "__all__"
+                              or isinstance(n, ast.Name) and n.id == "__all__") for n in ast.walk(tree)):
+        return None
+    return None if mutable and _namespace_exposes_all(tree) else literal
+
+
+class _PythonSyntax:
+    """Blob-local facts. A relative import is resolved only when used with a tree and path."""
+
+    def __init__(self, tree: ast.Module):
+        self.tree = tree
+        self.members = {node: _module_members(node) for node in tree.body}
+        namespace_names, self.open_namespace = _namespace_edits(tree)
+        self.global_names = {name for node in ast.walk(tree) if isinstance(node, ast.Global)
+                             for name in node.names} | namespace_names
+        self.names = self.global_names.union(*(names for names, _ in self.members.values()))
+        self.stars = [node for _, stars in self.members.values() for node in stars]
+        self.exports = None if "__all__" in self.global_names else _literal_all(tree, self.names)
+
+
+_STAR_DEPTH = 12
+_MAX_STAR_IMPORTS = 128
+_MAX_STAR_NAMES = 20_000
+
+
+class PythonInterfaces:
+    """Interfaces and possible star exports from one snapshot."""
+
+    def __init__(self, tree: Tree, resolver: Resolver | None = None):
+        self.tree, self.resolver = tree, resolver
+        self._exports: dict[tuple[str, int], frozenset[str] | None] = {}
+        self._dynamic: dict[str, bool] = {}
+        self._children: dict[str, set[str]] = {}
+
+    def _open(self, path: str, syntax: _PythonSyntax) -> bool:
+        if path not in self._dynamic:
+            self._dynamic[path] = syntax.open_namespace or _registry_can_bind(syntax.tree, path)
+        return self._dynamic[path]
+
+    def _stars(self, path: str, syntax: _PythonSyntax, depth: int, active: set[str]):
+        if not syntax.stars:
+            return {}
+        if depth == 0 or len(syntax.stars) > _MAX_STAR_IMPORTS or path.endswith(".pyi"):
+            return dict.fromkeys(syntax.stars)
+        if self.resolver is None:
+            self.resolver = Resolver(self.tree)
+        found = {}
+        for node in syntax.stars:
+            target = self.resolver.python_star(path, node.module or "", node.level)
+            found[node] = self._offered(target, depth - 1, active) if target else None
+        return found
+
+    def _offered(self, path: str, depth: int, active: set[str]) -> frozenset[str] | None:
+        if path in active:
+            return None
+        key = (path, depth)
+        if key not in self._exports:
+            self._exports[key] = None
+            syntax = self.tree.python_syntax(path)
+            if (syntax is None or syntax.exports is None or "__getattr__" in syntax.names
+                    or self._open(path, syntax)):
+                return None
+            names = set(syntax.exports)
+            active.add(path)
+            stars = self._stars(path, syntax, depth, active)
+            active.remove(path)
+            for offered in stars.values():
+                if offered is None or "__all__" in offered or "__getattr__" in offered:
+                    return None
+                if "__all__" not in syntax.names:
+                    names.update(name for name in offered if not name.startswith("_"))
+                if len(names) > _MAX_STAR_NAMES:
+                    return None
+            if "__all__" not in syntax.names and path.endswith("/__init__.py"):
+                # Imported submodules may be attached to the package under their own names.
+                names.update(name for name in self._package_children(path) if not name.startswith("_"))
+            self._exports[key] = frozenset(names)
+        return self._exports[key]
+
+    def _package_children(self, path: str) -> set[str]:
+        if path not in self._children:
+            prefix = path.removesuffix("__init__.py")
+            self._children[path] = {
+                child.split("/")[0].removesuffix(".py") for p in (self.tree.blobs.keys() | self.tree.opaque)
+                if p.startswith(prefix) and (child := p[len(prefix):]) and ("/" in child or child.endswith(".py"))
+            }
+        return self._children[path]
+
+    def exports(self, path: str) -> frozenset[str] | None:
+        return self._offered(path, _STAR_DEPTH, set())
+
+    def shadowed_by_stars(self, path: str, bindings: dict[str, int]) -> set[str]:
+        """Imported names a later star may overwrite."""
+        syntax = self.tree.python_syntax(path)
+        if syntax is None:
+            return set(bindings)
+        shadowed = set()
+        for star, offered in self._stars(path, syntax, _STAR_DEPTH, {path}).items():
+            if offered is None:
+                offered = bindings.keys()
+            shadowed.update(name for name in offered & bindings.keys() if star.lineno >= bindings[name])
+        return shadowed
+
+    def forwards_star(self, path: str, target: str, name: str, *, removed: bool = False) -> bool:
+        """Whether a sole, unconditional star would supply this name without a local override."""
+        syntax = self.tree.python_syntax(path)
+        if (syntax is None or path.endswith(".pyi") or len(syntax.stars) != 1
+                or name in syntax.names or "__getattr__" in syntax.names or self._open(path, syntax)):
+            return False
+        star, = syntax.stars
+        if star not in syntax.members:
+            return False
+        if self.resolver is None:
+            self.resolver = Resolver(self.tree)
+        if self.resolver.python_star(path, star.module or "", star.level) != target:
+            return False
+        names = self.exports(target)
+        if names is None:
+            return False
+        # A package can acquire a child attribute by loading a submodule elsewhere.
+        if path.endswith("/__init__.py") and name in self._package_children(path):
+            return False
+        return (name not in names) if removed else (name in names)
+
+    def interface(self, path: str) -> tuple[dict[str, Callable_], bool] | None:
+        syntax = self.tree.python_syntax(path)
+        if syntax is None:
+            return None
+        stars = self._stars(path, syntax, _STAR_DEPTH, {path})
+        roots = {"", "src/"} | {f"{parent}/" for parent in PurePosixPath(path).parents if str(parent) != "."}
+        local_modules = {module for module in {name.partition(".")[0] for name in _KEEP_ARGUMENTS}
+                         if any(p in self.tree or p in self.tree.opaque
+                                for root in roots
+                                for p in (f"{root}{module}.py", f"{root}{module}/__init__.py"))}
+        return _python_interface(syntax, stars, self._open(path, syntax), local_modules)
 
 
 def python_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
-    """Public names of a module: (name -> shape, whether the list is complete)."""
+    """Public names of a standalone module: (name -> shape, whether the list is complete)."""
     tree = parse_python(text)
     if tree is None:
         return None
+    syntax = _PythonSyntax(tree)
+    return _python_interface(syntax, dict.fromkeys(syntax.stars),
+                             syntax.open_namespace or _registry_can_bind(tree, ""), set())
+
+
+def _python_interface(syntax: _PythonSyntax, stars, dynamic: bool, local_modules: set[str]):
     found: dict[str, Callable_] = {}
-    complete = True
-    standard = _standard_names(tree)
-    for node in tree.body:
+    methods: dict[str, set[str]] = {}
+    complete = all(names is not None for names in stars.values())
+    public = set().union(*(frozenset() if names is None else names for names in stars.values()))
+    last_unknown = max((star.lineno for star, names in stars.items() if names is None), default=0)
+    standard = {} if dynamic else _standard_names(syntax.tree, public | syntax.global_names,
+                                                  last_unknown, local_modules)
+    value = Callable_(None)
+    for node, (members, imports) in syntax.members.items():
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             decorators = _decorators(node, standard)
             known = node.name not in found and _KEEP_ARGUMENTS.issuperset(decorators)
@@ -559,35 +1037,36 @@ def python_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     key = f"{node.name}.{item.name}"
-                    simple = all(isinstance(d, ast.Name) and d.id in {"staticmethod", "classmethod"}
-                                 for d in item.decorator_list)
+                    methods.setdefault(node.name, set()).add(key)
+                    builtin = [d for d in item.decorator_list
+                               if isinstance(d, ast.Name) and d.id in {"staticmethod", "classmethod"}]
+                    decorators = _decorators(item, standard)
+                    simple = all(d in builtin or name in _KEEP_ARGUMENTS
+                                 for d, name in zip(item.decorator_list, decorators))
                     custom_init = item.name == "__init__" and (node.bases or node.keywords or node.decorator_list)
                     params = _python_params(item, True) if simple and not custom_init and key not in found else None
-                    found[key] = Callable_(params, isinstance(item, ast.AsyncFunctionDef), simple and bool(item.decorator_list))
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                if alias.name == "*":
-                    complete = False
-                found[alias.asname or alias.name.split(".")[0]] = Callable_(None)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                for name in ast.walk(target):
-                    if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
-                        found[name.id] = Callable_(None)
-        elif not isinstance(node, (ast.Expr, ast.Pass)):
-            # Control flow can bind a name with several signatures: only its presence is known.
-            for inner in ast.walk(node):
-                if isinstance(inner, (ast.Import, ast.ImportFrom)):
-                    complete = complete and all(alias.name != "*" for alias in inner.names)
-                    found.update({alias.asname or alias.name.split(".")[0]: Callable_(None) for alias in inner.names})
-                if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    found[inner.name] = Callable_(None)
-                elif isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Store):
-                    found[inner.id] = Callable_(None)
-    return found, complete and "__getattr__" not in found and not _binds_by_hand(tree)
+                    found[key] = Callable_(params, isinstance(item, ast.AsyncFunctionDef), simple and bool(builtin))
+        imported = members - {node.name} if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else set(members)
+        if imported or imports:
+            # Assignments and conditional definitions prove possible presence, with an unknown signature.
+            for star in imports:
+                if (names := stars[star]) is None:
+                    imported.update(name.partition(".")[0] for name in found)
+                else:
+                    imported.update(names)
+            if imported:
+                for owner in imported:
+                    for method in methods.pop(owner, ()):
+                        found[method] = value
+                found.update(dict.fromkeys(imported, value))
+    for name in found.keys() | syntax.global_names:
+        if name.partition(".")[0] in syntax.global_names:
+            found[name] = value
+    return found, complete and "__getattr__" not in found and not dynamic
 
 
-def _js_params(toks, start: int, end: int, pairs) -> tuple[Param, ...]:
+def _js_params(decls, start: int, end: int) -> tuple[Param, ...] | None:
+    toks, pairs = decls.toks, decls.pairs
     params, i = [], start
     while i < end:
         if toks[i].text == "@":  # parameter decorator
@@ -601,70 +1080,66 @@ def _js_params(toks, start: int, end: int, pairs) -> tuple[Param, ...]:
         rest = toks[i].text == "..."
         i += rest
         name = toks[i].text if toks[i].kind == "name" else "{…}" if toks[i].text == "{" else "[…]"
-        required, depth_angle = not rest, 0
-        while i < end:
-            text = toks[i].text if toks[i].kind == "punct" else ""
-            if text in {"(", "[", "{"}:
-                i = pairs[i]
-            elif text == "<":
-                depth_angle += 1
-            elif text in {">", ">>", ">>>"}:
-                depth_angle = max(0, depth_angle - len(text))
-            elif text == "," and not depth_angle:
-                break
-            elif text == "=" and not depth_angle:
-                required = False
-            elif text == "?" and i + 1 < end and toks[i + 1].text == ":" and not depth_angle:
-                required = False
-            i += 1
+        after = pairs.get(i, i) + 1
+        stop, _ = decls.binding_end(after, end)
+        default = decls.at(stop) in {"=", ">=", ">>="}
+        required = not rest and not default and decls.at(after) != "?"
+        if default:
+            stop, certain = decls.separator(stop + 1, end)
+            if not certain:
+                return None
+        if stop < end and decls.at(stop) != ",":
+            return None  # unrecognized parameter: keep the export, omit its arity
+        i = stop
         if name != "this":
             params.append(Param(name, "rest" if rest else "pos", required))
         i += 1
     return tuple(params)
 
 
-def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
-    """Exported names of an ES module: (name -> shape, whether the list is complete)."""
+def js_interface(text: str, *, jsx: bool = False) -> tuple[dict[str, Callable_ | None], bool] | None:
+    """ES exports and list completeness. A None entry is only a possible binding."""
     try:
-        toks = tokenize(text)
+        toks = review_tokens(text, jsx)
         pairs = bracket_pairs(toks)
-        found: dict[str, Callable_] = {}
-        complete, i, n = True, 0, len(toks)
-
-        def text_at(k: int) -> str:
-            return toks[k].text if 0 <= k < n else ""
+        found: dict[str, Callable_ | None] = {}
+        complete = not toks or toks[-1].kind != "incomplete"
+        i, n = 0, len(toks)
+        decls = Declarations(toks, pairs)
+        text_at = decls.at
 
         def skip_generics(k: int) -> int:
-            if text_at(k) != "<":
-                return k
-            depth = 0
-            while k < n:
-                piece = text_at(k)
-                if piece in {"(", "[", "{"} and toks[k].kind == "punct":
-                    k = pairs[k]
-                elif piece == "<":
-                    depth += 1
-                elif piece in {">", ">>", ">>>"}:
-                    depth -= len(piece)
-                    if depth <= 0:
-                        return k + 1
-                k += 1
-            return k
+            return decls.angles[k] + 1 if k in decls.angles else k
 
         def function_at(k: int, is_async: bool) -> Callable_:
             k = skip_generics(k)
             if text_at(k) != "(":
                 return Callable_(None)
-            return Callable_(_js_params(toks, k + 1, pairs[k], pairs), is_async)
+            return Callable_(_js_params(decls, k + 1, pairs[k]), is_async)
+
+        def function_expression(k: int, is_async: bool) -> Callable_:
+            opening = skip_generics(k + (k < n and toks[k].kind == "name"))
+            if text_at(opening) == "(":
+                body = pairs[opening] + 1
+                if text_at(body) == ":":
+                    body += 1
+                    while body < n and text_at(body) not in {"{", ";", ",", "export"}:
+                        body = pairs.get(body, decls.angles.get(body, body)) + 1
+                if text_at(body) == "{":
+                    after = pairs[body] + 1
+                    if after == n or text_at(after) in {",", ";", "export", "import", "const", "let", "var"}:
+                        return function_at(opening, is_async)
+            return Callable_(None)  # e.g. the exported value is the result of .bind(...)
 
         while i < n:
             tok = toks[i]
             if tok.kind == "punct" and tok.text in {"(", "[", "{"}:
                 i = pairs[i] + 1
                 continue
-            if tok.kind == "name" and tok.text in {"module", "exports"} and text_at(i + 1) == ".":
+            if (tok.kind == "name" and tok.text in {"module", "exports"} and text_at(i + 1) == "."
+                    and text_at(i - 1) not in {".", "?."}):
                 complete = False  # CommonJS: names can be added in many ways
-            if tok.kind != "name" or tok.text != "export" or text_at(i - 1) == ".":
+            if tok.kind != "name" or tok.text != "export" or text_at(i - 1) in {".", "?."}:
                 i += 1
                 continue
             i += 1
@@ -677,11 +1152,10 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
             word = text_at(i)
             if default and word != "function":
                 found["default"] = Callable_(None)
-            elif word == "type" and text_at(i + 1) == "*":
-                complete = False
-            elif word == "*":
+            elif word == "*" or word == "type" and text_at(i + 1) == "*":
+                i += word == "type"
                 if text_at(i + 1) == "as":
-                    found[text_at(i + 2)] = Callable_(None)
+                    found[toks[i + 2].text] = Callable_(None)
                 else:
                     complete = False
             elif word == "{" or word == "type" and text_at(i + 1) == "{":
@@ -693,7 +1167,7 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
                             found.setdefault(piece[-1], Callable_(None))
                         piece = []
                     else:
-                        piece.append(text_at(k))
+                        piece.append(toks[k].text)
                 i = pairs[opening]
             elif word == "function":
                 k = i + 1 + (text_at(i + 1) == "*")
@@ -702,29 +1176,22 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
                 key = "default" if default else name
                 old = found.get(key)
                 found[key] = shape if old is None else Callable_(None)  # overloads: only presence is compared
-            elif word in {"const", "let", "var"} and text_at(i + 1) in {"{", "["}:
-                complete = False
             elif word in {"const", "let", "var"} and text_at(i + 1) != "enum":
-                name, k = text_at(i + 1), i + 2
-                shape = Callable_(None)
-                if text_at(k) == "=":
-                    wait = text_at(k + 1) == "async"
-                    k += 1 + wait
-                    after = skip_generics(k)
-                    if text_at(after) == "(":
-                        close = pairs[after]
-                        if text_at(close + 1) in {"=>", ":"}:
+                for name, init, certain in decls.variables(i + 1):
+                    if not certain:
+                        found.setdefault(name, None)
+                        continue
+                    shape = Callable_(None)
+                    if init is not None:
+                        wait = text_at(init) == "async"
+                        k = init + wait
+                        after = skip_generics(k)
+                        if text_at(after) == "(" and text_at(pairs[after] + 1) in {"=>", ":"}:
                             shape = function_at(after, wait)
-                    elif text_at(k) == "function":
-                        shape = function_at(k + 1 + (toks[k + 1].kind == "name"), wait)
-                found[name] = shape
-                j = i + 2
-                while j < n and text_at(j) not in {";", "export", "import"}:
-                    if text_at(j) == ",":
-                        complete = False
-                        break
-                    j = pairs.get(j, j) + 1
-            elif word in {"class", "interface", "type", "enum", "namespace", "const"}:
+                        elif text_at(k) == "function":
+                            shape = function_expression(k + 1, wait)
+                    found[name] = shape
+            elif word in {"class", "interface", "type", "enum", "namespace", "const", "import"}:
                 found[text_at(i + 1 + (word == "const"))] = Callable_(None)
             i += 1
         found.pop("", None)
@@ -734,7 +1201,7 @@ def js_interface(text: str) -> tuple[dict[str, Callable_], bool] | None:
 
 
 def interface(path: str, text: str):
-    return python_interface(text) if path.endswith(PY_SUFFIXES) else js_interface(text)
+    return python_interface(text) if path.endswith(PY_SUFFIXES) else js_interface(text, jsx=path.endswith(_JSX_SUFFIXES))
 
 
 def still_callable(old: Callable_, new: Callable_, python: bool) -> bool:
@@ -800,11 +1267,14 @@ class Imports:
     stars: set[str] = field(default_factory=set)  # files everything is re-exported from
 
 
-def _python_bindings(path: str, tree: ast.Module, resolver: Resolver) -> Imports:
+def _python_bindings(path: str, tree: ast.Module, resolver: Resolver, interfaces: PythonInterfaces) -> Imports:
     found = Imports()
     top_level = set(tree.body)
+    module_lines = {}
     star_count = 0
-    for node in ast.walk(tree):
+    has_star = False
+    for node in _reachable_nodes(tree):
+        has_star |= _is_star(node)
         if node not in top_level and isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 found.shadowed.add(alias.asname or alias.name.split(".")[0])
@@ -816,7 +1286,9 @@ def _python_bindings(path: str, tree: ast.Module, resolver: Resolver) -> Imports
         if isinstance(node, ast.Import):
             for alias in node.names:
                 for target in resolver.python(path, alias.name, (), 0):
-                    found.modules[alias.asname or alias.name] = target
+                    local = alias.asname or alias.name
+                    found.modules[local] = target
+                    module_lines[local] = node.lineno
         elif isinstance(node, ast.ImportFrom):
             whole = resolver.python(path, node.module or "", (), node.level)
             for alias in node.names:
@@ -833,10 +1305,17 @@ def _python_bindings(path: str, tree: ast.Module, resolver: Resolver) -> Imports
                     found.names[local] = found.exported[local] = (target, alias.name, node.lineno)
                 else:
                     found.modules[local] = target
+                    module_lines[local] = node.lineno
     if star_count != 1:
         found.stars.clear()
-    found.shadowed |= {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-    found.shadowed |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    found.shadowed |= {name for n in ast.walk(tree) if not isinstance(n, ast.alias) and (name := _bound_name(n))}
+    if has_star:
+        lines = {**module_lines, **{name: line for name, (_, _, line) in found.exported.items()}}
+        bindings: dict[str, int] = {}
+        for name, line in lines.items():
+            root = name.partition(".")[0]
+            bindings[root] = min(line, bindings.get(root, line))
+        found.shadowed.update(interfaces.shadowed_by_stars(path, bindings))
     found.exported = {k: v[:2] for k, v in found.exported.items() if k not in found.shadowed}
     return found
 
@@ -912,6 +1391,7 @@ class Uses:
 
     def __init__(self, tree: Tree, resolver: Resolver):
         self.tree, self.resolver = tree, resolver
+        self.python = PythonInterfaces(tree, resolver)
         self._read: dict[str, tuple[Imports, object] | None] = {}
 
     def _file(self, path: str):
@@ -921,24 +1401,26 @@ class Uses:
             if text is not None and path.endswith(PY_SUFFIXES):
                 parsed = parse_python(text)
                 if parsed is not None:
-                    self._read[path] = (_python_bindings(path, parsed, self.resolver), _PythonBody(parsed))
+                    self._read[path] = (_python_bindings(path, parsed, self.resolver, self.python), _PythonBody(parsed))
             elif text is not None:
                 try:
-                    toks = tokenize(text)
+                    jsx = path.endswith(_JSX_SUFFIXES)
+                    toks = review_tokens(text, jsx)
                     pairs = bracket_pairs(toks)
                     imports = _js_bindings(path, toks, pairs, self.resolver)
                     if imports.stars:
-                        public = js_interface(text)
+                        public = js_interface(text, jsx=jsx)
                         if public is None:
                             imports.stars.clear()
                         else:
                             imports.shadowed.update(public[0])
-                    self._read[path] = (imports, _JsBody(toks, pairs))
+                    self._read[path] = (imports, _JsBody(toks, pairs, path))
                 except (Unreadable, IndexError, KeyError, RecursionError):
                     pass
         return self._read[path]
 
-    def offered(self, home: str, name: str, importers) -> set[tuple[str, str]]:
+    def offered(self, home: str, name: str, importers, old_python: PythonInterfaces | None = None,
+                new_python: PythonInterfaces | None = None, *, removed: bool = False) -> set[tuple[str, str]]:
         """(file, name) pairs under which ``name`` of ``home`` can be imported, re-exports included."""
         known, edge = {(home, name)}, {(home, name)}
         for _ in range(4):
@@ -949,9 +1431,16 @@ class Uses:
                     if read is None:
                         continue
                     fresh |= {(path, public) for public, source in read[0].exported.items() if source == (target, remote)}
-                    if (target in read[0].stars and len(read[0].stars) == 1 and remote not in read[0].exported
-                            and remote not in read[0].shadowed and remote not in read[0].names
-                            and not (remote == "default" and not path.endswith(PY_SUFFIXES))):
+                    if target not in read[0].stars or len(read[0].stars) != 1:
+                        continue
+                    if path.endswith(PY_SUFFIXES):
+                        if (old_python is not None and new_python is not None
+                                and old_python.tree.blobs.get(path) == new_python.tree.blobs.get(path)
+                                and old_python.forwards_star(path, target, remote)
+                                and new_python.forwards_star(path, target, remote, removed=removed)):
+                            fresh.add((path, remote))
+                    elif (remote != "default" and remote not in read[0].exported
+                          and remote not in read[0].shadowed and remote not in read[0].names):
                         fresh.add((path, remote))
             edge = fresh - known
             known |= edge
@@ -993,7 +1482,7 @@ class _PythonBody:
         self.arguments: list[ast.arg] = []
         self.bound: set[str] = set()  # names the file binds itself: arguments, variables, functions, classes
         self.optional: set[int] = set()  # ``try: from x import a`` with ``except ImportError`` is ready for a missing name
-        for node in ast.walk(tree):
+        for node in _reachable_nodes(tree):
             if isinstance(node, ast.Call):
                 if name := _dotted(node.func):
                     self.calls.setdefault(name, []).append(node)
@@ -1010,6 +1499,9 @@ class _PythonBody:
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 self.bound.add(node.id)
             elif isinstance(node, ast.Try) and node.handlers:
+                self.optional |= {inner.lineno for statement in node.body for inner in ast.walk(statement)
+                                  if isinstance(inner, ast.ImportFrom)}
+            elif isinstance(node, ast.If) and _is_type_checking(node):
                 self.optional |= {inner.lineno for statement in node.body for inner in ast.walk(statement)
                                   if isinstance(inner, ast.ImportFrom)}
         self.counts = Counter(n.arg for n in self.arguments)
@@ -1057,35 +1549,56 @@ def _python_uses(body: _PythonBody, local: dict[str, int], modules: dict[str, se
 class _JsBody:
     """Tokens of one file with the places of every name and the tokens that belong to static imports."""
 
-    def __init__(self, toks, pairs):
+    def __init__(self, toks, pairs, path):
         self.toks, self.pairs = toks, pairs
         self.places: dict[str, list[int]] = {}
-        for i, tok in enumerate(toks):
-            if tok.kind == "name":
+        typescript = path.endswith((".ts", ".mts", ".cts", ".tsx"))
+        decls, i = None, 0
+        signatures = set()
+        while i < len(toks):
+            tok = toks[i]
+            if (typescript and tok.kind == "punct" and tok.text == "{" and i
+                    and toks[i - 1].text in {":", "&", "|", "<"}):
+                # Inline object types can declare methods without a return annotation.
+                # Inspect only direct members. A property's value can still contain calls.
+                j = i + 1
+                while j < pairs[i]:
+                    if (toks[j].kind == "name" and toks[j + 1].text in {"(", "<"}
+                            and (toks[j - 1].text in {"{", ",", ";"} or
+                                 toks[j].line > toks[j - 1].line and toks[j - 1].text != ":")):
+                        signatures.add(j)
+                    j = pairs.get(j, j) + 1
+            elif tok.kind == "name" and i not in signatures:
+                if typescript and tok.text in {"interface", "type"}:
+                    decls = decls or Declarations(toks, pairs)
+                    opening = decls.type_body(i)
+                    if opening is not None:
+                        i = pairs[opening] + 1
+                        continue  # interface methods are declarations
                 self.places.setdefault(tok.text, []).append(i)
+            i += 1
         self.declarations = {j for start, end, when in _js_sources(toks, pairs) if when != "dynamic"
                              for j in range(start, end + 1)}
-        # JSX children can look exactly like calls to this lightweight tokenizer.
-        self.markup = any(t.text == "<" and toks[i + 1].text in {"/", ">"} for i, t in enumerate(toks[:-1]))
 
 
 def _js_uses(body: _JsBody, local: dict[str, int], modules: dict[str, set[str]], path: str) -> list[Use]:
     toks, pairs = body.toks, body.pairs
     uses, n = [Use(line) for line in local.values()], len(toks)
-    if body.markup and path.endswith((".jsx", ".tsx")):
-        return uses
     typescript = path.endswith((".ts", ".mts", ".cts", ".tsx"))
-    own = {name for name in {*local, *modules} for i in body.places.get(name, ()) if i not in body.declarations
-           and (toks[i + 1].text if i + 1 < n else "") not in {"(", "<", ".", "?."}}
+    own = {name for name in {*local, *modules} for i in body.places.get(name, ())
+           if i not in body.declarations and (i == 0 or toks[i - 1].text not in {".", "?.", "#"})
+           and ((toks[i + 1].text if i + 1 < n else "") not in {"(", "<", ".", "?."}
+                or i and toks[i - 1].text == "function"
+                or i >= 2 and toks[i - 2].text == "function" and toks[i - 1].text == "*")}
     local = {name: line for name, line in local.items() if name not in own}
     modules = {name: values for name, values in modules.items() if name not in own}
     for i in sorted(i for name in {*local, *modules} for i in body.places.get(name, ())):
         tok, after = toks[i], i + 1
         previous = toks[i - 1].text if i else ""
-        if tok.text in modules and previous not in {".", "?."} and after + 1 < n and toks[after].text == "." and toks[after + 1].text in modules[tok.text]:
+        if tok.text in modules and previous not in {".", "?.", "#"} and after + 1 < n and toks[after].text == "." and toks[after + 1].text in modules[tok.text]:
             uses.append(Use(tok.line))
             after += 2
-        elif tok.text not in local or previous in {".", "function", "?."}:
+        elif tok.text not in local or previous in {".", "function", "?.", "#"}:
             continue
         if (typescript and after + 3 < n and toks[after].text == "<" and toks[after + 1].kind == "name"
                 and toks[after + 2].text == ">"):
@@ -1093,8 +1606,9 @@ def _js_uses(body: _JsBody, local: dict[str, int], modules: dict[str, set[str]],
         if after >= n or toks[after].text != "(" or toks[after].kind != "punct":
             continue
         close = pairs[after]
-        if close + 1 < n and toks[close + 1].text in {"{", "=>"}:  # a method or function that shadows the name
-            continue
+        following = toks[close + 1].text if close + 1 < n else ""
+        if following in {"{", "=>"} or following == ":" and previous != "?":
+            continue  # a possible method signature, including a TS return annotation
         count, spread, k = int(close > after + 1), False, after + 1
         while k < close:
             piece = toks[k].text if toks[k].kind == "punct" else ""

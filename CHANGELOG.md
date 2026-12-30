@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- `skilllayer review-packet`: the section "Files without a detected import path from tests" is removed. On 24 projects
+  the map had not seen, 14 of its 16 rows were wrong (the tests loaded those files at run time), and it named
+  nothing in JavaScript, TypeScript and Rust.
+- The change map finds more places left behind:
+  - Python: `from .constants import *` is followed inside the repository, `sys.modules` and `globals()` hide only the
+    names they can touch, and functions under `functools.cache` / `lru_cache` keep their arguments.
+  - JavaScript and TypeScript: commas inside types (`export const x: Record<string, A> = ...`), destructured exports and
+    calls next to JSX markup are read precisely instead of silencing the whole file.
+  - Rust: modules and items inside macros that only pass them through (`cfg_rt! { mod task; }`) are read as items.
+- "Parts that can be read separately": in Rust, a path that cannot be resolved to the end now counts as a possible link, so
+  parts are no longer called independent because of it. This is rarer and more reliable than in 0.5.0.
+- A new link between Rust directories is not reported when the old code already named that module by its full path.
+
 ## 0.5.0 — 2026-12-26
 
 A map for reading large changes, such as the ones coding agents produce. The gate checks the same things as
