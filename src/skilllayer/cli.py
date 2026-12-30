@@ -306,6 +306,7 @@ def build_parser() -> argparse.ArgumentParser:
     packet_parser.add_argument("--head", default="HEAD", help="Commit under review. Defaults to HEAD.")
     packet_parser.add_argument("--gate-receipt", default=None, metavar="FILE", help="Gate receipt for this change. Used only when its digest (and signature, with SKILLLAYER_RECEIPT_KEY) checks out and its head and merge base match.")
     packet_parser.add_argument("--verify-receipt", default=None, metavar="FILE", help="Verify receipt, shown as context only.")
+    packet_parser.add_argument("--coverage", action="append", default=[], metavar="FILE", help="Cobertura or LCOV report for changed lines. Repeat to combine reports.")
     packet_parser.add_argument("--output", default=None, metavar="FILE", help="Write the packet to this file instead of standard output.")
     packet_parser.add_argument("--lang", choices=list(gate_core.LANGUAGES), default=None, help="Language of the packet. Defaults to $SKILLLAYER_LANG, then en.")
     packet_parser.set_defaults(handler=handle_review_packet)
@@ -883,6 +884,7 @@ def handle_review_packet(args: argparse.Namespace) -> int:
         packet = review_packet.make_packet(
             _resolve_repo_arg(args.repo), args.base, args.head, path(args.gate_receipt), path(args.verify_receipt),
             lang=gate_core.resolve_lang(args.lang), key=key,
+            coverage_reports=[Path(report) for report in args.coverage],
         )
         if args.output:
             Path(args.output).expanduser().write_text(packet, encoding="utf-8")

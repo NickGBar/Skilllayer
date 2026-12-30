@@ -1,9 +1,8 @@
 """Review packet: a local Markdown summary for the person who reviews a change set.
 
-It states what changed (from git, with a map of the change) and which checks ran (from a gate receipt that matches the
-change), and never more than that: no merge decision, no claim about correctness. Without a
-matching receipt it says the checks are not confirmed. A verify receipt is shown as context
-only, because it cannot prove which working tree was checked.
+It summarizes the Git change, caller-supplied line coverage, and matching gate results.
+Without a matching gate receipt it says the checks are not confirmed. A verify receipt is
+shown as context only, because it cannot prove which working tree was checked.
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import review_map
+from . import diff_coverage, review_map
 from ._code_links import git_env
 from .gate import check_receipt
 
@@ -150,7 +149,8 @@ def _load_gate(path: Path, head_sha: str, merge_base: str, key: bytes | None) ->
 
 
 def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
-                verify_path: Path | None = None, *, lang: str = "ru", key: bytes | None = None) -> str:
+                verify_path: Path | None = None, *, lang: str = "ru", key: bytes | None = None,
+                coverage_reports: list[Path] | None = None) -> str:
     text = _RU if lang == "ru" else _EN
     base_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
     head_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", head + "^{commit}")
@@ -171,7 +171,8 @@ def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
         lines += [text["files"], "", *(files or [text["no_changes"]])]
     if files:
         lines += ["", *review_map.render(change, lang)]
-    lines += ["", text["meaning"], "", text["checks"], ""]
+    coverage = diff_coverage.measure(repo, merge_base, head_sha, coverage_reports, change.files) if coverage_reports else None
+    lines += ["", text["meaning"], "", *diff_coverage.render(coverage, lang, limit=10), "", text["checks"], ""]
 
     receipt, refused, signed = (None, "no_receipt", False)
     if receipt_path:
