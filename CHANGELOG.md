@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed in both GitHub examples: when the target branch had moved on, the gate could count changes other people had
+  already merged as part of the pull request (`pull_request.base.sha` can be older than the merge commit). The base is
+  now the first parent of the merge commit. Copy the lines that set `BASE` into an existing workflow.
 - `skilllayer review-packet`: the section "Files without a detected import path from tests" is removed. On 24 projects
   the map had not seen, 14 of its 16 rows were wrong (the tests loaded those files at run time), and it named
   nothing in JavaScript, TypeScript and Rust.

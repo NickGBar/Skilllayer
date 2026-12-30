@@ -14,11 +14,16 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install "git+https://github.com/NickGBar/Skilllayer.git" pytest
-      - run: >
-          skilllayer gate --base "${{ github.event.pull_request.base.sha }}"
-          --author "${{ github.event.pull_request.user.login }}"
-          --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
+      - run: |
+          # GitHub checks out a merge commit. Its first parent is the target branch it was built from;
+          # the event's base.sha can be older, and then other people's merged changes would count as this PR's.
+          if [ "$(git rev-parse -q --verify 'HEAD^2')" = "$PR_HEAD" ]; then BASE=$(git rev-parse 'HEAD^1'); fi
+          skilllayer gate --base "$BASE" \
+            --author "${{ github.event.pull_request.user.login }}" \
+            --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
         env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           SKILLLAYER_RECEIPT_KEY: ${{ secrets.SKILLLAYER_RECEIPT_KEY }}
       - uses: actions/upload-artifact@v4
         if: always()

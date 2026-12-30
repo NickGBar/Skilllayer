@@ -217,13 +217,47 @@ def test_warn_mode_examples_never_fail_the_pipeline():
     assert "--mode warn" in step["run"] and "--github-annotations" in step["run"]
 
 
+@pytest.mark.parametrize("example", ["github-actions-warn.yml", "github-actions.yml"])
+@pytest.mark.parametrize("checkout", ["merge", "head"])
+def test_github_examples_judge_only_the_pull_request(repo, tmp_path, monkeypatch, example, checkout):
+    """The event's base commit is stale: someone else's change was merged after it."""
+    yaml = pytest.importorskip("yaml")
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    stale = git("rev-parse", "main")
+    git("checkout", "-q", "-b", "the-pr", stale)
+    _commit(repo, "first", {"src/mine.py": "A = 1\n"})
+    _commit(repo, "second", {"src/mine_too.py": "B = 1\n"})
+    head = git("rev-parse", "HEAD")
+    git("checkout", "-q", "--detach", "main")
+    _commit(repo, "someone else", {"src/theirs.py": "C = 1\n"})
+    git("merge", "-q", "--no-ff", "-m", "merge", head)
+    if checkout == "head":
+        git("checkout", "-q", "--detach", head)
+    github = yaml.safe_load((_EXAMPLES / example).read_text())
+    step = next(s for s in github["jobs"]["gate"]["steps"] if "skilllayer gate" in s.get("run", ""))
+    script = step["run"].replace("${{ github.event.pull_request.user.login }}", "dev")
+    script = script.replace("skilllayer gate", f"{shlex.quote(sys.executable)} -m skilllayer gate")
+    monkeypatch.setenv("PYTHONPATH", str(_EXAMPLES.parents[1] / "src"))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    monkeypatch.setenv("BASE", stale)
+    monkeypatch.setenv("PR_HEAD", head)
+    subprocess.run(["bash", "-e", "-c", script], cwd=repo, capture_output=True, text=True)
+    receipt_path, = (repo / "gate-receipts").glob("*.json")
+    text = receipt_path.read_text()
+    assert "src/mine.py" in text and "src/mine_too.py" in text and "src/theirs.py" not in text
+
+
 def test_github_warn_example_runs_tests_from_a_clean_checkout(repo, tmp_path, monkeypatch):
     yaml = pytest.importorskip("yaml")
     _commit(repo, "change", {"src/auth.py": _SRC + "# change\n"})
     github = yaml.safe_load((_EXAMPLES / "github-actions-warn.yml").read_text())
     step = next(s for s in github["jobs"]["gate"]["steps"] if "skilllayer gate" in s.get("run", ""))
-    script = step["run"].replace("${{ github.event.pull_request.base.sha }}", "main")
-    script = script.replace("${{ github.event.pull_request.user.login }}", "dev")
+    monkeypatch.setenv("BASE", "main")
+    script = step["run"].replace("${{ github.event.pull_request.user.login }}", "dev")
     script = script.replace("skilllayer gate", f"{shlex.quote(sys.executable)} -m skilllayer gate")
     monkeypatch.setenv("PYTHONPATH", str(_EXAMPLES.parents[1] / "src"))
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
