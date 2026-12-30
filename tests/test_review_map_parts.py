@@ -275,3 +275,24 @@ def test_a_guessed_build_source_is_no_evidence(change):
             "test/pay.test.ts": "import { pay } from '../lib/pay.js'\npay(1)\n"}
     result = change(base, {"src/pay.ts": "export function settle(a: number) {}\n"})
     assert not result.breaks and not result.lost
+
+
+@pytest.mark.parametrize("use, joined", [
+    ("use super::*;\nuse kernels::Depth;\n", True),
+    ("use super::*;\nfn check() { kernels::run(); }\n", True),
+    ("use crate::depth::*;\nfn check() { kernels::run(); }\n", True),
+    ("use super::*;\nmod nested { use super::*; fn check() { kernels::run(); } }\n", True),
+    ("use super::*;\nfn check() { other::run(); }\n", False),
+    ("fn check() { kernels::run(); }\n", False),  # not a name of this module
+])
+def test_a_rust_name_that_comes_through_a_glob_joins_the_parts(change, use, joined):
+    result = change({"Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+                     "src/lib.rs": "pub mod depth;\n",
+                     "src/depth/mod.rs": "pub(crate) mod kernels;\nmod tests;\n",
+                     "src/depth/kernels.rs": "", "src/depth/tests.rs": ""},
+                    {"src/depth/kernels.rs": "pub trait Depth {}\npub fn run() {}\n" + script("kernel", 250),
+                     "src/depth/tests.rs": use + script("check", 250),
+                     "src/depth/mod.rs": "pub(crate) mod kernels;\nmod tests;\n" + script("mod", 30)})
+    names = [[f.path for f in g] for g in result.parts.groups] if result.parts else []
+    together = not any("src/depth/kernels.rs" in g and "src/depth/tests.rs" not in g for g in names)
+    assert together is joined

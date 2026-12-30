@@ -1539,6 +1539,35 @@ class Index:
             found.intersection_update(targets)
         return result
 
+    def glob_modules(self, module):
+        """Modules of the repository named by "use path::*" through plain module names only."""
+        crate = module.crate
+        for ref in module.body.refs:
+            self.spend()
+            if ref.kind != "glob" or not ref.path:
+                continue
+            head, *names = ref.path
+            if head == "super":
+                scope = self.modules[crate.root, module.key[1][:-1]]
+            elif head == "crate":
+                scope = self.modules[crate.root, ()]
+            elif head == "self":
+                scope = module
+            elif head in module.children:
+                scope, names = module, [head, *names]
+            else:
+                scope = self.modules.get((crate.deps.get(head) or crate.dev_deps.get(head), ()))
+            for name in names:
+                if scope is None:
+                    break
+                if name == "super":
+                    scope = self.modules[scope.key[0], scope.key[1][:-1]]
+                else:
+                    child = scope.children.get(name)
+                    scope = self.modules.get(child.key) if child and not child.name else None
+            if scope is not None and scope is not module:
+                yield scope
+
     def group_path(self, module, path, found, unknown, seen, depth=0):
         if not path or (module.key, path) in seen:
             return
@@ -1573,7 +1602,10 @@ class Index:
                 self.group_path(root, path, found, unknown, seen, depth + 1)
                 return
             else:
-                return  # no repository root for this spelling
+                # The name can come through a glob, such as "use super::*" in a test module.
+                for target in self.glob_modules(module):
+                    self.group_path(target, path, found, unknown, seen, depth + 1)
+                return
         while scope is not None:
             self.spend()
             if not tail or tail == ["*"]:
