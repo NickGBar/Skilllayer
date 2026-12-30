@@ -18,10 +18,10 @@ except ImportError:  # Python 3.10, already a project dependency
 from ._code_links import TooLarge
 
 MAX_DEPTH = 48
-MAX_TOKENS = 1_000_000  # per tree
+MAX_TOKENS = 10_000_000  # per tree; the largest of 11 real projects needs 6.5M: 13 s and 510 MB
 MAX_MANIFEST_BYTES = 4_000_000
 MAX_MODULES = 24_000
-MAX_WORK = 750_000
+MAX_WORK = 4_000_000
 _WORD = re.compile(r"(?:[^\W\d]|_)\w*")
 _TOKEN = re.compile(r"""\s+|//[^\n]*|/\*|(?:br|cr|r)(\#{0,255})"|(?:b|c)?"|(?:r\#)?(?:[^\W\d]|_)\w*|::|->|=>|\.\.\.|\|\||.""", re.S)
 _COMMENT = re.compile(r"/\*|\*/")

@@ -23,6 +23,8 @@
   parts are no longer called independent because of it. This is rarer and more reliable than in 0.5.0.
   In JavaScript and TypeScript, an import of build output (`../lib/S3.js`, `package/es/lib/Base`) counts as a possible link to
   the source it is built from.
+- Large Rust projects are read: the limit was so low that 10 of 12 real projects got "the project is too large" in place of
+  the code links.
 - A new link between Rust directories is not reported when the old code already named that module by its full path.
 
 ## 0.5.0 — 2026-12-26
