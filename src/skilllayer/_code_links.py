@@ -279,6 +279,8 @@ class Links:
     # Import spelling and its targets, for comparing unchanged callers across trees.
     resolved: dict[str, dict[tuple, set[str]]] = field(default_factory=dict)
     unreadable: set[str] = field(default_factory=set)
+    # JS/TS: sources whose build output f seems to import. A guess: it can only join parts, never prove a link.
+    built: dict[str, set[str]] = field(default_factory=dict)
 
     rust: _rust_links.Index | None = None
 
@@ -288,6 +290,9 @@ class Links:
             for target in targets:
                 back.setdefault(target, set()).add(source)
         return back
+
+
+_BUILD_OUTPUTS = {"lib", "es", "esm", "cjs", "umd", "dist", "build", "out"}
 
 
 def is_source(path: str) -> bool:
@@ -427,6 +432,31 @@ class Resolver:
                         return found
         return None
 
+    def javascript_built(self, path: str, module: str) -> set[str]:
+        """Sources that ``../lib/S3.js`` or ``package/es/lib/Base`` may be built from; the output itself is not in git."""
+        module = module.split("?")[0]
+        if module.startswith("."):
+            root, target = "", _join(str(PurePosixPath(path).parent), module)
+        else:
+            name = next((n for n in ("/".join(module.split("/")[:2]), module.split("/")[0]) if n in self.js_packages), None)
+            if name is None:
+                return set()
+            root, target = self.js_packages[name], module[len(name):].lstrip("/")
+        parts, found = [p for p in target.split("/") if p], set()
+        for start, part in enumerate(parts):
+            if part not in _BUILD_OUTPUTS:
+                continue
+            end = start + 1
+            while True:
+                before, rest = "/".join([root, *parts[:start]]).strip("/"), "/".join(parts[end:]) or "index"
+                for inner in ("src/", ""):
+                    if source := _module_file(_join(before or ".", inner + rest), lambda c: c in self.tree):
+                        found.add(source)
+                if end >= len(parts) or parts[end] not in _BUILD_OUTPUTS:
+                    break
+                end += 1
+        return found - {path}
+
 
 def read_links(tree: Tree, paths=None, resolver: Resolver | None = None) -> Links:
     """Links of ``paths`` (default: every supported source file of the commit)."""
@@ -468,6 +498,8 @@ def read_links(tree: Tree, paths=None, resolver: Resolver | None = None) -> Link
         else:
             for module, when in specs:
                 target = resolver.javascript(path, module)
+                if target is None and (sources := resolver.javascript_built(path, module)):
+                    links.built.setdefault(path, set()).update(sources)
                 if target and target != path:
                     resolved[(module,)] = {target}
                     if target not in tree:
