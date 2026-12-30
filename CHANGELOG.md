@@ -5,6 +5,9 @@
 - Fixed in both GitHub examples: when the target branch had moved on, the gate could count changes other people had
   already merged as part of the pull request (`pull_request.base.sha` can be older than the merge commit). The base is
   now the first parent of the merge commit. Copy the lines that set `BASE` into an existing workflow.
+- `skilllayer review-comment` renders the starting points for a review in English or Russian. The
+  GitHub warn template updates one comment per pull request and writes the job summary. The GitLab
+  warn template exposes the text as a merge request artifact, with optional posting.
 - `skilllayer review-packet --coverage FILE` shows changed lines that no test ran according to a supplied
   Cobertura or LCOV report. Repeat the option to combine reports from multiple jobs.
 - `skilllayer review-packet`: the section "Files without a detected import path from tests" is removed. On 24 projects

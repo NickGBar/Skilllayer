@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -124,8 +125,9 @@ _CHECK_REASONS = {
 }
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=git_env()).strip()
+def _git(repo: Path, *args: str, quiet: bool = False) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=git_env(),
+                                   stderr=subprocess.PIPE if quiet else None).strip()
 
 
 def _code(text: str) -> str:
@@ -148,14 +150,40 @@ def _load_gate(path: Path, head_sha: str, merge_base: str, key: bytes | None) ->
         return None, "unreadable", False
 
 
+@dataclass
+class PacketInputs:
+    base_sha: str
+    head_sha: str
+    merge_base: str
+    change: review_map.ReviewMap
+    coverage: diff_coverage.DiffCoverage | None
+    receipt: dict[str, Any] | None
+    refused: str | None
+    signed: bool
+
+
+def load_inputs(repo: Path, base: str, head: str, receipt_path: Path | None, *,
+                key: bytes | None = None, coverage_reports: list[Path] | None = None,
+                quiet_git: bool = False) -> PacketInputs:
+    base_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", base + "^{commit}", quiet=quiet_git)
+    head_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", head + "^{commit}", quiet=quiet_git)
+    merge_base = _git(repo, "merge-base", base_sha, head_sha, quiet=quiet_git)
+    change = review_map.build(repo, merge_base, head_sha)
+    coverage = diff_coverage.measure(repo, merge_base, head_sha, coverage_reports, change.files) if coverage_reports else None
+    receipt, refused, signed = (None, "no_receipt", False)
+    if receipt_path:
+        receipt, refused, signed = _load_gate(receipt_path, head_sha, merge_base, key)
+    return PacketInputs(base_sha, head_sha, merge_base, change, coverage, receipt, refused, signed)
+
+
 def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
                 verify_path: Path | None = None, *, lang: str = "ru", key: bytes | None = None,
                 coverage_reports: list[Path] | None = None) -> str:
     text = _RU if lang == "ru" else _EN
-    base_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
-    head_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", head + "^{commit}")
-    merge_base = _git(repo, "merge-base", base_sha, head_sha)
-    change = review_map.build(repo, merge_base, head_sha)
+    inputs = load_inputs(repo, base, head, receipt_path, key=key, coverage_reports=coverage_reports)
+    base_sha, head_sha, merge_base = inputs.base_sha, inputs.head_sha, inputs.merge_base
+    change, coverage = inputs.change, inputs.coverage
+    receipt, refused, signed = inputs.receipt, inputs.refused, inputs.signed
     lines = [text["title"], "", text["changed"], "",
              f"- {text['base']}: `{base_sha}`", f"- {text['head']}: `{head_sha}`",
              f"- {text['merge_base']}: `{merge_base}`"]
@@ -171,12 +199,8 @@ def make_packet(repo: Path, base: str, head: str, receipt_path: Path | None,
         lines += [text["files"], "", *(files or [text["no_changes"]])]
     if files:
         lines += ["", *review_map.render(change, lang)]
-    coverage = diff_coverage.measure(repo, merge_base, head_sha, coverage_reports, change.files) if coverage_reports else None
     lines += ["", text["meaning"], "", *diff_coverage.render(coverage, lang, limit=10), "", text["checks"], ""]
 
-    receipt, refused, signed = (None, "no_receipt", False)
-    if receipt_path:
-        receipt, refused, signed = _load_gate(receipt_path, head_sha, merge_base, key)
     if receipt:
         name = _code(receipt_path.name)
         lines.append(text["signed" if signed else "digest_only"].format(name=name))

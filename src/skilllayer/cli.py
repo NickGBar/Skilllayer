@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 import shutil
@@ -65,7 +67,7 @@ from .version import product_version
 from . import gate as gate_core
 from . import gate_cases
 from . import context_clean
-from . import review_packet
+from . import review_comment, review_packet
 from . import verify as verify_core
 from . import verify_hook
 from .runner.core import (
@@ -87,7 +89,7 @@ COMMANDS = {
     "policy",
     "mcp-config",
     "mcp-config-check",
-    "safe-change", "release-readiness", "resume-work", "verify", "gate", "cases", "review-packet", "context", "deps-check",
+    "safe-change", "release-readiness", "resume-work", "verify", "gate", "cases", "review-packet", "review-comment", "context", "deps-check",
     "stats", "analytics", "benchmark", "analyze-failures", "repair-workflows-report",
     "optimize-cost-report", "generalization-report", "packaging-audit", "open-source-audit",
     "usage-report", "cost-report", "ab-benchmark", "validate-live-telemetry", "demand-report",
@@ -108,13 +110,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             argv = ["--help", *argv]
     parser = build_parser()
-    args = parser.parse_args(argv)
+    if argv[0] == "review-comment":
+        # argparse normally echoes invalid arguments and exits 2. CI expects a single status line.
+        try:
+            with redirect_stderr(StringIO()):
+                args = parser.parse_args(argv)
+        except SystemExit as exc:
+            if exc.code == 0:
+                return 0
+            print("skilllayer review-comment: invalid arguments (see --help)", file=sys.stderr)
+            return 1
+    else:
+        args = parser.parse_args(argv)
     if not hasattr(args, "handler"):
         parser.print_help()
         return 2
     started = time.perf_counter()
     command_name = str(getattr(args, "command", None) or argv[0] or "unknown")
-    telemetry_exempt = {"release-check", "update-check", "diagnostics", "verify", "gate", "cases", "review-packet", "context", "deps-check"}
+    telemetry_exempt = {"release-check", "update-check", "diagnostics", "verify", "gate", "cases", "review-packet", "review-comment", "context", "deps-check"}
     if automatic_telemetry_enabled() and command_name not in telemetry_exempt:
         telemetry_paths = (
             automatic_telemetry_paths()
@@ -310,6 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     packet_parser.add_argument("--output", default=None, metavar="FILE", help="Write the packet to this file instead of standard output.")
     packet_parser.add_argument("--lang", choices=list(gate_core.LANGUAGES), default=None, help="Language of the packet. Defaults to $SKILLLAYER_LANG, then en.")
     packet_parser.set_defaults(handler=handle_review_packet)
+
+    review_comment.configure_parser(subparsers)
 
     context_parser = subparsers.add_parser(
         "context",

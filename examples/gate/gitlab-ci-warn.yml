@@ -10,8 +10,8 @@
 #     the gate spoke and whether it was right.
 #
 # To start blocking, switch to gitlab-ci.yml (same checks, plus approval by a listed person). Until
-# then nothing here needs SKILLLAYER_APPROVERS or a separate CI-config project; a merge request can
-# still edit this file, which matters only once the gate blocks.
+# then the default artifact-only pilot needs no approvers or separate CI-config project. See the
+# token warning in skilllayer-comment before enabling optional posting.
 
 workflow:
   rules:
@@ -27,7 +27,7 @@ variables:
   SKILLLAYER_TEST_COMMAND: "/opt/project/bin/python -m pytest -q -p no:cacheprovider"
   SKILLLAYER_LANG: "en"                     # "ru" for a Russian console report and Code Quality text
 
-stages: [gate]
+stages: [gate, comment]
 
 .skilllayer-env:
   image: $SKILLLAYER_IMAGE
@@ -71,6 +71,9 @@ skilllayer-gate:
       PY
       ) || MR_AUTHOR=""
     - echo "merge request author:${MR_AUTHOR:- unknown}"
+    # For coverage, install pytest-cov in /opt/project above and uncomment these three lines.
+    # - export COVERAGE_FILE=/tmp/skilllayer-coverage.data
+    # - export SKILLLAYER_TEST_COMMAND="$SKILLLAYER_TEST_COMMAND --cov=. --cov-report=xml:/tmp/skilllayer-coverage.xml"
     - code=0
     - >
       /opt/skilllayer/bin/skilllayer gate --mode warn --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
@@ -79,6 +82,7 @@ skilllayer-gate:
       --receipt-dir /opt/gate-receipts --event-log /opt/gate-receipts/events.jsonl
       --codequality gl-code-quality.json || code=$?
     - rm -rf gate-receipts && cp -r /opt/gate-receipts gate-receipts 2>/dev/null || mkdir -p gate-receipts
+    # - cp /tmp/skilllayer-coverage.xml gate-receipts/coverage.xml
     # Warn mode exits 0 on every verdict. Anything but a clean pass is shown as a warning (exit 42,
     # allowed to fail); a gate error (exit 1) too — a pilot never holds a merge.
     - |
@@ -113,3 +117,42 @@ skilllayer-baseline:
   artifacts:
     reports:
       codequality: gl-code-quality.json
+
+skilllayer-comment:
+  resource_group: skilllayer-comment-$CI_MERGE_REQUEST_IID
+  stage: comment
+  image: $SKILLLAYER_IMAGE
+  variables:
+    GIT_DEPTH: "0"
+  needs:
+    - job: skilllayer-gate
+      artifacts: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+  allow_failure: true
+  script:
+    - cd /tmp
+    - python -m venv /opt/skilllayer && /opt/skilllayer/bin/pip install --quiet "$SKILLLAYER_PIP_SPEC"
+    - |
+      set -- "$CI_PROJECT_DIR"/gate-receipts/*.json
+      if [ "$#" = 1 ] && [ -f "$1" ]; then set -- --gate-receipt "$1"; else set --; fi
+      coverage="$CI_PROJECT_DIR/gate-receipts/coverage.xml"
+      if [ -f "$coverage" ]; then set -- "$@" --coverage "$coverage"; fi
+      # Optional posting needs a project access token (api scope) in SKILLLAYER_COMMENT_TOKEN.
+      # A merge request pipeline can read that CI variable. Anyone who can push a branch could
+      # take it. Enable only with CI configuration in a separate project. Scope the variable
+      # to the comment job's environment, and uncomment the environment below and this line.
+      # set -- "$@" --post gitlab
+      /opt/skilllayer/bin/skilllayer review-comment --repo "$CI_PROJECT_DIR" \
+        --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --head "$CI_COMMIT_SHA" \
+        --pr-head "${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}" "$@" \
+        --output /tmp/review-comment.md > /dev/null || code=$?
+      cp --remove-destination /tmp/review-comment.md "$CI_PROJECT_DIR/review-comment.md"
+      exit "${code:-0}"
+  # environment: {name: skilllayer-comment, action: prepare}
+  artifacts:
+    when: always
+    expose_as: "SkillLayer review comment"
+    paths:
+      - review-comment.md

@@ -95,7 +95,7 @@ Make the job a required check and keep `SKILLLAYER_RECEIPT_KEY` in a masked CI v
   were test reworks a person should approve. Not yet measured on agent-written code.
 - **Secrets**: common key formats, not a full secret scanner.
 - Tested on macOS and in Linux CI with Python 3.10–3.13; Windows is untested.
-- No network calls, no model: the same change set gets the same verdict.
+- The gate itself makes no network calls and uses no model. Commands you configure run with the network access of your CI job.
 
 Details, trust boundaries and the measurement: [docs/GATE.md](docs/GATE.md).
 
@@ -108,6 +108,7 @@ Details, trust boundaries and the measurement: [docs/GATE.md](docs/GATE.md).
 - **`skilllayer review-packet`** — a Markdown summary for the reviewer built from git and a
   matching gate receipt, with a map of a large change: where to start, which parts can be read
   separately, where an old call was left behind. [docs/REVIEW_PACKET.md](docs/REVIEW_PACKET.md) (in Russian).
+- **`skilllayer review-comment`** — a short review note, rendered locally. The optional publishing step updates one comment on your own Git host. [Pilot CI setup](docs/GATE.md#one-review-comment).
 - **`skilllayer context clean`** — replace client names, personal data and secrets before context
   goes to a model, prove Python logic unchanged, restore the answer.
   [docs/CONTEXT_CLEAN.md](docs/CONTEXT_CLEAN.md).
