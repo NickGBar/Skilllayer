@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +101,9 @@ COMMANDS = {
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Commands parse the user's Python files. Python's own warnings about them ("<unknown>:13: SyntaxWarning")
+    # name no file and would fill the CI log.
+    warnings.filterwarnings("ignore", category=SyntaxWarning)
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv == ["--version"]:
         print(product_version())

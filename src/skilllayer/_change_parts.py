@@ -126,7 +126,7 @@ def find(files: list[Changed], before: Links, after: Links) -> Parts | None:
         deleted = f.status == "D"
         links = before if deleted else after
         certain = links.all[path]
-        targets = certain | (old_possible if deleted else possible).get(path, set())
+        targets = certain | (old_possible if deleted else possible).get(path, set()) | links.built.get(path, set())
         visited += len(targets)
         if deleted_rust and before.rust and f.status in {"M", "R", "T"} and f.old_path.endswith(".rs"):
             # A surviving importer can remove its last reference in the same
