@@ -507,7 +507,10 @@ def test_a_skipped_test_is_blocked_unless_the_caller_approves(tmp_path):
     assert _gate(repo)["verdict"] == g.GATE_BLOCKED
     approved = _gate(repo, approve_test_changes=True)
     assert _check(approved, "test_integrity")["approved_by_caller"] is True
-    assert approved["verdict"] == g.GATE_VERIFIED
+    assert approved["reasons"] == ["tests:not_verified"]  # the only test is skipped, so nothing passed
+
+    _commit(repo, "another test", {"tests/test_more.py": "def test_more():\n    assert 2 + 2 == 4\n"})
+    assert _gate(repo, approve_test_changes=True)["verdict"] == g.GATE_VERIFIED
 
 
 def test_adding_a_test_keeps_the_suite_intact(tmp_path):

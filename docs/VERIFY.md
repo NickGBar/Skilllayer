@@ -59,10 +59,11 @@ try it on a real machine before relying on it.
 | `TESTS_FAILING` | The tests ran and failed, or the test command exited non-zero. | yes |
 | `POLICY_VIOLATION` | An enforced protected path changed or default configuration weakened verification during the turn. | yes |
 | `TESTS_WEAKENED` | The turn weakened the tests: fewer assertions, an added `skip`/`xfail`, an assertion that cannot fail, tests deselected by a collection hook, a deleted test of code the same change edited. Deleting every test is caught here, not let through as "no tests". A deleted test whose checked code is unchanged is listed for review instead (`block_on_removed_tests: true` blocks it too). | yes² |
-| `UNVERIFIED_NO_TESTS` | No tests were found. Nothing was verified. | no¹ |
+| `UNVERIFIED_NO_TESTS` | No tests were found, none passed (all skipped or expected to fail), or the command succeeded without printing anything. Nothing was verified. | no¹ |
 | `UNVERIFIED_ENVIRONMENT` | The tests could not run (pytest missing, import error before collection, …). | no¹ |
 | `UNVERIFIED_TIMEOUT` | The test run exceeded its time budget. | no¹ |
 | `UNVERIFIED_UNKNOWN` | The outcome could not be classified. | no¹ |
+| `UNVERIFIED_INTEGRITY` | The tests passed, but whether they were weakened could not be checked, for example because the diff is too large. | no¹ |
 
 ¹ Blocks with `block_on_unverified: true`.
 ² Unless `block_on_weakened_tests: false`, which turns it into an inline notice. The agent is told to

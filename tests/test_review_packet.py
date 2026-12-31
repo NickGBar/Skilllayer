@@ -26,7 +26,7 @@ def repo(tmp_path):
 
 
 def _gate(head, base, key=None):
-    return seal_receipt({'kind': 'skilllayer.gate', 'head': {'sha': head}, 'merge_base': base,
+    return seal_receipt({'kind': 'skilllayer.gate', 'base': {'sha': base}, 'head': {'sha': head}, 'merge_base': base,
                          'checks': [{'name': 'tests', 'status': 'passed'}]}, key=key)
 
 

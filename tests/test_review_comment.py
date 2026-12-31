@@ -26,7 +26,7 @@ def inputs(*files):
 
 
 def receipt(head, base, *checks, key=None):
-    return seal_receipt({"kind": "skilllayer.gate", "head": {"sha": head}, "merge_base": base,
+    return seal_receipt({"kind": "skilllayer.gate", "base": {"sha": base}, "head": {"sha": head}, "merge_base": base,
                          "checks": [{"name": name, "status": status} for name, status in checks]}, key=key)
 
 

@@ -20,6 +20,7 @@ import re
 import secrets as _secrets
 import tempfile
 import tokenize
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -524,20 +525,52 @@ def load_vault(directory: Path, *, create: bool) -> Vault:
     vault = Vault(bytes.fromhex(key_path.read_text(encoding="utf-8").strip()))
     table = directory / _VAULT_FILE
     if table.exists():
-        data = json.loads(table.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("entries"), list):
-            raise ValueError(f"{table} is not a token table this version can read")
-        vault.load(data["entries"])
+        vault.load(_read_entries(table))
     return vault
 
 
+def _read_entries(table: Path) -> list[dict[str, str]]:
+    data = json.loads(table.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("entries"), list):
+        raise ValueError(f"{table} is not a token table this version can read")
+    return data["entries"]
+
+
+@contextmanager
+def _vault_lock(directory: Path):
+    """One writer at a time. Where the platform has no ``fcntl`` (Windows), writes stay atomic but unlocked."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    fd = os.open(directory / (_VAULT_FILE + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def save_vault(directory: Path, vault: Vault) -> None:
-    """Write the token table atomically, readable by the owner only. It holds the originals."""
-    tmp = directory / (_VAULT_FILE + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({"version": 1, "entries": vault.entries()}, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, directory / _VAULT_FILE)
+    """Write the token table atomically, readable by the owner only. It holds the originals.
+
+    Entries another run saved in the meantime are kept: tokens come from the shared key, so the two
+    tables agree except when a token collides, which ``Vault.load`` refuses."""
+    with _vault_lock(directory):
+        table = directory / _VAULT_FILE
+        if table.exists():
+            vault.load(_read_entries(table))
+        fd, tmp = tempfile.mkstemp(prefix=_VAULT_FILE + ".", suffix=".tmp", dir=directory)  # a new file, mode 0600
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "entries": vault.entries()}, fh, ensure_ascii=False, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, table)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
 
 def parse_entity(spec: str) -> Entity:

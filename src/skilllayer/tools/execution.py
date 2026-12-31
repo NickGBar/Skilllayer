@@ -146,16 +146,18 @@ class ProjectTools:
         changed_files = []
         replacements_by_file: dict[str, int] = {}
         replacements_performed = 0
-        for path in self.repo_path.rglob("*.py"):
-            if "__pycache__" in path.parts:
-                continue
+        for name in self.list_files():
+            path = self.repo_path / name
+            if path.is_symlink():
+                continue  # its target is edited under its own name when it is in the project, and never outside
+            path = self.path(name)
             text = path.read_text(encoding="utf-8", errors="ignore")
             updated, count = pattern.subn(new, text)
             if count:
                 path.write_text(updated, encoding="utf-8")
                 self.file_edits_count += 1
                 changed = True
-                relative_path = str(path.relative_to(self.repo_path))
+                relative_path = name
                 changed_files.append(relative_path)
                 replacements_by_file[relative_path] = count
                 replacements_performed += count

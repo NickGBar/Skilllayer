@@ -32,6 +32,7 @@ from typing import Any
 
 from .policy import POLICY_FILES, evaluate_policy_text, load_policy
 from .verify import (
+    UNVERIFIED_INTEGRITY,
     UNVERIFIED_VERDICTS,
     VerifyConfig,
     current_head,
@@ -261,7 +262,9 @@ def _handle_stop(payload: dict[str, Any], *, test_command: list[str] | None, rec
     if record:
         record_report(root, report)
     observations = _observations(report)
-    if report["verdict"] in UNVERIFIED_VERDICTS:
+    if report["verdict"] == UNVERIFIED_INTEGRITY:
+        message = "skilllayer: this work is UNVERIFIED_INTEGRITY — the tests passed, but whether they were weakened could not be checked."
+    elif report["verdict"] in UNVERIFIED_VERDICTS:
         message = (
             f"skilllayer: this work is {report['verdict']} — the tests were not observed to pass "
             f"({report['tests'].get('summary') or report['tests'].get('outcome')})."

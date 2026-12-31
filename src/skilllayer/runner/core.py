@@ -1146,16 +1146,10 @@ def test_result_no_tests_discovered(test_result: dict[str, Any]) -> bool:
         return True
     if test_result.get("test_count") == 0:
         return True
+    if test_result.get("passed") or test_result.get("failed"):
+        return False  # a counted test outweighs text such as Jest's "Snapshots: 0 total" or Cargo's empty doc-test run
     output = f"{test_result.get('stdout', '')}\n{test_result.get('stderr', '')}".lower()
-    zero_markers = [
-        "ran 0 tests",
-        "collected 0 items",
-        "no tests ran",
-        "no tests collected",
-        "0 tests",
-        "0 total",
-    ]
-    return any(marker in output for marker in zero_markers)
+    return bool(re.search(r"collected 0 items|no tests ran|no tests collected|(?<![\d.,])0 (?:tests|total)\b", output))
 
 
 def validation_status_from_tests(tests_run: bool, tests_passed: bool | None) -> str:

@@ -16,11 +16,13 @@ from typing import Any
 from . import diff_coverage, review_map
 from ._code_links import git_env
 from .gate import check_receipt
+from .policy import POLICY_FILES
 
 _CHECK_NAME = re.compile(r"[A-Za-z0-9_:-]{1,80}")
 _CHECK_STATUSES = {"passed", "failed", "not_run", "not_verified"}
 _VERIFY_VERDICTS = {"VERIFIED", "TESTS_FAILING", "POLICY_VIOLATION", "TESTS_WEAKENED",
-                    "UNVERIFIED_NO_TESTS", "UNVERIFIED_ENVIRONMENT", "UNVERIFIED_TIMEOUT", "UNVERIFIED_UNKNOWN"}
+                    "UNVERIFIED_NO_TESTS", "UNVERIFIED_ENVIRONMENT", "UNVERIFIED_TIMEOUT", "UNVERIFIED_UNKNOWN",
+                    "UNVERIFIED_INTEGRITY"}
 _VERIFY_PROBLEMS = {"TESTS_FAILING", "POLICY_VIOLATION", "TESTS_WEAKENED"}
 
 _RU = {
@@ -46,6 +48,7 @@ _RU = {
     "unsigned": "Квитанция гейта не подписана, хотя ключ проверки задан.",
     "bad_signature": "Подпись квитанции гейта не совпадает с ключом.",
     "other_change": "Квитанция гейта относится к другому изменению.",
+    "other_policy": "Квитанция гейта выдана по другой политике: в базовой ветке политика с тех пор изменилась.",
     "unreadable": "Не удалось прочитать или проверить квитанцию гейта.",
     "no_receipt": "Квитанция гейта не предоставлена.",
     "digest_only": "- Квитанция гейта `{name}`: контрольная сумма совпадает; подлинность источника и подпись не подтверждены.",
@@ -89,6 +92,7 @@ _EN = {
     "unsigned": "The gate receipt is not signed, although a verification key is set.",
     "bad_signature": "The gate receipt's signature does not match the key.",
     "other_change": "The gate receipt belongs to a different change.",
+    "other_policy": "The gate receipt was issued under another policy: the policy on the base branch has changed since.",
     "unreadable": "The gate receipt could not be read or checked.",
     "no_receipt": "No gate receipt was given.",
     "digest_only": "- Gate receipt `{name}`: the digest matches; its origin and signature are not confirmed.",
@@ -122,6 +126,7 @@ _CHECK_REASONS = {
     "digest_mismatch": "bad_digest",
     "unsigned_receipt": "unsigned",
     "signature_mismatch": "bad_signature",
+    "key_id_mismatch": "bad_signature",
 }
 
 
@@ -134,7 +139,19 @@ def _code(text: str) -> str:
     return text.replace("`", "'")
 
 
-def _load_gate(path: Path, head_sha: str, merge_base: str, key: bytes | None) -> tuple[dict[str, Any] | None, str | None, bool]:
+def _same_policy(repo: Path, judged_base: object, base_sha: str) -> bool:
+    """The gate reads its policy at the base. That commit may move on; the policy there must not differ."""
+    if judged_base == base_sha:
+        return True
+    if not isinstance(judged_base, str) or not re.fullmatch(r"[0-9a-f]{40,64}", judged_base):
+        return False
+    try:
+        return not _git(repo, "diff", "--no-ext-diff", "--name-only", judged_base, base_sha, "--", *POLICY_FILES, quiet=True)
+    except (subprocess.CalledProcessError, OSError):
+        return False  # the commit it was judged against is gone
+
+
+def _load_gate(repo: Path, path: Path, base_sha: str, head_sha: str, merge_base: str, key: bytes | None) -> tuple[dict[str, Any] | None, str | None, bool]:
     """(receipt, reason it was refused, signature confirmed)."""
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -145,6 +162,8 @@ def _load_gate(path: Path, head_sha: str, merge_base: str, key: bytes | None) ->
             return None, _CHECK_REASONS.get(checked.get("reason"), "bad_digest"), False
         if (loaded.get("head") or {}).get("sha") != head_sha or loaded.get("merge_base") != merge_base:
             return None, "other_change", False
+        if not _same_policy(repo, (loaded.get("base") or {}).get("sha"), base_sha):
+            return None, "other_policy", False
         return loaded, None, checked.get("reason") == "signature_ok"
     except (OSError, ValueError, TypeError, AttributeError):
         return None, "unreadable", False
@@ -172,7 +191,7 @@ def load_inputs(repo: Path, base: str, head: str, receipt_path: Path | None, *,
     coverage = diff_coverage.measure(repo, merge_base, head_sha, coverage_reports, change.files) if coverage_reports else None
     receipt, refused, signed = (None, "no_receipt", False)
     if receipt_path:
-        receipt, refused, signed = _load_gate(receipt_path, head_sha, merge_base, key)
+        receipt, refused, signed = _load_gate(repo, receipt_path, base_sha, head_sha, merge_base, key)
     return PacketInputs(base_sha, head_sha, merge_base, change, coverage, receipt, refused, signed)
 
 
