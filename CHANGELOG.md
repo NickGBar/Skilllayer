@@ -18,7 +18,10 @@ Fixes after an independent audit (2026-12-31). Some runs that used to be accepte
   weakened tests. It blocks only with `block_on_unverified: true`.
 - Receipts: the key's name is signed, `gate --json` output passes `--verify-receipt`, and `review-packet` refuses a
   receipt issued under a policy that has changed on the base branch since. Older receipts stay valid.
-- Docs: what the receipt's signature does and does not show when tests run as the same user (the GitHub examples).
+- The blocking GitHub example runs the change's install and tests as the user `nobody`, apart from the receipt key and
+  the gate's files. In the old example a test could read the key. Copy the new file, and replace the key if it was used
+  with the old one. Tests can no longer write into the checkout there.
+- The GitHub warn example no longer takes a signing key: its tests run as the job's user.
 - Renaming a symbol with `skilllayer run` no longer edits files outside the project through symbolic links, nor files in
   virtual environments.
 - `skilllayer context`: the token table is always written with mode 0600, and parallel runs keep each other's entries.

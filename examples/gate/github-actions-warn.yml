@@ -9,7 +9,9 @@
 #   - artifact "gate-receipts": the receipts and events.jsonl, one line per run, for counting how
 #     often the gate spoke and whether it was right.
 #
-# To start blocking, use github-actions.yml instead (same checks, the run fails on a finding).
+# To start blocking, use github-actions.yml instead (same checks, the run fails on a finding). There the
+# project's code runs as a separate user. Here it runs as the job's user, which keeps the setup short but lets
+# a hostile change alter its own report. So receipts are not signed here: do not add a signing key to this file.
 name: skilllayer-gate
 on: pull_request
 
@@ -55,7 +57,6 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          SKILLLAYER_RECEIPT_KEY: ${{ secrets.SKILLLAYER_RECEIPT_KEY }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -115,7 +116,6 @@ jobs:
         env:
           NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_TOKEN: ${{ github.token }}
-          SKILLLAYER_RECEIPT_KEY: ${{ secrets.SKILLLAYER_RECEIPT_KEY }}
         run: |
           mapfile -d '' -t args < "$RUNNER_TEMP/review.args"
           skilllayer review-comment "${args[@]}" --post github --number "$NUMBER"

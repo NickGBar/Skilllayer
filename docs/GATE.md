@@ -42,7 +42,10 @@ cp examples/gate/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 [GitLab merge requests](#gitlab-merge-requests) for the settings it needs) and
 [`examples/gate/github-actions.yml`](../examples/gate/github-actions.yml) for pull requests. The
 job needs the full history (`GIT_DEPTH: "0"`, `fetch-depth: 0`) and the project's test
-dependencies.
+dependencies. In both files the project's install and tests run as the user `nobody` and cannot write
+to the checkout, so tests that create files next to the code need a temporary directory instead. The
+GitHub file is written for GitHub-hosted Linux runners. A pull request runs its own copy of the
+workflow, so protect `.github/workflows` with a required review or an organization's required workflow.
 
 **Pilot first, in warn mode:** [`examples/gate/gitlab-ci-warn.yml`](../examples/gate/gitlab-ci-warn.yml)
 and [`examples/gate/github-actions-warn.yml`](../examples/gate/github-actions-warn.yml) run the
@@ -326,9 +329,10 @@ duration and output hash, the verdict, and `integrity`:
   it runs project code. **That alone does not keep the key from that code:** a process of the same
   user can still read the original environment (on Linux, `/proc/<pid>/environ`) and can edit the
   gate itself. A signature is evidence against the change's own code only when that code runs as
-  another user without access to either, as in the GitLab examples (`setpriv ... nobody`). In the
-  GitHub examples the tests run as the job's user, so there the signature shows only that a receipt
-  was not edited after the job.
+  another user without access to either, as in the GitLab examples and the blocking GitHub example
+  (`setpriv ... nobody`). The GitHub warn example runs the tests as the job's user to keep the setup
+  short, so it signs nothing: do not add a key to it. What the tests *report* is still their own
+  word: a test can print a false success, which is why weakened tests are checked separately.
 
 ```bash
 skilllayer gate --verify-receipt gate-receipts/<file>.json   # 0 valid, 2 invalid
