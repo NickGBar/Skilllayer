@@ -64,6 +64,51 @@ skilllayer gate --base origin/main \
   --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
 ```
 
+## One review comment
+
+The warn templates add a short Markdown note for the reviewer. The title identifies the PR head.
+It shows file and line counts, names failed or unverified checks from a matching receipt, and
+points to callers left behind, changed lines tests missed, and up to five files to read first.
+Import groups, links and cycles fold away. The final line leaves the merge decision to a person.
+
+Preview the exact text locally with a SkillLayer build that includes `review-comment`:
+
+```bash
+skilllayer review-comment --base origin/main --lang en --gate-receipt ../gate.json \
+  --coverage ../coverage.xml --output ../review-comment.md
+```
+
+Both inputs are optional. Repeat `--coverage` to combine reports. A missing or mismatching
+receipt leaves checks unconfirmed. The receipt must match the analyzed head and merge base.
+A new note needs a failed or unverified check, a caller left behind, a missed line, separate
+parts, or at least 200 added and removed code lines combined. Use `--always` to post on smaller
+changes too. An existing note is refreshed even when all earlier findings have gone away.
+
+On GitHub, the gate runs with read access. The separate `comment` job reads the same merge
+commit, displays the source head, and checks that head again before writing. Forks get the job
+summary. To keep just the summary, remove `--post github --number "$NUMBER"` from the command, the token binding,
+and the job's write permission. Delete the `comment` job to turn off both. To measure changed
+lines, enable the optional pytest-cov lines in the gate job. The gate runs the coverage-enabled
+test command and passes its report through an artifact.
+
+On GitLab, open **SkillLayer review comment** in the merge request artifacts. Remove
+`skilllayer-comment` to disable it. Posting is optional. The commented block requires a project
+access token with `api` scope in `SKILLLAYER_COMMENT_TOKEN`. An MR pipeline can read that
+variable, so anyone who can push a branch could take it. Enable posting only when the CI
+configuration lives in a separate project, using the comment job's environment scope. In both
+templates install a trusted SkillLayer revision containing this command.
+
+Outside the template, `--post github --number N` uses `GITHUB_API_URL`, `GITHUB_REPOSITORY`
+and `GITHUB_TOKEN`. Set `--comment-author LOGIN` when the token posts under a login other than
+`github-actions[bot]`. For `--post gitlab`, the API address, project and request come from
+`CI_API_V4_URL`, `CI_PROJECT_ID` and `CI_MERGE_REQUEST_IID`. Pass the full source SHA in
+`--pr-head` to skip a stale run. A failed post exits 1 and leaves the rendered `--output` file.
+
+Rendering runs locally. With `--post`, the comment text goes only to the team's own Git host.
+It can include file names, old interface names, line numbers and check names. The posting command
+does not upload source files, receipts or coverage reports. The CI templates separately store
+their configured summaries and artifacts on the CI host.
+
 ## PR label approvals on GitHub
 
 After reviewing the PR head, a person with write, maintain, or admin access to the base

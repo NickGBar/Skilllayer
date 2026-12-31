@@ -106,3 +106,71 @@ def test_cli_writes_the_packet_and_reads_the_key_from_the_environment(repo, tmp_
     assert 'the digest and the signature match' in out.read_text()
     assert main(['review-packet', '--repo', str(path), '--base', 'no-such-ref']) == 1
     assert 'cannot create the packet' in capsys.readouterr().err
+
+
+def test_cli_combines_coverage_and_keeps_checks_when_a_report_is_bad(repo, tmp_path, capsys):
+    path, base, head = repo
+    one = tmp_path / 'fixture.xml'
+    one.write_text('<coverage><class filename="code.py"><line number="1" hits="0"/></class></coverage>')
+    two = tmp_path / 'fixture.lcov'
+    two.write_text('SF:code.py\nDA:1,1\nend_of_record\n')
+    bad = tmp_path / 'bad.json'
+    bad.write_text('{}')
+    receipt = tmp_path / 'receipt.json'
+    receipt.write_text(json.dumps(_gate(head, base)))
+    args = ['review-packet', '--repo', str(path), '--base', base, '--lang', 'en', '--gate-receipt', str(receipt)]
+
+    assert main([*args, '--coverage', str(one)]) == 0
+    baseline = capsys.readouterr().out
+    assert '- `code.py`: 1 (1 line)' in baseline
+
+    assert main([*args, '--coverage', str(one), '--coverage', str(two), '--coverage', str(bad),
+                 '--coverage', '~nosuchsyntheticfixtureuser/missing.lcov']) == 0
+    read = capsys.readouterr()
+    assert read.err == ''
+    before, section_and_checks = read.out.split('## Lines no test ran\n', 1)
+    section, checks = section_and_checks.split('## Which checks ran\n', 1)
+    assert before == baseline.split('## Lines no test ran\n')[0]
+    assert checks == baseline.split('## Which checks ran\n')[1]
+    assert '`tests`: **passed**' in checks
+    assert 'Of the one changed line the report can measure, tests ran 1.' in section
+    assert 'Tests ran all measured changed lines.' in section
+    assert '`bad.json`: The format is unrecognized' in section
+    assert '`missing.lcov`: Could not read the report' in section
+
+
+def test_unmeasured_packet_only_adds_one_line(repo, capsys):
+    path, _, head = repo
+    assert main(['review-packet', '--repo', str(path), '--base', head, '--lang', 'en']) == 0
+    output = capsys.readouterr().out
+    note = 'Coverage of changed lines was not measured.\n\n'
+    assert output.count(note) == 1
+    assert output.replace(note, '') == f"""# Review packet
+
+## What changed
+
+- Base: `{head}`
+- Head: `{head}`
+- Merge base: `{head}`
+- Changed files (git status):
+
+  - No changes.
+
+The meaning of the change and its business correctness were not assessed; see the diff for details.
+
+## Which checks ran
+
+- No gate receipt was given. Check results are not confirmed.
+- Verify: no data given; no separate check is confirmed.
+
+## Problems found
+
+- Unknown: there is no checked gate receipt.
+
+## For a person to check
+
+- Compare the diff with the task and check the business logic.
+- Make sure the required checks really ran; look into failed and unverified ones.
+- Review the packet and the receipt before sharing: file names and other data may be sensitive.
+- Decide on the remaining risk and on merging yourself.
+"""
