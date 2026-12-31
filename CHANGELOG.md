@@ -2,7 +2,19 @@
 
 ## Unreleased
 
-Fixes after an independent audit (2026-12-31). Some runs that used to be accepted are now `UNVERIFIED`.
+## 0.6.0 — 2026-12-31
+
+Fixes after an independent audit of the code, one review comment per pull request, and a more careful change map.
+Pilots pin this version: `pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.6.0`.
+
+**When you move from 0.5.0**
+
+- Some runs that used to be accepted are now `UNVERIFIED`: tests that change files of the commit, and runs in which
+  nothing passed. Try the new version with `--mode warn` first.
+- Copy the GitHub example again. If a signing key was used with the old one, replace the key.
+- Receipts issued by older versions stay valid.
+
+**After the audit**
 
 - Gate: when tests or a required check change files of the commit, the result is no longer accepted, and later checks
   are not run on the edited files. Reports and caches the run leaves behind are fine.
@@ -17,15 +29,18 @@ Fixes after an independent audit (2026-12-31). Some runs that used to be accepte
 - `skilllayer verify`: new verdict `UNVERIFIED_INTEGRITY` when the tests pass but the diff could not be checked for
   weakened tests. It blocks only with `block_on_unverified: true`.
 - Receipts: the key's name is signed, `gate --json` output passes `--verify-receipt`, and `review-packet` refuses a
-  receipt issued under a policy that has changed on the base branch since. Older receipts stay valid.
+  receipt issued under a policy that has changed on the base branch since.
 - The blocking GitHub example runs the change's install and tests as the user `nobody`, apart from the receipt key and
-  the gate's files. In the old example a test could read the key. Copy the new file, and replace the key if it was used
-  with the old one. Tests can no longer write into the checkout there.
+  the gate's files. In the old example a test could read the key. Tests can no longer write into the checkout there.
 - The GitHub warn example no longer takes a signing key: its tests run as the job's user.
 - Renaming a symbol with `skilllayer run` no longer edits files outside the project through symbolic links, nor files in
   virtual environments.
 - `skilllayer context`: the token table is always written with mode 0600, and parallel runs keep each other's entries.
 - The packaging audit's path scan runs again. `pip install -e '.[dev]'` brings what the test suite imports.
+- Known limits: the gate does not notice a file that was changed and restored while the checks ran, and it names ignored
+  code files without blocking on them.
+
+**In the pull request**
 
 - Fixed in both GitHub examples: when the target branch had moved on, the gate could count changes other people had
   already merged as part of the pull request (`pull_request.base.sha` can be older than the merge commit). The base is
@@ -35,6 +50,9 @@ Fixes after an independent audit (2026-12-31). Some runs that used to be accepte
   warn template exposes the text as a merge request artifact, with optional posting.
 - `skilllayer review-packet --coverage FILE` shows changed lines that no test ran according to a supplied
   Cobertura or LCOV report. Repeat the option to combine reports from multiple jobs.
+
+**The change map**
+
 - `skilllayer review-packet`: the section "Files without a detected import path from tests" is removed. On 24 projects
   the map had not seen, 14 of its 16 rows were wrong (the tests loaded those files at run time), and it named
   nothing in JavaScript, TypeScript and Rust.
