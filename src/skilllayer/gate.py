@@ -227,7 +227,7 @@ def _ignored_code(root: Path) -> list[str]:
 
     Listed, not refused: generated modules and local settings are ordinary. Dependency and cache
     directories are left out."""
-    proc = _git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+    proc = _git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
     if proc is None or proc.returncode != 0:
         return []
     return sorted(p for p in proc.stdout.split("\0") if p.endswith(_CODE_SUFFIXES) and not _is_internal(p)

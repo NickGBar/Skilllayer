@@ -106,13 +106,13 @@ def test_untracked_skilllayer_state_is_still_ignored(repo):
 
 
 def test_ignored_code_in_the_checkout_is_named_in_the_receipt(repo):
-    _commit(repo, {".gitignore": "local.py\n.venv/\n*.log\n"})
-    for name in ("local.py", ".venv/lib.py", "run.log"):
-        (repo / name).parent.mkdir(exist_ok=True)
+    _commit(repo, {".gitignore": "local.py\nprivate/\n.venv/\nweb/node_modules/\n*.log\n"})
+    for name in ("local.py", "private/deep/conftest.py", ".venv/lib.py", "web/node_modules/a/index.js", "run.log"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text("VALUE = 2\n")
     receipt = g.run_gate(repo, base_ref="main", test_command=PYTEST)
     assert receipt["verdict"] == g.GATE_VERIFIED
-    assert receipt["limitations"] == ["ignored_code_files:1 (local.py)"]
+    assert receipt["limitations"] == ["ignored_code_files:2 (local.py, private/deep/conftest.py)"]
     assert "их скрывает .gitignore" in g.render_gate_report(receipt, lang="ru")
 
 
