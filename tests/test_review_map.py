@@ -1,5 +1,8 @@
+import os
 import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1354,3 +1357,20 @@ def test_star_exports_can_change_through_a_namespace_lookup(change, lookup, key,
     result = change({"api.py": "def f(x): return x", "helpers.py": helpers,
                      "app.py": "from api import f\nf(1)"}, {"api.py": "from helpers import *"})
     assert places(result) == ([("f", ["app.py:1"])] if reported else [])
+
+
+def test_warnings_about_the_users_python_stay_out_of_the_log(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                       check=True, capture_output=True)
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    (tmp_path / "pattern.py").write_text('PATTERN = "\\d+"\nif PATTERN is "x":\n    pass\n')
+    git("add", ".")
+    git("commit", "-qm", "a warning in the user's file")
+    run = subprocess.run([sys.executable, "-W", "always", "-m", "skilllayer", "review-packet", "--repo", str(tmp_path), "--base", "HEAD~1"],
+                         capture_output=True, text=True, check=True,
+                         env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")})
+    assert "pattern.py" in run.stdout
+    assert "SyntaxWarning" not in run.stderr

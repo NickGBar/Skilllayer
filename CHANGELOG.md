@@ -43,6 +43,11 @@ Fixes after an independent audit (2026-12-31). Some runs that used to be accepte
   - Rust: modules and items inside macros that only pass them through (`cfg_rt! { mod task; }`) are read as items.
 - "Parts that can be read separately": in Rust, a path that cannot be resolved to the end now counts as a possible link, so
   parts are no longer called independent because of it. This is rarer and more reliable than in 0.5.0.
+  In JavaScript and TypeScript, an import of build output (`../lib/S3.js`, `package/es/lib/Base`) counts as a possible link to
+  the source it is built from. In Rust, a name that comes through `use super::*` is followed to its module.
+- Large Rust projects are read: on 114 pull requests from 12 repositories the map answered "the project is too large" 84
+  times, now 10. The largest project it reads there takes about 20 seconds and 600 MB of memory.
+- Python's own warnings about the files being read (`<unknown>:13: SyntaxWarning`) no longer appear in the CI log.
 - A new link between Rust directories is not reported when the old code already named that module by its full path.
 
 ## 0.5.0 — 2026-12-26

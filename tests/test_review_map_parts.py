@@ -246,3 +246,53 @@ def test_a_module_used_through_its_package_joins_the_part(change, use):
     files = {"pkg/" + name: text for name, text in files.items()} | {
         "test_web.py": "import pkg.web\n", "test_socket.py": "import pkg.socket\n"}
     assert change({"pkg/__init__.py": ""}, files).parts is None
+
+
+def script(name, count):
+    return "".join(f"// {name} {i}\n" for i in range(count))
+
+
+@pytest.mark.parametrize("use, source, joined", [
+    ("import S3 from '../lib/S3.js'\n", "S3.tsx", True),
+    ("import S3 from '@shop/s3/es/lib/S3'\n", "lib/S3.ts", True),
+    ("import S3 from '@shop/s3/dist/esm/S3.js'\n", "S3.ts", True),
+    ("import S3 from '@shop/s3/lib/index.js'\n", "index.ts", True),
+    ("import S3 from 'other/lib/S3.js'\n", "S3.ts", False),
+    ("import S3 from '../lib/Other.js'\n", "S3.ts", False),
+])
+def test_an_import_of_build_output_joins_the_part_of_its_source(change, use, source, joined):
+    result = change({}, {
+        "packages/s3/package.json": '{"name": "@shop/s3"}',
+        f"packages/s3/src/{source}": script("source", 250) + "export default 1\n",
+        "packages/s3/src/helper.ts": f"import S3 from './{source.rsplit('.', 1)[0]}'\n",
+        "packages/s3/test/S3.test.ts": use + script("test", 5),
+        "apps/web/page.ts": "import '../../packages/s3/test/S3.test'\n" + script("page", 250)})
+    assert (result.parts is None) if joined else (len(result.parts.groups) == 2)
+
+
+def test_a_guessed_build_source_is_no_evidence(change):
+    base = {"package.json": '{"name": "shop"}', "src/pay.ts": "export function pay(a: number) {}\n",
+            "test/pay.test.ts": "import { pay } from '../lib/pay.js'\npay(1)\n"}
+    result = change(base, {"src/pay.ts": "export function settle(a: number) {}\n"})
+    assert not result.breaks and not result.lost
+
+
+@pytest.mark.parametrize("use, joined", [
+    ("use super::*;\nuse kernels::Depth;\n", True),
+    ("use super::*;\nfn check() { kernels::run(); }\n", True),
+    ("use crate::depth::*;\nfn check() { kernels::run(); }\n", True),
+    ("use super::*;\nmod nested { use super::*; fn check() { kernels::run(); } }\n", True),
+    ("use super::*;\nfn check() { other::run(); }\n", False),
+    ("fn check() { kernels::run(); }\n", False),  # not a name of this module
+])
+def test_a_rust_name_that_comes_through_a_glob_joins_the_parts(change, use, joined):
+    result = change({"Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+                     "src/lib.rs": "pub mod depth;\n",
+                     "src/depth/mod.rs": "pub(crate) mod kernels;\nmod tests;\n",
+                     "src/depth/kernels.rs": "", "src/depth/tests.rs": ""},
+                    {"src/depth/kernels.rs": "pub trait Depth {}\npub fn run() {}\n" + script("kernel", 250),
+                     "src/depth/tests.rs": use + script("check", 250),
+                     "src/depth/mod.rs": "pub(crate) mod kernels;\nmod tests;\n" + script("mod", 30)})
+    names = [[f.path for f in g] for g in result.parts.groups] if result.parts else []
+    together = not any("src/depth/kernels.rs" in g and "src/depth/tests.rs" not in g for g in names)
+    assert together is joined
