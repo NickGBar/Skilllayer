@@ -237,14 +237,22 @@ def test_github_examples_judge_only_the_pull_request(repo, tmp_path, monkeypatch
     if checkout == "head":
         git("checkout", "-q", "--detach", head)
     github = yaml.safe_load((_EXAMPLES / example).read_text())
-    step = next(s for s in github["jobs"]["gate"]["steps"] if "skilllayer gate" in s.get("run", ""))
+    step = next(s for s in github["jobs"]["gate"]["steps"] if "--base" in s.get("run", ""))
     script = step["run"].replace("${{ github.event.pull_request.user.login }}", "dev")
+    monkeypatch.setenv("BASE", stale)
+    monkeypatch.setenv("PR_HEAD", head)
+    if example == "github-actions.yml":
+        # Its later part needs root and another user (tests/test_github_isolation.py): run it up to the base.
+        choose_base, marker, _ = script.partition("\n# The gate and the code it judges")
+        assert marker
+        chosen = subprocess.run(["bash", "-e", "-c", choose_base.replace("command -v python", "true") + '\necho "$BASE"'],
+                                cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+        assert chosen == (git("rev-parse", "HEAD^1") if checkout == "merge" else stale)
+        return
     script = script.replace("skilllayer gate", f"{shlex.quote(sys.executable)} -m skilllayer gate")
     monkeypatch.setenv("PYTHONPATH", str(_EXAMPLES.parents[1] / "src"))
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
-    monkeypatch.setenv("BASE", stale)
-    monkeypatch.setenv("PR_HEAD", head)
     subprocess.run(["bash", "-e", "-c", script], cwd=repo, capture_output=True, text=True)
     receipt_path, = (repo / "gate-receipts").glob("*.json")
     text = receipt_path.read_text()

@@ -1,7 +1,21 @@
 # SkillLayer gate in GitHub Actions (.github/workflows/skilllayer-gate.yml): a pull request
 # passes only when the required checks were observed passing on what would be merged.
+#
+# The change's own code (its install, its tests) runs as the user nobody. The job's user may use sudo, so
+# code running as that user could read the receipt key and edit the gate that judges it. Therefore:
+#   - the gate and the copy of the code it judges belong to root and are read-only for the tests;
+#     tests write to temporary directories (pytest's tmp_path), not into the checkout;
+#   - the gate finds its programs only in /usr/bin and /bin: on GitHub's machines /opt and /usr/local/bin
+#     are writable for everyone.
+#
+# Written for GitHub-hosted Linux runners (ubuntu-22.04 and later). A pull request runs its OWN copy of this
+# file, so it can change it: protect .github/workflows with a required review (CODEOWNERS) or a required
+# workflow of the organization. For a pilot start with github-actions-warn.yml.
 name: skilllayer-gate
 on: pull_request
+
+permissions:
+  contents: read
 
 jobs:
   gate:
@@ -9,18 +23,50 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
           fetch-depth: 0  # the gate needs the base commit and the history in between
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install "git+https://github.com/NickGBar/Skilllayer.git" pytest
-      - run: |
+          python-version: "3.12"  # your project's Python; the gate uses the system's
+      - name: SkillLayer gate
+        # One step on purpose: a later step would look up its shell in directories the project's code can write to.
+        run: |
+          project_python=$(command -v python)
+          export PATH=/usr/bin:/bin
           # GitHub checks out a merge commit. Its first parent is the target branch it was built from;
           # the event's base.sha can be older, and then other people's merged changes would count as this PR's.
           if [ "$(git rev-parse -q --verify 'HEAD^2')" = "$PR_HEAD" ]; then BASE=$(git rev-parse 'HEAD^1'); fi
-          skilllayer gate --base "$BASE" \
+
+          # The gate and the code it judges: root's, nobody else can write.
+          gate=$(sudo mktemp -d /var/lib/skilllayer.XXXXXX)
+          code="$gate/source/${GITHUB_REPOSITORY##*/}"
+          sudo chmod 755 "$gate"
+          sudo mkdir "$gate/source"
+          sudo cp -r "$GITHUB_WORKSPACE" "$code"
+          sudo chmod -R go-w "$code"
+          sudo /usr/bin/python3 -m venv "$gate/venv"
+          sudo "$gate/venv/bin/pip" install --quiet "git+https://github.com/NickGBar/Skilllayer.git"
+
+          # The project's code: always as nobody, without the key, in its own directory.
+          project=$(sudo mktemp -d /var/lib/skilllayer-project.XXXXXX)
+          sudo chown nobody:nogroup "$project"
+          as_nobody="/usr/bin/setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs"
+          as_nobody="$as_nobody /usr/bin/env HOME=$project PATH=$project/venv/bin:/usr/bin:/bin"
+          cd "$code"
+          sudo $as_nobody "$project_python" -m venv "$project/venv"
+          # Replace with your project's install, for example: ... install --quiet -r requirements.txt pytest
+          sudo $as_nobody "$project/venv/bin/pip" install --quiet pytest
+          test_command="$project/venv/bin/python -m pytest -q -p no:cacheprovider"
+
+          result=0
+          sudo --preserve-env=SKILLLAYER_RECEIPT_KEY,SKILLLAYER_RECEIPT_KEY_ID,SKILLLAYER_LANG \
+            /usr/bin/env PATH=/usr/bin:/bin "$gate/venv/bin/skilllayer" gate --base "$BASE" \
             --author "${{ github.event.pull_request.user.login }}" \
-            --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
+            --test-command "$as_nobody $test_command" \
+            --receipt-dir "$gate/receipts" --event-log "$gate/receipts/events.jsonl" || result=$?
+          cp -r "$gate/receipts" "$RUNNER_TEMP/gate-receipts"
+          exit $result
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -29,4 +75,4 @@ jobs:
         if: always()
         with:
           name: gate-receipts
-          path: gate-receipts/
+          path: ${{ runner.temp }}/gate-receipts/
