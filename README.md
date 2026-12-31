@@ -72,9 +72,9 @@ the change's own code as another user, away from that key: see [Receipts](docs/G
 ## Evidence
 
 - **Receipt** per run: base, head, commits, changed paths, every check with its command, exit
-  code and output hash, the verdict. Sealed with a SHA-256 digest and an HMAC; the gate takes the
-  key out of the environment before it runs any project code, so the code under judgement cannot
-  sign for itself. `skilllayer gate --verify-receipt FILE` re-checks one.
+  code and output hash, the verdict. Sealed with a SHA-256 digest and an HMAC. In the blocking CI
+  examples the project's code runs as another user and cannot read the key, so it cannot sign for
+  itself. `skilllayer gate --verify-receipt FILE` re-checks one.
 - **Event log** (`--event-log`): one JSON line per run for your SIEM, with the receipt's digest.
 - Receipts never contain a matched secret, credentials from a remote URL or e-mail addresses.
 
@@ -86,8 +86,10 @@ the change's own code as another user, away from that key: see [Receipts](docs/G
   change to it becomes the next base.
 - **The key protects receipts from the code under judgement, not from CI administrators.** When
   that matters, keep the event-log digests where they cannot edit them.
-- **The gate runs the change's code** (tests, checks) with the CI job's permissions. It does not
-  sandbox it.
+- **The gate runs the change's code** (tests, checks) with the permissions you start it with. The
+  blocking CI examples run it as the user `nobody`; that is not a full sandbox, and the network stays open.
+- **The gate believes what the test command reports.** A test that prints a false success is not
+  caught by the run itself; the test integrity check looks for weakened tests separately.
 - **It does not look for vulnerabilities.** Scanners do; run them as required checks through
   `--check`, and their result lands in the receipt.
 - **Test integrity** reads pytest/unittest and Jest/Vitest tests structurally, plus CI and test
