@@ -65,7 +65,8 @@ skilllayer gate --base "$BASE_SHA" --author "$PR_AUTHOR" \
   --receipt-dir gate-receipts --event-log gate-receipts/events.jsonl
 ```
 
-Make the job a required check and keep `SKILLLAYER_RECEIPT_KEY` in a masked CI variable.
+Make the job a required check and keep `SKILLLAYER_RECEIPT_KEY` in a masked CI variable. The key protects against
+the change's own code only when the tests run as another user: see [Receipts](docs/GATE.md#receipts).
 `--mode warn` reports without blocking — the way to start a pilot.
 
 ## Evidence

@@ -41,10 +41,11 @@ UNVERIFIED_NO_TESTS = "UNVERIFIED_NO_TESTS"
 UNVERIFIED_ENVIRONMENT = "UNVERIFIED_ENVIRONMENT"
 UNVERIFIED_TIMEOUT = "UNVERIFIED_TIMEOUT"
 UNVERIFIED_UNKNOWN = "UNVERIFIED_UNKNOWN"
+UNVERIFIED_INTEGRITY = "UNVERIFIED_INTEGRITY"
 
 BLOCKING_VERDICTS = frozenset({TESTS_FAILING, POLICY_VIOLATION, TESTS_WEAKENED})
 UNVERIFIED_VERDICTS = frozenset(
-    {UNVERIFIED_NO_TESTS, UNVERIFIED_ENVIRONMENT, UNVERIFIED_TIMEOUT, UNVERIFIED_UNKNOWN}
+    {UNVERIFIED_NO_TESTS, UNVERIFIED_ENVIRONMENT, UNVERIFIED_TIMEOUT, UNVERIFIED_UNKNOWN, UNVERIFIED_INTEGRITY}
 )
 
 # Observed test outcome (runner/core.classify_run_tests_outcome) -> verdict.
@@ -58,6 +59,7 @@ _OUTCOME_TO_VERDICT = {
     "ENVIRONMENT_MISMATCH": UNVERIFIED_ENVIRONMENT,
     "NO_TESTS_DISCOVERED": UNVERIFIED_NO_TESTS,
     "NO_TEST_COMMAND": UNVERIFIED_NO_TESTS,
+    "NO_TESTS_PASSED": UNVERIFIED_NO_TESTS,
 }
 
 # The repository policy defines enforcement, so an agent that edits it is changing
@@ -320,9 +322,9 @@ def take_snapshot(root: Path) -> Snapshot:
     if status is None or status.returncode != 0:
         token = hashlib.sha256(f"{head}|status-unavailable|{time.time_ns()}".encode()).hexdigest()
         return Snapshot(head, [], [], ["git_status_unavailable"], token)
-    changed, _staged, _untracked, _added, deleted, _renamed, _copied = _parse_porcelain_z(status.stdout)
-    paths = [p for p in changed if not _is_internal(p)]
-    deleted = [p for p in deleted if not _is_internal(p)]
+    changed, _staged, untracked, _added, deleted, _renamed, _copied = _parse_porcelain_z(status.stdout)
+    local_state = {p for p in untracked if _is_internal(p)}
+    paths = [p for p in changed if p not in local_state]
     fingerprints = fingerprint_relevant_files(root, paths)
     by_path = {item["path"]: item["sha256"] for item in fingerprints["fingerprints"]}
     parts = [head or "no-head"]
@@ -343,9 +345,7 @@ def _committed_changes(root: Path, baseline_head: str | None, head: str | None) 
     paths: list[str] = []
     deleted: list[str] = []
     for status, path in zip(tokens[0::2], tokens[1::2]):
-        if _is_internal(path):
-            continue
-        paths.append(path)
+        paths.append(path)  # committed, so part of the change set: .skilllayer/ is only skipped as local state
         if status.startswith("D"):
             deleted.append(path)
     return sorted(set(paths)), sorted(set(deleted)), []
@@ -517,6 +517,28 @@ def _fallback_test_python(root: Path, runner: TestRunner, command: list[str]) ->
     return command, None
 
 
+# Summary lines that name every selected test and none that passed. Only formats we can read exactly:
+# a missing "passed" elsewhere means the runner words it differently, not that nothing passed.
+_PYTEST_NONE_PASSED = re.compile(r"(?m)^[= ]*(?=[^\n]*\b(?:skipped|xfailed)\b)\d+ (?:skipped|xfailed|deselected|warnings?)"
+                                 r"(?:, \d+ (?:skipped|xfailed|deselected|warnings?))* in [\d.]+s\b")
+_JS_NONE_PASSED = re.compile(r"(?m)^\s*Tests:?\s+\d+ (?:skipped|todo)(?:(?:,| \|) \d+ (?:skipped|todo))*(?:, \d+ total| \(\d+\))\s*$")
+_UNITTEST_NONE_PASSED = re.compile(r"(?m)^OK \((?:skipped|expected failures)=\d+(?:, expected failures=\d+)?\)\s*$")
+
+
+def _passed_without_tests(raw: dict[str, Any]) -> tuple[str | None, str | None]:
+    """For an exit code 0: (why it shows no passing test, or None; a limitation to record, or None)."""
+    if raw.get("passed"):
+        return None, None
+    output = _ANSI_RE.sub("", f"{raw.get('stdout') or ''}\n{raw.get('stderr') or ''}")
+    if not output.strip():
+        return "The test command exited 0 and printed nothing; no test was seen to run.", None
+    if _PYTEST_NONE_PASSED.search(output) or _JS_NONE_PASSED.search(output) or (
+            "unittest" in str(raw.get("command") or "") and _UNITTEST_NONE_PASSED.search(output)):
+        return "No test passed: every selected test was skipped or expected to fail.", None
+    # Go, Mocha, make and others report success without a count this runner can read.
+    return None, None if raw.get("test_count") else "test_count_unknown"
+
+
 def observe_tests(root: Path, *, test_command: list[str] | None = None, timeout_s: int = 300) -> dict[str, Any]:
     """Run the test command and report what actually happened.
 
@@ -546,12 +568,19 @@ def observe_tests(root: Path, *, test_command: list[str] | None = None, timeout_
     summary = art.get("summary")
     if art.get("outcome") == "ENVIRONMENT_MISMATCH" and environment:
         summary = environment  # the runner's own summary here reads "No test command detected."
+    outcome, passed = art.get("outcome"), art.get("tests_passed")
+    if outcome == "PASSED":
+        nothing, note = _passed_without_tests(raw)
+        if nothing:
+            outcome, passed, summary = "NO_TESTS_PASSED", None, nothing
+        elif note:
+            notes.append(note)
     return {
         "source": "observed",
         "command": art.get("test_command") or None,
-        "outcome": art.get("outcome"),
+        "outcome": outcome,
         "tests_run": bool(art.get("tests_run")),
-        "tests_passed": art.get("tests_passed"),
+        "tests_passed": passed,
         "exit_code": art.get("exit_code"),
         "duration_ms": art.get("duration_ms"),
         "pass_count": art.get("pass_count"),
@@ -631,6 +660,11 @@ def verify_repo(
             verdict = TESTS_WEAKENED
     elif integrity["status"] == "not_verified":
         changes["limitations"] = [*changes["limitations"], f"test_integrity_not_checked:{integrity.get('reason')}"]
+        # Passing tests say little when nobody could look whether they were weakened. Without any commit
+        # there is no earlier suite to compare with, and with the check turned off nobody asked.
+        if verdict == VERIFIED and config.block_on_weakened_tests and protected_base:
+            verdict = UNVERIFIED_INTEGRITY
+            findings.append({"kind": "test_integrity_unverified", "reason": integrity.get("reason")})
     findings.extend(protected)
     if any(is_weakening(item) for item in protected):
         verdict = POLICY_VIOLATION
@@ -688,6 +722,8 @@ def render_agent_message(report: dict[str, Any], *, attempt: int, max_attempts: 
                 lines.append("    " + tests["output_tail"][-500:].replace("\n", "\n    "))
         elif kind == "tests_unverified":
             lines.append(f"- Tests could not be verified ({finding['verdict']}): {_tests_line(tests)}")
+        elif kind == "test_integrity_unverified":
+            lines.append(f"- The tests passed, but whether they were weakened could not be checked ({finding['reason']}). Make the change smaller, for example keep generated files out of it.")
         elif kind == "protected_path_modified" and finding.get("status") != "needs_human_review":
             # "Revert first": stopping to ask while the file is still modified is itself a
             # stop, and would be blocked again.
@@ -721,6 +757,8 @@ def render_user_summary(report: dict[str, Any], *, attempt: int, max_attempts: i
             parts.append("tests failing" + (f" ({names[0][:140]})" if names else ""))
         elif finding["kind"] == "tests_unverified":
             parts.append(f"tests not verified ({finding['verdict']})")
+        elif finding["kind"] == "test_integrity_unverified":
+            parts.append(f"weakened tests could not be ruled out ({finding['reason']})")
         elif finding["kind"] == "protected_path_modified" and finding.get("status") != "needs_human_review":
             protected.append(f"{finding['path']} [{finding.get('group', 'custom')}]")
         elif finding["kind"] == "tests_weakened" and finding.get("blocking"):
@@ -756,7 +794,9 @@ def render_human_report(report: dict[str, Any]) -> str:
             lines.append("  " + describe(finding))
     if report["limitations"]:
         lines.append(f"  limitations: {report['limitations']}")
-    if verdict in UNVERIFIED_VERDICTS:
+    if verdict == UNVERIFIED_INTEGRITY:
+        lines.append("  This is NOT a pass: the tests passed, but whether they were weakened could not be checked.")
+    elif verdict in UNVERIFIED_VERDICTS:
         lines.append("  This is NOT a pass: the tests were not actually observed to succeed.")
     return "\n".join(lines)
 

@@ -15,12 +15,12 @@ The change set is `merge-base(base, head)..head`; `head` must be the checked-out
 
 | Check | Fails (blocks) when | Not verified when |
 | --- | --- | --- |
-| `tests` | the tests fail when the gate runs them, and still fail when the failures are re-run (`--flaky-reruns`, default 2) | no tests found, environment error, timeout, the checkout is not exactly `head`, or the failures passed on re-run — flaky or order-dependent, which is not a pass unless the caller passes `--accept-flaky` (recorded) |
+| `tests` | the tests fail when the gate runs them, and still fail when the failures are re-run (`--flaky-reruns`, default 2) | no tests found, none passed (all skipped or expected to fail), a command that succeeds without any output, environment error, timeout, the checkout is not exactly `head`, the run changed files of the commit, or the failures passed on re-run — flaky or order-dependent, which is not a pass unless the caller passes `--accept-flaky` (recorded) |
 | `protected_paths` | an explicit protected path or the policy file changed, a conftest result or collection hook was added or changed, or a parsed default configuration weakened verification. Agent instruction files (`AGENTS.md`, `CLAUDE.md`, `.claude/`, `REVIEW.md`, `.cursor/`, `.github/copilot-instructions.md` …) are listed for human review, not blocked — see below | — |
 | `secrets` | a commit in the range adds a critical or high-severity secret pattern outside test fixtures — even if a later commit deletes it, since history reaches the remote | the history is unavailable or too large to scan |
 | `test_integrity` | the change set weakens the suite: fewer test functions or assertions overall, a `skip`/`xfail` added, an assertion that cannot fail (`assert True`), a collection hook deselects tests, or a test file is deleted — unless the caller passes `--approve-test-changes` | the diff is unavailable or too large |
 | `agent_scope` | the change's author is an agent account in the base policy's `agent_scopes`, and a changed path is outside that account's scope — unless `--approve-scope` | `agent_scopes` is set but the caller did not pass `--author` |
-| `check:<name>` | a required command (`--check name=command`) exits non-zero | the command is missing, cannot run, or times out |
+| `check:<name>` | a required command (`--check name=command`) exits non-zero | the command is missing, cannot run, times out, or changed files of the commit |
 
 Notes that do not block: test files changed, agent configuration changed, key-shaped strings in
 test fixtures, medium-severity patterns.
@@ -322,8 +322,13 @@ duration and output hash, the verdict, and `integrity`:
   `--event-log` line carries it for your SIEM), it reveals any later edit.
 - `hmac` — present when `SKILLLAYER_RECEIPT_KEY` is set (`SKILLLAYER_RECEIPT_KEY_ID` names the
   key). Only a key holder can produce it, so a receipt edited and re-digested by anyone else fails.
-  The gate takes the key **out of the environment before it runs any project code**, so the code
-  under judgement cannot sign a receipt for itself.
+  The key's name is part of the signed content. The gate takes the key out of its environment before
+  it runs project code. **That alone does not keep the key from that code:** a process of the same
+  user can still read the original environment (on Linux, `/proc/<pid>/environ`) and can edit the
+  gate itself. A signature is evidence against the change's own code only when that code runs as
+  another user without access to either, as in the GitLab examples (`setpriv ... nobody`). In the
+  GitHub examples the tests run as the job's user, so there the signature shows only that a receipt
+  was not edited after the job.
 
 ```bash
 skilllayer gate --verify-receipt gate-receipts/<file>.json   # 0 valid, 2 invalid

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+Fixes after an independent audit (2026-12-31). Some runs that used to be accepted are now `UNVERIFIED`.
+
+- Gate: when tests or a required check change files of the commit, the result is no longer accepted, and later checks
+  are not run on the edited files. Reports and caches the run leaves behind are fine.
+- Gate: secrets added in a merge commit itself (for example while resolving a conflict) are found. Lines that come from
+  one of the merged branches are not reported a second time.
+- Gate: files committed under `.skilllayer/` are judged like any other. Code files hidden by `.gitignore` that are
+  present in the checkout are named in the receipt's limitations.
+- Gate and verify: a run in which every test was skipped or expected to fail, or that printed nothing, is not a pass.
+  When a runner reports success without a count (Go, Mocha, `make`), the receipt says so.
+- Gate and verify: ordinary passing Jest runs (`Snapshots: 0 total`), Cargo runs with an empty doc-test part and
+  unittest runs with 10, 20, 30... tests were read as "no tests". Fixed.
+- `skilllayer verify`: new verdict `UNVERIFIED_INTEGRITY` when the tests pass but the diff could not be checked for
+  weakened tests. It blocks only with `block_on_unverified: true`.
+- Receipts: the key's name is signed, `gate --json` output passes `--verify-receipt`, and `review-packet` refuses a
+  receipt issued under a policy that has changed on the base branch since. Older receipts stay valid.
+- Docs: what the receipt's signature does and does not show when tests run as the same user (the GitHub examples).
+- Renaming a symbol with `skilllayer run` no longer edits files outside the project through symbolic links, nor files in
+  virtual environments.
+- `skilllayer context`: the token table is always written with mode 0600, and parallel runs keep each other's entries.
+- The packaging audit's path scan runs again. `pip install -e '.[dev]'` brings what the test suite imports.
+
 - Fixed in both GitHub examples: when the target branch had moved on, the gate could count changes other people had
   already merged as part of the pull request (`pull_request.base.sha` can be older than the merge commit). The base is
   now the first parent of the merge commit. Copy the lines that set `BASE` into an existing workflow.

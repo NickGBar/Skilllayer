@@ -140,7 +140,7 @@ def _iter_changes(diff: str):
                 source = line[4:].strip().strip('"')
                 current = source[2:] if source.startswith("a/") else None
             continue
-        if current is None or _is_internal(current):
+        if current is None:
             continue
         if line.startswith("+"):
             yield current, "+", new_no, line[1:]
@@ -306,8 +306,7 @@ def _source_changes(root: Path, base: str, head: str | None):
     if proc is None or proc.returncode:
         return None
     fields = proc.stdout.split("\0")
-    changes = {path: status for status, path in zip(fields[::2], fields[1::2])
-               if not _is_internal(path)}
+    changes = {path: status for status, path in zip(fields[::2], fields[1::2])}
     if head is None:
         untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
         if untracked is None or untracked.returncode:

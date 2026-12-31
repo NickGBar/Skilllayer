@@ -101,6 +101,8 @@ _AI_NAME_RE = re.compile(
 )
 _EMAIL_SUFFIX_RE = re.compile(r"\s*<[^<>]*>\s*$")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+# A merge commit's hunk against all its parents: one "-" range per parent, then the result.
+_MERGE_HUNK_RE = re.compile(r"^(@{3,}) (?:-\d+(?:,\d+)? )+\+(\d+)(?:,\d+)? @{3,}")
 _URL_USERINFO_RE = re.compile(r"(://)[^/@\s]+@")
 
 
@@ -195,13 +197,41 @@ def tree_problems(root: Path, head_sha: str, *, receipt_dir: Path | None = None)
         return [*problems, "git_status_unavailable"]
     for entry in (e for e in status.stdout.split("\0") if e):
         code, path = entry[:2], entry[3:]
-        if _is_internal(path):
-            continue
-        if code == "??" and _untracked_is_cache(path, receipt_dir, root):
+        # Only untracked local state is ours to ignore: a tracked file is part of the commit, whatever its name.
+        if code == "??" and (_is_internal(path) or _untracked_is_cache(path, receipt_dir, root)):
             continue
         problems.append("uncommitted_changes")
         break
     return problems
+
+
+def _changed_while_checking(root: Path, head_sha: str) -> list[str]:
+    """Tracked files that no longer match the commit after project code ran ([] when all do).
+
+    The checkout was clean before, so the run changed them: its result is about other content.
+    New untracked files are not counted, test runs leave reports and caches. This sees what is left
+    afterwards; a file changed and restored during the run is not noticed."""
+    if current_head(root) != head_sha:
+        return ["HEAD"]
+    status = _git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no")
+    if status is None or status.returncode != 0:
+        return ["git status"]
+    return [entry[3:] for entry in status.stdout.split("\0") if entry]
+
+
+_CODE_SUFFIXES = (".py", ".pyi", ".pth", ".so", ".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".sh")
+
+
+def _ignored_code(root: Path) -> list[str]:
+    """Code files Git ignores: in the checkout, able to affect the tests, and not in the commit.
+
+    Listed, not refused: generated modules and local settings are ordinary. Dependency and cache
+    directories are left out."""
+    proc = _git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+    if proc is None or proc.returncode != 0:
+        return []
+    return sorted(p for p in proc.stdout.split("\0") if p.endswith(_CODE_SUFFIXES) and not _is_internal(p)
+                  and not any(part in _CACHE_DIRS for part in p.split("/")))
 
 
 # --------------------------------------------------------------------------- checks
@@ -269,10 +299,11 @@ def check_agent_scope(
 def check_added_secrets(root: Path, base: str, head: str) -> dict[str, Any]:
     """Scan every line each commit in ``base..head`` adds — commit by commit, not the net diff:
     a key added in one commit and deleted in the next still reaches the remote in history.
+    For a merge commit, only the lines that are in none of its parents count as added by it.
     Findings name the commit, file, line and pattern only — the matched text never reaches
     a receipt, a log or the console."""
     proc = _git(
-        root, "-c", "core.quotepath=false", "log", "-p", "-U0", "--no-color", "--no-renames", "--no-ext-diff",
+        root, "-c", "core.quotepath=false", "log", "-p", "-c", "-U0", "--no-color", "--no-renames", "--no-ext-diff",
         "--format=%x1fcommit %H", f"{base}..{head}", timeout=120, errors="replace",
     )
     if proc is None or proc.returncode != 0:
@@ -284,6 +315,7 @@ def check_added_secrets(root: Path, base: str, head: str) -> dict[str, Any]:
     commit = ""
     current: str | None = None
     in_header = False
+    parents = 1
     line_no = 0
     added = 0
     binary = 0
@@ -291,12 +323,16 @@ def check_added_secrets(root: Path, base: str, head: str) -> dict[str, Any]:
         if line.startswith("\x1fcommit "):
             commit, current, in_header = line.split(" ", 1)[1].strip()[:12], None, False
             continue
-        if line.startswith("diff --git "):
+        if line.startswith(("diff --git ", "diff --combined ", "diff --cc ")):
             current, in_header = None, True
             continue
         hunk = _HUNK_RE.match(line)
         if hunk:
-            line_no, in_header = int(hunk.group(1)), False
+            parents, line_no, in_header = 1, int(hunk.group(1)), False
+            continue
+        hunk = _MERGE_HUNK_RE.match(line)
+        if hunk:
+            parents, line_no, in_header = len(hunk.group(1)) - 1, int(hunk.group(2)), False
             continue
         if in_header:
             # "+++ " is a file header only here: an added line "++ x" also reads "+++ x".
@@ -306,10 +342,15 @@ def check_added_secrets(root: Path, base: str, head: str) -> dict[str, Any]:
             elif line.startswith("Binary files "):
                 binary += 1
             continue
-        if current is None or not line.startswith("+") or _is_internal(current):
+        if current is None:
+            continue
+        signs = line[:parents]  # one column per parent: "+" where that parent does not have the line
+        if signs != "+" * parents:
+            if parents > 1 and "-" not in signs and not line.startswith("\\"):
+                line_no += 1  # in the merge result, but taken from a parent
             continue
         added += 1
-        content = line[1:]
+        content = line[parents:]
         for pattern in _SECRET_PATTERNS:
             if not pattern["pattern"].search(content):
                 continue
@@ -534,14 +575,30 @@ def run_gate(
             approved=approve_test_changes, unavailable_reason=",".join(problems) if run_outcomes else None,
             removed_with_feature=removed_with_feature, case_moves=case_moves,
         ))
-    if problems:
-        # Running tests here would test a different tree than the one that lands.
-        reason = ",".join(problems)
-        results.append({"name": "tests", "status": NOT_VERIFIED, "reason": reason})
-        results += [{"name": f"check:{name}", "command": _safe_line(cmd, 300), "status": NOT_VERIFIED, "reason": reason} for name, cmd in (checks or [])]
-    else:
-        results.append(check_tests(root, test_command=test_command, timeout_s=timeout_s, flaky_reruns=flaky_reruns, accept_flaky=accept_flaky))
-        results += [run_required_check(root, name, cmd, timeout_s=timeout_s) for name, cmd in (checks or [])]
+    # Running project code on another tree than the one that lands would prove nothing about it: neither
+    # when the checkout differs to begin with, nor after an earlier command changed it.
+    reason = ",".join(problems)
+    if not problems:
+        ignored = _ignored_code(root)
+        if ignored:
+            limitations.append(f"ignored_code_files:{len(ignored)} ({', '.join(_safe_line(p, 100) or '?' for p in ignored[:3])})")
+    runs = [("tests", None), *((f"check:{name}", cmd) for name, cmd in (checks or []))]
+    for name, cmd in runs:
+        if reason:
+            results.append({"name": name, **({} if cmd is None else {"command": _safe_line(cmd, 300)}),
+                            "status": NOT_VERIFIED, "reason": reason})
+            continue
+        if cmd is None:
+            result = check_tests(root, test_command=test_command, timeout_s=timeout_s, flaky_reruns=flaky_reruns, accept_flaky=accept_flaky)
+        else:
+            result = run_required_check(root, name.removeprefix("check:"), cmd, timeout_s=timeout_s)
+        changed = _changed_while_checking(root, head_sha)
+        if changed:
+            reason = "tracked_files_changed_during_checks"
+            result["changed_files"] = [_safe_line(p, 200) or "(path withheld)" for p in changed[:10]]
+            if result["status"] == PASSED:
+                result.update(status=NOT_VERIFIED, reason=reason)
+        results.append(result)
     for result in results:
         limitations += result.pop("limitations", []) or []
 
@@ -571,11 +628,17 @@ def _canonical(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+# Not covered by the digest: the seal itself, and where the CLI's --json output says the file went.
+_UNSEALED = frozenset({"integrity", "receipt_path"})
+
+
 def seal_receipt(receipt: dict[str, Any], *, key: bytes | None = None, key_id: str | None = None) -> dict[str, Any]:
     """Add ``integrity``: a SHA-256 digest of the canonical receipt, plus an HMAC when a key
     is given. The digest alone fingerprints the receipt (store it elsewhere, e.g. in the SIEM
     event, to detect later edits); the HMAC makes it tamper-evident for anyone without the key."""
-    body = {k: v for k, v in receipt.items() if k != "integrity"}
+    body = {k: v for k, v in receipt.items() if k not in _UNSEALED}
+    if key:
+        body["signing_key_id"] = key_id or "default"  # inside the signed body, so it cannot be relabelled
     canonical = _canonical(body)
     integrity: dict[str, Any] = {"digest": "sha256:" + hashlib.sha256(canonical).hexdigest()}
     if key:
@@ -592,12 +655,14 @@ def check_receipt(receipt: dict[str, Any], *, key: bytes | None = None) -> dict[
     integrity = receipt.get("integrity")
     if not isinstance(integrity, dict) or not isinstance(integrity.get("digest"), str):
         return {"valid": False, "reason": "no_integrity_block"}
-    body = {k: v for k, v in receipt.items() if k != "integrity"}
+    body = {k: v for k, v in receipt.items() if k not in _UNSEALED}
     canonical = _canonical(body)
     digest_ok = hmac.compare_digest(integrity["digest"], "sha256:" + hashlib.sha256(canonical).hexdigest())
     if not digest_ok:
         return {"valid": False, "reason": "digest_mismatch"}
     signature = integrity.get("hmac")
+    if "signing_key_id" in body and isinstance(signature, dict) and signature.get("key_id") != body["signing_key_id"]:
+        return {"valid": False, "reason": "key_id_mismatch"}
     if key is None:
         return {"valid": True, "reason": "digest_ok_signature_not_checked" if signature else "digest_ok_unsigned", "signed": bool(signature)}
     if not isinstance(signature, dict) or not isinstance(signature.get("value"), str):
@@ -663,6 +728,8 @@ def _check_line(result: dict[str, Any]) -> str:
             how = "accepted by the caller" if result.get("flaky_accepted_by_caller") else "flaky or order-dependent, not a pass"
             lines.append(f"      failed, then passed on re-run — {how}: {', '.join(result['flaky_tests'][:5])}")
             return "\n".join(lines)
+        if result.get("changed_files"):
+            lines.append(f"      the run changed files of the commit: {', '.join(result['changed_files'][:5])}")
         lines += [f"      {failed}" for failed in (result.get("failed_tests") or [])[:10]]
         return "\n".join(lines)
     if name == "protected_paths":
@@ -796,6 +863,7 @@ _VERDICT_RU = {
 _REASONS_RU = {
     "head_not_checked_out": "проверяемый коммит не выгружен",
     "uncommitted_changes": "в рабочей копии есть незакоммиченные изменения",
+    "tracked_files_changed_during_checks": "запуск изменил файлы из коммита, результат относится к другому коду",
     "git_status_unavailable": "не удалось выполнить git status",
     "policy_invalid_at_base": "политику в базовом коммите не удалось прочитать",
     "history_unavailable": "история коммитов недоступна",
@@ -848,6 +916,7 @@ _RECEIPT_REASONS_RU = {
     "digest_ok_signature_not_checked": "отпечаток совпадает, подпись не проверялась: ключ не задан",
     "digest_mismatch": "отпечаток не совпадает — квитанцию изменили после выдачи",
     "signature_mismatch": "подпись не совпадает — квитанцию изменил тот, у кого нет ключа",
+    "key_id_mismatch": "имя ключа изменено после выдачи",
     "unsigned_receipt": "квитанция не подписана, хотя ключ задан",
     "no_integrity_block": "в квитанции нет блока целостности",
 }
@@ -871,6 +940,8 @@ _LIMITATIONS_RU = {
     "binary_files_not_scanned": "бинарных файлов не проверено на секреты",
     "commit_list_truncated": "список коммитов обрезан до",
     "test_python_fallback": "тесты запущены интерпретатором",
+    "test_count_unknown": "число тестов неизвестно, учтён только код завершения",
+    "ignored_code_files": "файлы с кодом вне коммита (их скрывает .gitignore)",
     "policy_ignored": "политика не прочитана",
     "commit_list_unavailable": "список коммитов недоступен",
     "committed_changes_unavailable": "список изменённых файлов недоступен",
@@ -909,6 +980,8 @@ def _check_line_ru(result: dict[str, Any]) -> str:
             how = "нестабильность принята" if result.get("flaky_accepted_by_caller") else "нестабильны или зависят от порядка — это не «прошло»"
             lines.append(f"      упали, затем прошли при перезапуске — {how}: {', '.join(result['flaky_tests'][:5])}")
             return "\n".join(lines)
+        if result.get("changed_files"):
+            lines.append(f"      запуск изменил файлы из коммита: {', '.join(result['changed_files'][:5])}")
         lines += [f"      {failed}" for failed in (result.get("failed_tests") or [])[:10]]
         return "\n".join(lines)
     if name == "protected_paths":
