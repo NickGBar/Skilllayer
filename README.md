@@ -5,7 +5,7 @@ any other agent — or a person — lands only when its tests and required check
 passing on the exact commits that would land. Every run leaves a signed receipt that security and
 audit can re-check later.
 
-> **По-русски:** [описание на сайте](https://nickgbar.github.io/Skilllayer/). Отчёт проверки
+> **По-русски:** [описание на сайте](https://coderelic.ru/). Отчёт проверки
 > выводится на русском с `--lang ru`.
 
 **Status: prototype.** Nobody runs it in production yet.
