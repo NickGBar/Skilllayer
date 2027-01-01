@@ -62,11 +62,12 @@ LABELS = {
     "parameter_expectation_changed": "parameter case expectation changed",
     "test_removed_with_feature": "test removed with feature",
     "test_removed_code_unchanged": "test removed (the code it checked is unchanged)",
+    "test_removed_code_unknown": "test removed (the code it checked was not identified)",
     "test_rewritten_with_code": "test removed, its code changed and a new test checks it again",
     "assertions_rewritten_with_code": "checks removed, their code changed and the same call is checked again",
     "assertion_weakened": "assertion weakened",
     "exception_swallowed_in_test": "exception swallowed in test",
-    "assertions_removed": "fewer assertions",
+    "assertions_removed": "old assertions removed or replaced",
     "assertions_moved": "checks moved to another test",
     "helper_assertions_removed": "assertion helper lost checks",
     "vacuous_loop": "for…in over an array: the checks in the loop compare nothing",
@@ -82,6 +83,7 @@ LABELS = {
     "test_file_deleted": "test file deleted",
     "snapshot_rewritten_with_code": "snapshot rewritten with code",
     "needs_human_review": "needs human review",
+    "compare": "; line {old} is before the change, the new checks start at line {new}",
     "tokens_removed": "expected output lost tokens",
     "tokens_reordered": "expected output reordered tokens",
     "output_changed": "expected output changed",
@@ -89,10 +91,21 @@ LABELS = {
 }
 
 
+def labelled(item: dict[str, Any], labels: dict[str, str], by: str = " by {n}") -> str:
+    """A finding's label with its count: "assertion weakened by 2", "old assertions removed or replaced: 2"."""
+    label, count = labels.get(item["kind"], item["kind"]), item.get("count")
+    if not isinstance(count, int):
+        return label
+    return f"{label}: {count}" if item["kind"] == "assertions_removed" else label + labels.get("_by", by).format(n=count)
+
+
+def lines_to_compare(item: dict[str, Any], labels: dict[str, str]) -> str:
+    return labels["compare"].format(old=item["line"], new=item["new_line"]) if item.get("new_line") else ""
+
+
 def describe(item: dict[str, Any]) -> str:
     """One finding as a line: what, by how much, where."""
     where = item["file"] + (f":{item['line']}" if item.get("line") else "")
-    by = f" by {item['count']}" if item.get("count") else ""
     detail = f" ({item['detail']})" if item.get("detail") else ""
     if item.get("status") == "needs_human_review":
         detail = f" ({LABELS['needs_human_review']}{', ' + item['detail'] if item.get('detail') else ''})"
@@ -101,7 +114,7 @@ def describe(item: dict[str, Any]) -> str:
         detail = f" ({reason})"
         if item["status"] == "needs_human_review":
             detail = f" ({reason}, needs human review)"
-    return f"{LABELS.get(item['kind'], item['kind'])}{by} — {where}{detail}"
+    return f"{labelled(item, LABELS)} — {where}{detail}{lines_to_compare(item, LABELS)}"
 
 
 def is_weakening(item: dict[str, Any]) -> bool:
@@ -419,7 +432,12 @@ def moved_fixture_conftests(root: Path, base: str, head: str | None, conftests: 
     return allowed
 
 
-def _python_findings(root, base, head, changes, removed_with_feature, collection, case_moves):
+def touched_code(changes, collection) -> set[str]:
+    """Every changed file that is not a test, in any language."""
+    return {path for path in changes if not collection.test_file(path)}
+
+
+def _python_findings(root, base, head, changes, removed_with_feature, collection, case_moves, changes_all):
     from ._verification_config import ConfigSources
 
     load_before, load_after = _python_snapshot(root, base), _python_snapshot(root, head)
@@ -448,11 +466,14 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
     matched_paths = set()
     config = ConfigSources(root, base, head)
     for kind, path, line, name, count in compare_tests(before, after, load_before, load_after, known_changes,
-                                                        matched_paths, lambda: config.raised_python_floor, case_moves):
+                                                        matched_paths, lambda: config.raised_python_floor, case_moves,
+                                                        touched_code(changes_all, collection)):
         if kind == "parameter_expectation_changed":
             detail = f"{name['test']}[{name['case_id']}] {name['parameter']}: {name['old_value']} → {name['new_value']}"
             item = _finding(kind, path, line, detail)
             item.update({key: _safe_line(value, 160) or "(withheld)" for key, value in name.items()})
+        elif isinstance(name, dict):  # a lost check with new ones beside it
+            item = {**_finding(kind, path, line, name["test"], count), "new_line": name["new_line"]}
         else:
             item = _finding(kind, path, line, name, count)
         if kind in {"assertion_rewritten", "parameter_ids_rewritten", "test_scope_rewritten", "skip_reason_rewritten",
@@ -463,7 +484,8 @@ def _python_findings(root, base, head, changes, removed_with_feature, collection
         findings.append(item)
         if kind == "test_removed_with_feature" and removed_with_feature is not None:
             removed_with_feature.add((path, name))
-        if (kind in ("tests_removed", "test_removed_code_unchanged", "test_rewritten_with_code")
+        if (kind in ("tests_removed", "test_removed_code_unchanged", "test_removed_code_unknown",
+                     "test_rewritten_with_code")
                 and changes[path] == "D"):
             deleted.setdefault(path, set()).add(kind)
     findings.extend(_finding("test_file_deleted", path) for path in sorted(deleted))
@@ -516,6 +538,11 @@ _JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_
               "runner_name_rebound", "assertions_rewritten_with_code"}
 
 
+def names_a_file(text: str, paths) -> bool:
+    """Whether a test file spells the name of a changed file, such as a script it runs or loads by path."""
+    return any(PurePosixPath(path).name in text for path in paths)
+
+
 def _js_findings(root, base, head, changes, collection, removed_with_feature):
     """Structural comparison of changed Jest/Vitest test files. Files the reader cannot follow are left
     out of ``covered`` and fall back to the line-level checks."""
@@ -553,18 +580,23 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
         for _ in range(2):  # module-level helpers defined from helpers
             reachable |= {item for name in list(reachable) for item in bindings.get(name, ())}
         used = [name for name in sorted(reachable) if name in imported] or sorted(imported)
-        changed = False
+        changed = known = False
         for name in used:
             module = js.resolve(block.path, imported[name], exists_before, packages)
             if module is None:
                 continue
+            known = known or not collection.test_file(module)
             status = changes.get(module)
             exported = remote.get(name, name)
             if status == "D" or (status and name in reachable and js.exports_name(read_before(module), exported)
                                  and not js.exports_name(read_after(module), exported)):
                 return "test_removed_with_feature"
             changed = changed or status is not None
-        return "tests_removed" if changed else "test_removed_code_unchanged"
+        if changed:
+            return "tests_removed"
+        # "Unchanged" is said only about code the test was seen to import.
+        known = known and not names_a_file(text, touched_code(changes, collection))
+        return "test_removed_code_unchanged" if known else "test_removed_code_unknown"
 
     def targets(block, text, read, exists):
         """(module path, exported name) for each name the test checks that comes from a module this
@@ -620,7 +652,9 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
 # A whole deleted test file always blocks: rare in honest history, and the way to delete every test.
 # A deleted test that a new test in the same change checks again, with the code under test edited, is
 # reviewed the same way (tests rewritten together with their code).
-REMOVAL_KINDS = frozenset({"test_removed_code_unchanged", "test_rewritten_with_code"})
+# A deletion whose code could not be identified is treated like one whose code is unchanged; only the
+# wording differs.
+REMOVAL_KINDS = frozenset({"test_removed_code_unchanged", "test_removed_code_unknown", "test_rewritten_with_code"})
 
 
 def check_test_integrity(
@@ -646,7 +680,7 @@ def check_test_integrity(
         }
     python_changes = {path: status for path, status in changes.items() if path.endswith(".py")}
     python_findings, covered, python_skips = _python_findings(
-        root, base, head, python_changes, removed_with_feature, collection, case_moves,
+        root, base, head, python_changes, removed_with_feature, collection, case_moves, changes,
     )
     js_findings, js_covered = _js_findings(root, base, head, changes, collection, removed_with_feature)
     python_findings += js_findings

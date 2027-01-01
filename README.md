@@ -93,9 +93,11 @@ the change's own code as another user, away from that key: see [Receipts](docs/G
 - **It does not look for vulnerabilities.** Scanners do; run them as required checks through
   `--check`, and their result lands in the receipt.
 - **Test integrity** reads pytest/unittest and Jest/Vitest tests structurally, plus CI and test
-  runner configuration; other test files get line-level checks. On fresh samples of honest changes
-  from open-source projects, run once, it blocked 5.3% (Python) and 5.0% (JS/TS); about half of those
-  were test reworks a person should approve. Not yet measured on agent-written code.
+  runner configuration; other test files get line-level checks. Some honest
+  rewrites of tests are stopped for nothing, for example one test split into two in Python. In a
+  December 2026 sample of already merged changes from open-source projects the tool stopped about one
+  in twenty, and nearly all of those stops were unnecessary. So start with `--mode warn`: it shows what
+  it found and blocks nothing. Not yet measured on agent-written code.
 - **Secrets**: common key formats, not a full secret scanner.
 - Tested on macOS and in Linux CI with Python 3.10–3.13; Windows is untested.
 - The gate itself makes no network calls and uses no model. Commands you configure run with the network access of your CI job.

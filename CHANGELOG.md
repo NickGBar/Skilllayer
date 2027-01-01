@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 — unreleased
+
+**What the reports say**
+
+- Review comment: it no longer says "Nothing left to point at" when the links in the code were not computed (the
+  project is too large, the reader failed, no supported language) or some files could not be read. It says so instead.
+- Review comment: a failed check comes with up to three places and the reason, such as
+  `tests/test_cart.py:12`, not only with its name.
+- Gate and verify: when pytest itself could not start (exit code 4: an option of a plugin that is not installed, a
+  missing path), the result is `UNVERIFIED` with pytest's own message, not "tests failed".
+- "Fewer assertions by 1" is now "old assertions removed or replaced: 1", with the line before the change and the line
+  where the new checks start. The rule is the same.
+- "The code it checked is unchanged" is said only when the removed test imports code that is still there as it was.
+  Otherwise, for example when a script the test ran by path went away in the same change, the report says that the
+  code was not identified (new finding kind `test_removed_code_unknown`). Neither blocks by default, as before.
+- The Russian report names every kind of finding in Russian.
+- CI examples install this release by its tag instead of the newest `main`.
+- README: the sentence about false stops now quotes the stricter of the two December samples.
 
 ## 0.6.0 — 2026-12-31
 

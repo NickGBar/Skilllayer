@@ -285,6 +285,9 @@ before any look at the changes: 5.3% blocked for Python (v0.3.1: 4.3%) and 5.0% 
 (v0.3.1: 2.7%). About half of the blocks were test reworks a person should approve; the method
 and the labels are in the changelog.
 
+A second sample of 600 merged changes on 2026-12-13, with the rules of 0.4.1, gave 29 blocks; one was
+useful by a stricter label. See the changelog for 0.4.1.
+
 ## Agent accounts
 
 Give each agent its own account, and say in the policy what that account may change:

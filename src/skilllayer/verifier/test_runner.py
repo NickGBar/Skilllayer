@@ -141,6 +141,9 @@ def _safe_missing_module(output: str) -> str | None:
     return match.group(1) if match else None
 
 
+_PYTEST_USAGE_ERROR = 4  # pytest.ExitCode.USAGE_ERROR
+
+
 def build_environment_remediation(repo_path: Path, result: dict[str, Any]) -> dict[str, Any]:
     """Return advice only; never creates environments or runs package tools."""
     environment = result.get("execution_environment") or {}
@@ -379,6 +382,16 @@ class TestRunner:
             environment_error = True
             environment_error_code = "dependency_import_failed_before_collection"
             environment_error_message = "An import failed before test collection; code correctness was not established."
+        elif (result.get("returncode") == _PYTEST_USAGE_ERROR and not tests_started
+              and re.search(r"\b(?:pytest|py\.test)\b", " ".join(map(str, result.get("command") or [])))):
+            # An unknown option (often of a plugin that is not installed), a missing path or a conftest.py
+            # that does not load: pytest gave up before any test ran.
+            environment_error = True
+            environment_error_code = "pytest_usage_error"
+            reason = (re.search(r"(?m)^.*: error: +(.+)$", output)
+                      or re.search(r"(?m)^ERROR: +(?!usage:)(.+)$", output))
+            environment_error_message = ("pytest could not start (exit code 4), no test was run"
+                                         + (f": {reason.group(1).strip()}" if reason else "."))
         result["collection_started"] = collection_started
         result["tests_started"] = tests_started and not environment_error
         result["environment_error"] = environment_error

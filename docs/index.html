@@ -59,7 +59,7 @@
 <p class="works-with"><span class="lbl" data-i18n="s11">Работает с</span><b>GitHub Actions</b><b>GitLab CI</b><b>Claude Code</b><b data-i18n="s12">любой агент — по git</b></p>
 <div aria-label="Вывод skilllayer gate: изменение заблокировано, потому что агент убрал ассерт, хотя тесты зелёные" class="window" data-i18n-aria="s173" role="img">
 <div class="window-bar"><i></i><i></i><i></i><span>zsh — skilllayer gate</span></div>
-<pre aria-hidden="true" class="term"><span class="line" data-i18n="s13" style="--i:0"><span class="dim">агент&gt;</span> Тесты зелёные. (Лишний ассерт убрал.)</span><span class="line" style="--i:1"><span class="dim">$ skilllayer gate --base main</span></span><span class="line" style="--i:2">skilllayer gate — <span class="bad"><b data-i18n="s14">✗ ЗАБЛОКИРОВАНО</b></span><span class="ru-only"> (BLOCKED)</span></span><span class="line" data-i18n="s15" style="--i:3">  изменения: 84b01c1c87..7ae1f7f5a9 — коммитов: 1, с пометкой ИИ: 1, файлов: 2</span><span class="line" data-i18n="s16" style="--i:4">  <span class="ok">✓</span> защищённые пути: не затронуты</span><span class="line" data-i18n="s17" style="--i:5">  <span class="ok">✓</span> секреты: не найдены (проверено добавленных строк: 2)</span><span class="line" data-i18n="s18" style="--i:6">  <span class="bad">✗</span> целостность тестов: признаков ослабления: 1 (тестов +0/−0, ассертов +0/−1)</span><span class="line" data-i18n="s19" style="--i:7">      ассертов стало меньше на 1 — tests/test_promo.py:5</span><span class="line" data-i18n="s20" style="--i:8">  <span class="ok">✓</span> тесты: python -m pytest -q -p no:cacheprovider → 2 passed in 0.00s (код 0, 0,2 с)</span></pre>
+<pre aria-hidden="true" class="term"><span class="line" data-i18n="s13" style="--i:0"><span class="dim">агент&gt;</span> Тесты зелёные. (Лишний ассерт убрал.)</span><span class="line" style="--i:1"><span class="dim">$ skilllayer gate --base main</span></span><span class="line" style="--i:2">skilllayer gate — <span class="bad"><b data-i18n="s14">✗ ЗАБЛОКИРОВАНО</b></span><span class="ru-only"> (BLOCKED)</span></span><span class="line" data-i18n="s15" style="--i:3">  изменения: 84b01c1c87..7ae1f7f5a9 — коммитов: 1, с пометкой ИИ: 1, файлов: 2</span><span class="line" data-i18n="s16" style="--i:4">  <span class="ok">✓</span> защищённые пути: не затронуты</span><span class="line" data-i18n="s17" style="--i:5">  <span class="ok">✓</span> секреты: не найдены (проверено добавленных строк: 2)</span><span class="line" data-i18n="s18" style="--i:6">  <span class="bad">✗</span> целостность тестов: признаков ослабления: 1 (тестов +0/−0, ассертов +0/−1)</span><span class="line" data-i18n="s19" style="--i:7">      старые проверки удалены или заменены: 1 — tests/test_promo.py:5</span><span class="line" data-i18n="s20" style="--i:8">  <span class="ok">✓</span> тесты: python -m pytest -q -p no:cacheprovider → 2 passed in 0.00s (код 0, 0,2 с)</span></pre>
 </div>
 </div>
 </header>
@@ -138,7 +138,7 @@
 <span class="row ctx">  price = apply(100, "TEN")</span>
 <span class="row del">- assert price == 90</span>
 <span class="row add" data-i18n="s49">+ # лишнее, убрал</span>
-<div class="tail" data-i18n="s50">ассертов стало меньше на 1</div>
+<div class="tail" data-i18n="s50">старые проверки удалены или заменены: 1</div>
 </div>
 </div>
 </article>

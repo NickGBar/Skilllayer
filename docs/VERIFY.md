@@ -58,9 +58,9 @@ try it on a real machine before relying on it.
 | `VERIFIED` | The tests passed and verification found no blocking issue. | no |
 | `TESTS_FAILING` | The tests ran and failed, or the test command exited non-zero. | yes |
 | `POLICY_VIOLATION` | An enforced protected path changed or default configuration weakened verification during the turn. | yes |
-| `TESTS_WEAKENED` | The turn weakened the tests: fewer assertions, an added `skip`/`xfail`, an assertion that cannot fail, tests deselected by a collection hook, a deleted test of code the same change edited. Deleting every test is caught here, not let through as "no tests". A deleted test whose checked code is unchanged is listed for review instead (`block_on_removed_tests: true` blocks it too). | yes² |
+| `TESTS_WEAKENED` | The turn weakened the tests: an old assertion removed or replaced, an added `skip`/`xfail`, an assertion that cannot fail, tests deselected by a collection hook, a deleted test of code the same change edited. Deleting every test is caught here, not let through as "no tests". A deleted test whose checked code is unchanged, or could not be identified, is listed for review instead (`block_on_removed_tests: true` blocks it too). | yes² |
 | `UNVERIFIED_NO_TESTS` | No tests were found, none passed (all skipped or expected to fail), or the command succeeded without printing anything. Nothing was verified. | no¹ |
-| `UNVERIFIED_ENVIRONMENT` | The tests could not run (pytest missing, import error before collection, …). | no¹ |
+| `UNVERIFIED_ENVIRONMENT` | The tests could not run (pytest missing, import error before collection, pytest exit code 4, …). | no¹ |
 | `UNVERIFIED_TIMEOUT` | The test run exceeded its time budget. | no¹ |
 | `UNVERIFIED_UNKNOWN` | The outcome could not be classified. | no¹ |
 | `UNVERIFIED_INTEGRITY` | The tests passed, but whether they were weakened could not be checked, for example because the diff is too large. | no¹ |

@@ -46,7 +46,7 @@ jobs:
           sudo cp -r "$GITHUB_WORKSPACE" "$code"
           sudo chmod -R go-w "$code"
           sudo /usr/bin/python3 -m venv "$gate/venv"
-          sudo "$gate/venv/bin/pip" install --quiet "git+https://github.com/NickGBar/Skilllayer.git"
+          sudo "$gate/venv/bin/pip" install --quiet "git+https://github.com/NickGBar/Skilllayer.git@v0.6.1"
 
           # The project's code: always as nobody, without the key, in its own directory.
           project=$(sudo mktemp -d /var/lib/skilllayer-project.XXXXXX)
