@@ -15,7 +15,7 @@ from typing import Any
 
 from . import _js_test_integrity as js
 from ._pytest_collection import PytestCollection, pytest_collection
-from ._python_test_integrity import compare_module_controls, compare_tests, fixture_import, movable_fixture, names_a_file
+from ._python_test_integrity import OldLine, compare_module_controls, compare_tests, fixture_import, movable_fixture, names_a_file
 from ._snapshot_integrity import snapshot_findings
 from .policy import DEFAULT_PROTECTED_GROUPS
 from .verify import _git, _is_internal, _matches_protected_rule, _safe_line, show_committed_file
@@ -61,7 +61,7 @@ LABELS = {
     "tests_removed": "test removed",
     "parameter_expectation_changed": "parameter case expectation changed",
     "test_removed_with_feature": "test removed with feature",
-    "test_removed_code_unchanged": "test removed (the code it checked is unchanged)",
+    "test_removed_code_unchanged": "test removed (no change seen in the code it uses directly)",
     "test_removed_code_unknown": "test removed (whether the code it checked changed is not known)",
     "test_rewritten_with_code": "test removed, its code changed and a new test checks it again",
     "assertions_rewritten_with_code": "checks removed, their code changed and the same call is checked again",
@@ -83,6 +83,7 @@ LABELS = {
     "test_file_deleted": "test file deleted",
     "snapshot_rewritten_with_code": "snapshot rewritten with code",
     "needs_human_review": "needs human review",
+    "before": "; line {old} is before the change",
     "compare": "; line {old} is before the change, the new checks start at line {new}",
     "tokens_removed": "expected output lost tokens",
     "tokens_reordered": "expected output reordered tokens",
@@ -100,7 +101,10 @@ def labelled(item: dict[str, Any], labels: dict[str, str], by: str = " by {n}") 
 
 
 def lines_to_compare(item: dict[str, Any], labels: dict[str, str]) -> str:
-    return labels["compare"].format(old=item["line"], new=item["new_line"]) if item.get("new_line") else ""
+    """A note when the line number is not of the file as it is now."""
+    if item.get("new_line"):
+        return labels["compare"].format(old=item["line"], new=item["new_line"])
+    return labels["before"].format(old=item["line"]) if item.get("line_before_change") else ""
 
 
 def describe(item: dict[str, Any]) -> str:
@@ -168,6 +172,8 @@ def _finding(kind: str, path: str, line: int | None = None, detail: str | None =
     item: dict[str, Any] = {"kind": kind, "file": _safe_line(path, 200) or "(path withheld)"}
     if line is not None:
         item["line"] = line
+        if isinstance(line, OldLine):
+            item["line_before_change"] = True
     if detail:
         item["detail"] = _safe_line(detail, 160) or "(withheld)"
     if count:
@@ -221,7 +227,7 @@ def _diff_findings(changes, deleted_paths, covered, test_file):
         if added[fingerprint]:
             added[fingerprint] -= 1
         else:
-            yield _finding("tests_removed", path, line, name)
+            yield _finding("tests_removed", path, OldLine(line), name)
             surviving_deletions.add(path)
     for path in deleted_paths or []:
         if path in surviving_deletions:
@@ -237,7 +243,7 @@ def _diff_findings(changes, deleted_paths, covered, test_file):
             if kept[key]:
                 kept[key] -= 1
             else:
-                yield _finding("assertions_removed", path, line)
+                yield _finding("assertions_removed", path, OldLine(line))
 
 
 def analyze_diff(diff: str, *, deleted_paths: list[str] | None = None) -> dict[str, Any]:

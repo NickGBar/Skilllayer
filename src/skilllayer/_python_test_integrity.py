@@ -471,6 +471,10 @@ _PYTEST_FIXTURES = {"self", "cls", "tmp_path", "tmp_path_factory", "tmpdir", "tm
                     "capfd", "capsysbinary", "capfdbinary", "caplog", "recwarn", "request", "subtests"}
 
 
+class OldLine(int):
+    """A line number of the file before the change; a report has to say so."""
+
+
 def names_a_file(words: set[str], text: str, paths) -> bool:
     """Whether a test file mentions one of ``paths``: a file name in its text (``scripts/tool.py``), or the name
     of a module as a word (``import tool``, ``"scripts.tool.go"``, ``require("./tool")``)."""
@@ -1497,12 +1501,17 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
         retired = _retired_branch_lines(old, new, python_floors())
         rewritten.extend(check for check in missing if check.line in retired)
         missing = [check for check in missing if check.line not in retired]
+    def place(check):
+        if not any(check is earlier for earlier in old_checks):
+            return check.line
+        return OldLine(check.line) if old.path == new.path else new.node.lineno
+
     if rewritten:
-        yield "assertion_rewritten", rewritten[0].line, len(rewritten)
+        yield "assertion_rewritten", place(rewritten[0]), len(rewritten)
     if weakened:
         yield "assertion_weakened", weakened[0].line, len(weakened)
     if missing:
-        line = missing[0].line if old.path == new.path else new.node.lineno
+        line = place(missing[0])
         if lost is not None:
             beside = min((check.line for check in added), default=None) if old.path == new.path else None
             lost.append((missing, line, beside))
@@ -2384,7 +2393,7 @@ def compare_tests(
                     kind = "test_rewritten_with_code"
             else:
                 kind = _kept_code_kind(old, before, touched)
-            yield kind, old.path, old.node.lineno, old.name, None
+            yield kind, old.path, OldLine(old.node.lineno), old.name, None
             continue
         if matched_paths is not None:
             matched_paths.add(new.path)
@@ -2424,7 +2433,7 @@ def compare_tests(
                         if label is not None and changed_ids[label]:
                             changed_ids[label] -= 1
                             continue
-                        yield row_kind(), old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
+                        yield row_kind(), old.path, OldLine(old.node.lineno), f"{old.name}[{label or '?'}]", None
             else:
                 # Generated ids are positional or derived from the values, so they shift or change
                 # on any edit. An edited row is one scenario lost and one gained: count the net loss.
@@ -2433,12 +2442,12 @@ def compare_tests(
                     ordered = sorted((row for row in old.rows if row[0] in lost),
                                      key=lambda item: item[1] in new_labels)  # vanished labels first
                     for _, label in ordered[:removed]:
-                        yield row_kind(), old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
+                        yield row_kind(), old.path, OldLine(old.node.lineno), f"{old.name}[{label or '?'}]", None
         elif old.ids is not None and new.ids is not None:
             for case, count in (old.ids - new.ids).items():
                 if case:
                     for _ in range(count - changed_ids["-".join(case)]):
-                        yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{'-'.join(case)}]", None
+                        yield "tests_removed", old.path, OldLine(old.node.lineno), f"{old.name}[{'-'.join(case)}]", None
         lost = []
         for kind, line, count in _compare_assertions(old, new, before, after, python_floors=python_floors,
                                                      lost=lost):

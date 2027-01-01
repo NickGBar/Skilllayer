@@ -261,6 +261,54 @@ def test_replaced_check_names_both_lines_and_still_blocks(tmp_path):
     json.dumps(result)
 
 
+OLD = {"en": "line {} is before the change", "ru": "строка {} — до изменения"}
+ABOVE = "# 1\n# 2\n# 3\n# 4\n# 5\n"
+TWO = "from a import f, g\n\n\ndef test_f():\n    x = f()\n    assert x == 1\n    assert g() == 2\n"
+JS_TWO = ("import { f } from './a'\nimport { it, expect } from 'vitest'\nit('one', () => {\n  expect(f(1)).toBe(1)\n})\n"
+          "it('two', () => {\n  expect(f(2)).toBe(2)\n})\n")
+
+
+@pytest.mark.parametrize("name, before, after, line, old", [
+    ("tests/test_a.py", TWO, ABOVE + TWO.replace("    assert x == 1\n", ""), 6, True),  # a check is gone
+    ("tests/test_a.py", TWO + KEEP, ABOVE + KEEP, 4, True),  # a test is gone
+    ("tests/a.test.js", JS_TWO, "// 1\n// 2\n" + JS_TWO.split("it('two'")[0], 6, True),
+    # not valid Python: read line by line
+    ("tests/test_a.py", "def test_a(:\n    assert f() == 1\n    assert g() == 2\n",
+     ABOVE + "def test_a(:\n    assert g() == 2\n", 2, True),
+    ("tests/test_a.py", TWO, ABOVE + TWO.replace("assert x == 1", "assert x"), 11, False),  # the line of the new file
+])
+def test_a_line_of_the_old_file_is_always_marked(tmp_path, name, before, after, line, old):
+    result = check_test_integrity(tmp_path, *commits(tmp_path, {"a.py": "x = 1\n", name: before}, {name: after}))
+    item, = [item for item in result["findings"] if item.get("line") == line]
+    assert bool(item.get("line_before_change")) is old
+    item.pop("status", None)  # the comment shows what blocks
+    for lang, labels in (("en", gate._INTEGRITY_EN), ("ru", gate._INTEGRITY_RU)):
+        note = OLD[lang].format(line)
+        assert (note in gate._integrity_lines(result, "-", labels, "integrity")) is old
+        assert (note in comment(lang, checks=[integrity(json.loads(json.dumps(item)))])) is old
+    assert (OLD["en"].format(line) in describe(item)) is old
+
+
+def test_a_moved_test_gives_the_line_of_the_new_file(tmp_path):
+    result = check_test_integrity(tmp_path, *commits(
+        tmp_path, {"tests/test_a.py": TWO}, {"tests/test_a.py": None, "tests/test_b.py": ABOVE + TWO.replace("    assert x == 1\n", "")}))
+    assert result["status"] == "failed"
+    for item in result["findings"]:
+        assert bool(item.get("line_before_change")) is (item["file"] == "tests/test_a.py" and "line" in item)
+
+
+def test_removed_test_of_code_that_calls_changed_code(tmp_path):
+    before = {"cart.py": "from pricing import rate\n\n\ndef total(x):\n    return x * rate()\n",
+              "pricing.py": "def rate():\n    return 2\n", "tests/test_tool.py": IMPORT + KEEP}
+    result = check_test_integrity(tmp_path, *commits(
+        tmp_path, before, {"pricing.py": "def rate():\n    return 3\n", "tests/test_tool.py": KEEP}))
+    item, = result["findings"]
+    assert result["status"] == "passed" and "no change seen in the code it uses directly" in describe(item)
+    assert "изменений не видно" in gate._integrity_lines(result, "-", gate._INTEGRITY_RU, "ц")
+    for labels in (LABELS, gate._INTEGRITY_RU):
+        assert not any("is unchanged" in text or "не менялся" in text for text in labels.values())
+
+
 def test_every_finding_has_a_russian_name():
     assert not [kind for kind in LABELS if not re.search("[а-я]", gate._INTEGRITY_RU.get(kind, ""))]
     assert set(_RU) == set(_EN)

@@ -95,9 +95,11 @@ def _failed_places(check, lang, t):
 
     def old_line(item, labels):
         """The same note as in the gate's report: this line number is of the file before the change."""
-        if not number(item.get("line")) or not number(item.get("new_line")):
+        if not number(item.get("line")):
             return ""
-        return f" ({lines_to_compare(item, labels).removeprefix('; ')})"
+        note = lines_to_compare({"line": item["line"], "new_line": item.get("new_line") if number(item.get("new_line"))
+                                 else None, "line_before_change": item.get("line_before_change") is True}, labels)
+        return f" ({note.removeprefix('; ')})" if note else ""
 
     def rows(key):
         value = check.get(key)

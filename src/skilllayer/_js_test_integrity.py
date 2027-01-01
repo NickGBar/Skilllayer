@@ -14,6 +14,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
+from ._python_test_integrity import OldLine
+
 JS_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 
 
@@ -1165,7 +1167,7 @@ def compare(before: dict[str, list[Block]], after: dict[str, list[Block]], *, re
     deleted_with_tests = set()
     for block in still:
         kind = kinds[id(block)]
-        yield kind, block.path, block.line, block.full, None
+        yield kind, block.path, OldLine(block.line), block.full, None
         if path_changes.get(block.path) == "D":
             deleted_with_tests.add((block.path, kind))
 
