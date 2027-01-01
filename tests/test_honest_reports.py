@@ -72,6 +72,20 @@ def test_comment_shows_file_line_and_reason():
     assert "test_a.py:9" not in comment(checks=[check])  # listed for review, not why the check failed
 
 
+@pytest.mark.parametrize("lang, note", [
+    ("en", "line 255 is before the change, the new checks start at line 257"),
+    ("ru", "строка 255 — до изменения, новые проверки — со строки 257"),
+])
+def test_comment_says_which_line_is_of_the_old_file(lang, note):
+    lost = {"kind": "assertions_removed", "file": "tests/test_a.py", "line": 255, "count": 1}
+    check = integrity({**lost, "new_line": 257})
+    labels = gate._INTEGRITY_RU if lang == "ru" else gate._INTEGRITY_EN
+    assert f"`tests/test_a.py:255` ({note})." in comment(lang, checks=[check])
+    assert note in gate._integrity_lines({**check, "counts": {}}, "-", labels, "integrity")  # the same words
+    for strange in ("<b>", True, None):
+        assert "`tests/test_a.py:255`." in comment(lang, checks=[integrity({**lost, "new_line": strange})])
+
+
 @pytest.mark.parametrize("check, row", [
     ({"name": "secrets", "findings": [{"file": "a.env", "line": 3, "pattern": "x"}]}, "looks like a secret: `a.env:3`."),
     ({"name": "protected_paths", "findings": [{"kind": "protected_path_modified", "path": "ci.yml", "group": "ci"}]},

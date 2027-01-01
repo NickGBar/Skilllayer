@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import _change_parts, _forge_comment, diff_coverage, gate, review_map, review_packet
-from .weakened_tests import is_weakening, labelled
+from .weakened_tests import is_weakening, labelled, lines_to_compare
 
 _BODY_LIMIT = 60_000
 _RU = {
@@ -86,10 +86,18 @@ def _checks(inputs, lang, t, *, limit=None):
 
 def _failed_places(check, lang, t):
     """Where a failed check points and why, from the receipt: known labels, the rest inside code spans."""
+    def number(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
     def where(item):
         line = item.get("line")
-        return _span(str(item.get("file") or item.get("path"))
-                     + (f":{line}" if isinstance(line, int) and not isinstance(line, bool) else ""))
+        return _span(str(item.get("file") or item.get("path")) + (f":{line}" if number(line) else ""))
+
+    def old_line(item, labels):
+        """The same note as in the gate's report: this line number is of the file before the change."""
+        if not number(item.get("line")) or not number(item.get("new_line")):
+            return ""
+        return f" ({lines_to_compare(item, labels).removeprefix('; ')})"
 
     def rows(key):
         value = check.get(key)
@@ -99,7 +107,7 @@ def _failed_places(check, lang, t):
     found = [item for item in rows("findings") if isinstance(item, dict)]
     if name == "test_integrity":
         labels = gate._INTEGRITY_RU if lang == "ru" else gate._INTEGRITY_EN
-        return [f"{labelled(item, labels)}: {where(item)}" for item in found
+        return [f"{labelled(item, labels)}: {where(item)}{old_line(item, labels)}" for item in found
                 if item.get("kind") in labels and is_weakening(item)]
     if name == "secrets":
         return [f"{t['secret']}: {where(item)}" for item in found]
