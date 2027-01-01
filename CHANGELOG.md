@@ -16,6 +16,8 @@
   Otherwise, for example when a script the test ran by path went away in the same change, the report says that the
   code was not identified (new finding kind `test_removed_code_unknown`). Neither blocks by default, as before.
 - The Russian report names every kind of finding in Russian.
+- Gate and verify: of several equal skips, such as the same `pytest.skip(...)` in many fixtures, the report could name
+  different lines on each run. The same change now gives the same report.
 - CI examples install this release by its tag instead of the newest `main`.
 - README: the sentence about false stops now quotes the stricter of the two December samples.
 

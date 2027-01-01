@@ -1,5 +1,6 @@
 """What a report says when something was not checked, where a failed check points, and pinned CI examples."""
 import json
+import os
 import re
 import subprocess
 import sys
@@ -231,3 +232,37 @@ def test_ci_examples_and_the_pilot_guide_pin_this_release():
         assert set(re.findall(r"skilllayer(?:==|-)(\d[\d.]*\d)", text)) <= {version}, file.name
         counts[file.name] = len(pins)
     assert counts["github-actions-warn.yml"] == 2 and counts["github-actions.yml"] == counts["gitlab-ci.yml"] == counts["gitlab-ci-warn.yml"] == 1
+
+
+# --- one change, one report
+
+WHOLE_REPORT = """
+import json, pathlib, sys
+from skilllayer import gate, review_comment, review_packet
+from skilllayer.verify import _committed_changes
+root, base, head = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+_, deleted, _ = _committed_changes(root, base, head)
+result = gate.check_test_integrity(root, base, head, deleted_paths=deleted)
+print(json.dumps(result), gate._integrity_lines(result, "-", gate._INTEGRITY_RU, "integrity"))
+print(review_packet.make_packet(root, base, head, None))
+print(review_comment.render(review_packet.load_inputs(root, base, head, None), "en").body)
+"""
+
+
+def test_every_run_gives_the_same_report(tmp_path):
+    def tools(count):  # equal skips: which of them are the new ones is a choice
+        return "import pytest\nfrom app import run\n" + "".join(
+            f"\n\n@pytest.fixture\ndef tool_{n}():\n    pytest.skip('no tool')\n" for n in range(count)
+        ) + "\n\ndef test_run():\n    assert run(1) == 1\n"
+
+    callers = {f"part_{n}/use_{n}.py": f"from app import run, stop\n\n\ndef go_{n}():\n    return run({n}), stop()\n"
+               for n in range(6)}
+    base, head = commits(
+        tmp_path,
+        {"app.py": "def run(x):\n    return x\n\n\ndef stop():\n    return 0\n", "tests/test_a.py": tools(12), **callers},
+        {"app.py": "def run(x, y):\n    return x + y\n", "tests/test_a.py": tools(14),
+         **{f"new_{n}.py": f"import part_{n}.use_{n}\n" for n in range(6)}})
+    reports = {subprocess.run([sys.executable, "-c", WHOLE_REPORT, str(tmp_path), base, head], text=True, check=True,
+                              capture_output=True, env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout
+               for seed in range(4)}
+    assert len(reports) == 1 and "skip_added" in reports.pop()

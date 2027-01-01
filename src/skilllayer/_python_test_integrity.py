@@ -1004,10 +1004,15 @@ def compare_module_controls(before: dict[str, ast.Module], after: dict[str, ast.
         test_modules = {path: tree for path, tree in modules.items() if PurePosixPath(path).name != "conftest.py"}
         for test in _tests(test_modules).values():
             owned[test.path].update(_skip_nodes(test, _imports(test.path, modules[test.path].body)))
+        # In the order of the source: of several equal skips the report names the same one on every run.
+        def place(entry):
+            path, kind, node = entry
+            return path, node.lineno, node.col_offset, kind
+
         controls = {(path, kind, node) for path, tree in modules.items()
                     for kind, node in _module_controls(path, tree, owned[path])}
         skips = controls | {(path, "skip_added", node) for path, nodes in owned.items() for node in nodes}
-        return controls, [entry for entry in skips if entry[1] == "skip_added"]
+        return sorted(controls, key=place), [entry for entry in skips if entry[1] == "skip_added"]
 
     def key(entry):
         path, kind, node = entry
