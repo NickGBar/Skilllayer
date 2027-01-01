@@ -201,7 +201,39 @@ def test_unchanged_code_is_claimed_only_when_it_was_seen(tmp_path, test, change,
     assert {item["status"] for item in result["findings"]} == {"needs_human_review"}
 
 
+CALL = "from cart import total\nimport importlib, runpy, subprocess, sys\nfrom unittest.mock import patch\n\n\n"
+
+
+@pytest.mark.parametrize("after", [None, "def go():\n    return 2\n"])
+@pytest.mark.parametrize("line", [
+    "assert subprocess.run([sys.executable, '-m', 'scripts.tool']).returncode == total([])",
+    "assert importlib.import_module('scripts.tool').go() == total([1])",
+    "assert runpy.run_module('scripts.tool')['go']() == total([1])",
+    "assert patch('scripts.tool.go', return_value=total([1]))",
+    "assert subprocess.run('python scripts/tool.py --fast', shell=True).returncode == total([])",
+    "assert helper() == total([1])",
+])
+def test_a_changed_module_named_by_the_test_is_not_unchanged(tmp_path, line, after):
+    before = {"cart.py": "def total(x):\n    return sum(x)\n", "scripts/tool.py": "def go():\n    return 1\n",
+              "tests/test_tool.py": f"{CALL}def helper():\n    from scripts import tool\n    return tool.go()\n\n\n"
+                                    f"def test_tool():\n    {line}\n{KEEP}"}
+    result = check_test_integrity(tmp_path, *commits(tmp_path, before, {"tests/test_tool.py": KEEP, "scripts/tool.py": after}))
+    assert result["status"] == "passed" and [item["kind"] for item in result["findings"]] == ["test_removed_code_unknown"]
+
+
+@pytest.mark.parametrize("name, kind", [("shop", "test_removed_code_unknown"), ("tmp_path", "test_removed_code_unchanged"),
+                                        ("local", "test_removed_code_unchanged")])
+def test_a_fixture_of_another_file_can_hide_changed_code(tmp_path, name, kind):
+    before = {"cart.py": "def total(x):\n    return sum(x)\n", "other.py": "x = 1\n", "tests/test_tool.py":
+              "import pytest\nfrom cart import total\n\n\n@pytest.fixture\ndef local():\n    return 1\n\n\n"
+              f"def test_tool({name}):\n    assert total([{name}])\n{KEEP}"}
+    result = check_test_integrity(tmp_path, *commits(tmp_path, before, {"tests/test_tool.py": KEEP, "other.py": "x = 2\n"}))
+    assert [item["kind"] for item in result["findings"]] == [kind]
+
+
 @pytest.mark.parametrize("source, kind", [
+    ("import { total } from './cart'\nimport { it, expect, vi } from 'vitest'\nvi.mock('./z')\n", "test_removed_code_unknown"),
+    ("import { total } from './cart'\nconst z = require('./z')\nimport { it, expect } from 'vitest'\n", "test_removed_code_unknown"),
     ("import { total } from './cart'\nimport { it, expect } from 'vitest'\n", "test_removed_code_unchanged"),
     ("import { it, expect } from 'vitest'\nconst total = globalThis.total\n", "test_removed_code_unknown"),
 ])

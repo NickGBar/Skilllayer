@@ -886,7 +886,7 @@ _INTEGRITY_RU = {
     "parameter_expectation_changed": "изменено ожидаемое значение параметризованного теста",
     "test_removed_with_feature": "тест удалён вместе с функциональностью",
     "test_removed_code_unchanged": "тест удалён (проверяемый им код не менялся)",
-    "test_removed_code_unknown": "тест удалён (какой код он проверял, определить не удалось)",
+    "test_removed_code_unknown": "тест удалён (менялся ли код, который он проверял, неизвестно)",
     "test_rewritten_with_code": "тест удалён, его код изменён, и новый тест проверяет его заново",
     "assertions_rewritten_with_code": "проверки удалены, их код изменён, и тот же вызов проверяется заново",
     "assertion_weakened": "проверка ослаблена",

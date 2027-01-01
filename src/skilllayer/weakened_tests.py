@@ -15,7 +15,7 @@ from typing import Any
 
 from . import _js_test_integrity as js
 from ._pytest_collection import PytestCollection, pytest_collection
-from ._python_test_integrity import compare_module_controls, compare_tests, fixture_import, movable_fixture
+from ._python_test_integrity import compare_module_controls, compare_tests, fixture_import, movable_fixture, names_a_file
 from ._snapshot_integrity import snapshot_findings
 from .policy import DEFAULT_PROTECTED_GROUPS
 from .verify import _git, _is_internal, _matches_protected_rule, _safe_line, show_committed_file
@@ -62,7 +62,7 @@ LABELS = {
     "parameter_expectation_changed": "parameter case expectation changed",
     "test_removed_with_feature": "test removed with feature",
     "test_removed_code_unchanged": "test removed (the code it checked is unchanged)",
-    "test_removed_code_unknown": "test removed (the code it checked was not identified)",
+    "test_removed_code_unknown": "test removed (whether the code it checked changed is not known)",
     "test_rewritten_with_code": "test removed, its code changed and a new test checks it again",
     "assertions_rewritten_with_code": "checks removed, their code changed and the same call is checked again",
     "assertion_weakened": "assertion weakened",
@@ -538,11 +538,6 @@ _JS_REVIEW = {"assertion_rewritten", "skip_condition_rewritten", "new_test_with_
               "runner_name_rebound", "assertions_rewritten_with_code"}
 
 
-def names_a_file(text: str, paths) -> bool:
-    """Whether a test file spells the name of a changed file, such as a script it runs or loads by path."""
-    return any(PurePosixPath(path).name in text for path in paths)
-
-
 def _js_findings(root, base, head, changes, collection, removed_with_feature):
     """Structural comparison of changed Jest/Vitest test files. Files the reader cannot follow are left
     out of ``covered`` and fall back to the line-level checks."""
@@ -595,7 +590,7 @@ def _js_findings(root, base, head, changes, collection, removed_with_feature):
         if changed:
             return "tests_removed"
         # "Unchanged" is said only about code the test was seen to import.
-        known = known and not names_a_file(text, touched_code(changes, collection))
+        known = known and not names_a_file(set(re.findall(r"[\w$]+", text)), text, touched_code(changes, collection))
         return "test_removed_code_unchanged" if known else "test_removed_code_unknown"
 
     def targets(block, text, read, exists):

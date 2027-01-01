@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -465,10 +466,25 @@ def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed
     return False
 
 
-def _kept_code_kind(test: _Test, before: _Sources, after: _Sources, changed: set[str], touched) -> str:
+_IMPORTED_BY_NAME = {".py", ".pyi", ".pyx", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"}
+_PYTEST_FIXTURES = {"self", "cls", "tmp_path", "tmp_path_factory", "tmpdir", "tmpdir_factory", "monkeypatch", "capsys",
+                    "capfd", "capsysbinary", "capfdbinary", "caplog", "recwarn", "request", "subtests"}
+
+
+def names_a_file(words: set[str], text: str, paths) -> bool:
+    """Whether a test file mentions one of ``paths``: a file name in its text (``scripts/tool.py``), or the name
+    of a module as a word (``import tool``, ``"scripts.tool.go"``, ``require("./tool")``)."""
+    for path in map(PurePosixPath, paths):
+        module = path.parent.name if path.stem in {"__init__", "index"} else path.stem
+        if path.name in text or path.suffix in _IMPORTED_BY_NAME and module in words:
+            return True
+    return False
+
+
+def _kept_code_kind(test: _Test, before: _Sources, touched) -> str:
     """How to word the removal of a test whose code was not seen to change. "Unchanged" is a claim: it needs
-    code the test was seen to use, all of it still there as it was, and no changed file named in the test
-    file (a script it runs, or loads with ``spec_from_file_location``)."""
+    code the test was seen to use, no changed file mentioned anywhere in the test file, and no fixture from
+    another file that could bring one in."""
     module = before.modules[test.path]
     imports = _imports(test.path, module.body) | _imports(test.path, test.node.body)
     seen = False
@@ -477,18 +493,16 @@ def _kept_code_kind(test: _Test, before: _Sources, after: _Sources, changed: set
                 if isinstance(node, (ast.Attribute, ast.Call)) else node.id if isinstance(node, ast.Name) else "")
         reference = _reference(name, imports)
         source = before.resolve(reference[0]) if reference else None
-        if not source or source[0] in before.modules:
-            continue
-        if source[0] in changed:
-            target = after.resolve(reference[0])
-            definition = _definition(source[1], reference[1])
-            if target is None or definition is None or definition != _definition(target[1], reference[1]):
-                return "test_removed_code_unknown"
-        seen = True
-    names = {PurePosixPath(path).name for path in touched}
-    named = any(isinstance(node, ast.Constant) and isinstance(node.value, str)
-                and node.value.rsplit("/", 1)[-1] in names for node in ast.walk(module))
-    return "test_removed_code_unchanged" if seen and not named else "test_removed_code_unknown"
+        seen = seen or bool(source) and source[0] not in before.modules
+    if seen and touched:
+        spelled = [value for node in ast.walk(module) for _, value in ast.iter_fields(node) if isinstance(value, str)]
+        known = (_PYTEST_FIXTURES | {name for row in test.inputs or () for name, _ in row}
+                 | {node.name for node in ast.walk(module) if isinstance(node, _FUNCTIONS)})
+        arguments = test.node.args
+        foreign = {arg.arg for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)} - known
+        seen = not foreign and not names_a_file(
+            {word for value in spelled for word in re.findall(r"\w+", value)}, "\n".join(spelled), touched)
+    return "test_removed_code_unchanged" if seen else "test_removed_code_unknown"
 
 
 def _feature_removed(test: _Test, before: _Sources, after: _Sources, changed: set[str]) -> bool:
@@ -2369,7 +2383,7 @@ def compare_tests(
                 if _restated(old, [c for c in _checks(old, before)[0] if not c.tautology], before, restatements()):
                     kind = "test_rewritten_with_code"
             else:
-                kind = _kept_code_kind(old, before, after, changed, touched)
+                kind = _kept_code_kind(old, before, touched)
             yield kind, old.path, old.node.lineno, old.name, None
             continue
         if matched_paths is not None:
@@ -2399,7 +2413,7 @@ def compare_tests(
             # ``environment5`` are positional and shift when an earlier row goes away.
             def row_kind(old=old):
                 return ("tests_removed" if _tested_code_changed(old, before, after, changed)
-                        else _kept_code_kind(old, before, after, changed, touched))
+                        else _kept_code_kind(old, before, touched))
             lost = set(old.inputs) - set(new.inputs)
             new_labels = {label for _, label in new.rows}
             if old.explicit_ids and new.explicit_ids:

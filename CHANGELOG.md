@@ -12,9 +12,10 @@
   missing path), the result is `UNVERIFIED` with pytest's own message, not "tests failed".
 - "Fewer assertions by 1" is now "old assertions removed or replaced: 1", with the line before the change and the line
   where the new checks start. The rule is the same.
-- "The code it checked is unchanged" is said only when the removed test imports code that is still there as it was.
-  Otherwise, for example when a script the test ran by path went away in the same change, the report says that the
-  code was not identified (new finding kind `test_removed_code_unknown`). Neither blocks by default, as before.
+- "The code it checked is unchanged" is said only when the removed test is seen to use code of the project and its file
+  mentions no changed file, by path or by module name. Otherwise, for example when a script the test ran went away in
+  the same change, the report says that this is not known (new finding kind `test_removed_code_unknown`). Neither
+  blocks by default, as before.
 - The Russian report names every kind of finding in Russian.
 - Gate and verify: of several equal skips, such as the same `pytest.skip(...)` in many fixtures, the report could name
   different lines on each run. The same change now gives the same report.
