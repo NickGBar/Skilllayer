@@ -565,6 +565,8 @@ def observe_tests(root: Path, *, test_command: list[str] | None = None, timeout_
     tail, limitations = _sanitized_tail(f"{art.get('stderr_snippet') or ''}\n{art.get('stdout_snippet') or ''}")
     failed = _failed_test_labels(art.get("failed_tests") or [])
     environment = art.get("environment_error_message") if art.get("environment_error") else None
+    if environment:  # it can quote the runner's own output
+        environment = _safe_line(environment) or "The test run could not start; its message was withheld."
     summary = art.get("summary")
     if art.get("outcome") == "ENVIRONMENT_MISMATCH" and environment:
         summary = environment  # the runner's own summary here reads "No test command detected."

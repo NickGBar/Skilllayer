@@ -213,7 +213,7 @@ def test_as_const_before_declaration(repo, name):
     if name == "expect":
         assert result["status"] == "failed" and any(f["kind"] == "assertions_removed" for f in result["findings"])
     else:
-        assert any(f["kind"] == "test_removed_code_unchanged" and f.get("status") == "needs_human_review"
+        assert any(f["kind"] == "test_removed_code_unknown" and f.get("status") == "needs_human_review"
                    for f in result["findings"])
 
 

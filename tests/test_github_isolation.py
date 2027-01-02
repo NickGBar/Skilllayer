@@ -4,6 +4,7 @@ The attack runs for real on a GitHub-hosted Linux runner (it needs sudo and the 
 text of the example is checked. Keys are synthetic."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples" / "gate"
 PLANTED = Path("/usr/local/bin/git")
 MARKER = Path("/tmp/skilllayer-planted-git-ran")
+PACKAGE = "git+https://github.com/NickGBar/Skilllayer.git"
+VERSION = re.search(r'^version = "([0-9.]+)"$', (ROOT / "pyproject.toml").read_text(), re.MULTILINE).group(1)
+INSTALLED = f'"{PACKAGE}@v{VERSION}"'  # exactly this, with the quotes, in every example
 
 ATTACK = '''
 import os
@@ -91,6 +95,32 @@ def test_the_key_is_only_where_project_code_is_isolated():
     assert [s for s in steps if "RECEIPT_KEY" in str(s.get("env", ""))] == [_step("github-actions.yml")]
 
 
+def _with_source(script, source):
+    """The example's script with the code under test in place of its only install of SkillLayer."""
+    assert (script.count(PACKAGE), script.count(INSTALLED)) == (1, 1)
+    return script.replace(INSTALLED, f'"{source}"')
+
+
+@pytest.mark.parametrize("path, times", [
+    ("examples/gate/github-actions.yml", 1), ("examples/gate/github-actions-warn.yml", 2),
+    ("examples/gate/gitlab-ci.yml", 1), ("examples/gate/gitlab-ci-warn.yml", 1), ("docs/PILOT_RU.md", 2),
+])
+def test_every_example_installs_the_version_of_this_checkout(path, times):
+    text = (ROOT / path).read_text(encoding="utf-8")
+    assert re.findall(re.escape(PACKAGE) + r"(?:@[A-Za-z0-9_.-]+)?", text) == [f"{PACKAGE}@v{VERSION}"] * times
+
+
+def test_the_attack_below_runs_the_code_under_test():
+    """The attack itself runs only on GitHub: a changed install line has to be noticed here, on any machine."""
+    script = _step("github-actions.yml")["run"]
+    replaced = _with_source(script, "/work/source")
+    assert PACKAGE not in replaced and replaced.count('"/work/source"') == 1
+    for broken in (script.replace(INSTALLED, ""), script + INSTALLED, script.replace(f"@v{VERSION}", ""),
+                   script.replace(f"@v{VERSION}", "@v0.0.1"), script.replace(f"@v{VERSION}", "@main")):
+        with pytest.raises(AssertionError):
+            _with_source(broken, "/work/source")
+
+
 def _hosted_runner():
     return (sys.platform.startswith("linux") and os.environ.get("GITHUB_ACTIONS") == "true" and shutil.which("sudo")
             and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0)
@@ -119,8 +149,7 @@ def test_the_changes_own_code_cannot_reach_the_key_or_the_gate(tmp_path):
     out = tmp_path / "temp"
     out.mkdir()
     script = _step("github-actions.yml")["run"].replace("${{ github.event.pull_request.user.login }}", "dev")
-    spec = '"git+https://github.com/NickGBar/Skilllayer.git"'
-    assert script.count(spec) == 1
+    assert script.count(INSTALLED) == 1
     source = tmp_path / "skilllayer"  # the code under test, without build output in the checkout
     shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "build", "*.egg-info", "__pycache__"))
     env = {**os.environ, "GITHUB_WORKSPACE": str(repo), "GITHUB_REPOSITORY": "team/shop", "RUNNER_TEMP": str(out),
@@ -131,7 +160,7 @@ def test_the_changes_own_code_cannot_reach_the_key_or_the_gate(tmp_path):
     planted_before = PLANTED.exists()
     can_plant = bool(PLANTED.parent.stat().st_mode & 0o002) and not planted_before
     try:
-        run = subprocess.run(["/usr/bin/bash", "-e", "-c", script.replace(spec, f'"{source}"')], cwd=repo, env=env,
+        run = subprocess.run(["/usr/bin/bash", "-e", "-c", _with_source(script, source)], cwd=repo, env=env,
                              capture_output=True, text=True)
         assert run.returncode == 0, run.stdout + run.stderr
         assert PLANTED.exists() or not can_plant  # else the next line would prove nothing

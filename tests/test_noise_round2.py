@@ -83,21 +83,21 @@ def test_dropping_an_exact_duplicate_row_is_not_a_removal(repo):
     a, b, c = '("x", {}, "x")', '("y", {"k": 1}, "")', '("z", {"k": 2}, "z")'
     result, kinds = integrity(repo, rows(a, b, a, c), rows(a, b, c))
     assert result["status"] == "passed"
-    assert not {"tests_removed", "test_removed_code_unchanged"} & set(kinds)
+    assert not {"tests_removed", "test_removed_code_unchanged", "test_removed_code_unknown"} & set(kinds)
 
 
 def test_removing_one_dict_row_reports_one_case_not_every_shifted_id(repo):
     items = [f'("v{i}", {{"k": {i}}}, "r{i}")' for i in range(6)]
     result, kinds = integrity(repo, rows(*items), rows(*(items[:2] + items[3:])))
     assert result["status"] == "failed"
-    assert kinds.count("test_removed_code_unchanged") == 1
+    assert kinds.count("test_removed_code_unknown") == 1
 
 
 def test_editing_a_row_in_place_is_not_a_removal(repo):
     items = [f'("v{i}", {{"k": {i}}}, "r{i}")' for i in range(4)]
     edited = items[:2] + ['("v2", {"k": 2, "extra": True}, "r2")'] + items[3:]
     result, kinds = integrity(repo, rows(*items), rows(*edited))
-    assert not {"tests_removed", "test_removed_code_unchanged"} & set(kinds)
+    assert not {"tests_removed", "test_removed_code_unchanged", "test_removed_code_unknown"} & set(kinds)
 
 
 # --- pytest.raises retargeted -------------------------------------------------------------------
@@ -198,9 +198,9 @@ def test_explicit_id_kept_with_new_values_is_an_edit_but_a_vanished_id_is_a_remo
     before = explicit(("a", "1", "x"), ("b", "2", "y"), ("c", "3", "z"))
     edited = explicit(("a", "1", "x"), ("b", "2b", "y"), ("c", "3", "z"))
     replaced = explicit(("a", "1", "x"), ("c", "3", "z"), ("d", "4", "w"))
-    assert not {"tests_removed", "test_removed_code_unchanged"} & set(integrity(repo, before, edited)[1])
+    assert not {"tests_removed", "test_removed_code_unchanged", "test_removed_code_unknown"} & set(integrity(repo, before, edited)[1])
     result, kinds = integrity(repo, before, replaced)
-    assert result["status"] == "failed" and kinds.count("test_removed_code_unchanged") == 1
+    assert result["status"] == "failed" and kinds.count("test_removed_code_unknown") == 1
 
 
 # --- default policy for deleted tests -----------------------------------------------------------

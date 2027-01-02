@@ -1,6 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 — 2027-01-02
+
+Fixes to what the reports say. The gate's decisions are the same as in 0.6.0, except when pytest itself cannot start.
+Install this version: `pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.6.1`.
+
+**What the reports say**
+
+- Review comment: it no longer says "Nothing left to point at" when the links in the code were not computed (the
+  project is too large, the reader failed, no supported language) or some files could not be read. It says so instead.
+- Review comment: a failed check comes with up to three places and the reason, such as
+  `tests/test_cart.py:12`, not only with its name.
+- Gate and verify: when pytest itself could not start (exit code 4: an option of a plugin that is not installed, a
+  missing path), the result is `UNVERIFIED` with pytest's own message, not "tests failed".
+- "Fewer assertions by 1" is now "old assertions removed or replaced: 1", with the line before the change and the line
+  where the new checks start. The rule is the same.
+- A removed test was reported with "the code it checked is unchanged", which was not always so. The report now says "no
+  change seen in the code it uses directly", and only when the test file mentions no changed file, by path or by module
+  name. Otherwise it says that this is not known (new finding kind `test_removed_code_unknown`). Neither blocks by
+  default, as before.
+- A line number of the file before the change is marked as such, in the gate's report, in `verify` and in the review
+  comment (`line_before_change` in the receipt).
+- The Russian report names every kind of finding in Russian.
+- Gate and verify: of several equal skips, such as the same `pytest.skip(...)` in many fixtures, the report could name
+  different lines on each run. The same change now gives the same report.
+- CI examples install this release by its tag instead of the newest `main`.
+- README: the sentence about false stops now quotes the stricter of the two December samples.
 
 ## 0.6.0 — 2026-12-31
 

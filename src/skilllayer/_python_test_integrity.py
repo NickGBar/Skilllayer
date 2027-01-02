@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -463,6 +464,49 @@ def _tested_code_changed(test: _Test, before: _Sources, after: _Sources, changed
         if old_definition is not None and new_definition is not None and old_definition != new_definition:
             return True
     return False
+
+
+_IMPORTED_BY_NAME = {".py", ".pyi", ".pyx", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"}
+_PYTEST_FIXTURES = {"self", "cls", "tmp_path", "tmp_path_factory", "tmpdir", "tmpdir_factory", "monkeypatch", "capsys",
+                    "capfd", "capsysbinary", "capfdbinary", "caplog", "recwarn", "request", "subtests"}
+
+
+class OldLine(int):
+    """A line number of the file before the change; a report has to say so."""
+
+
+def names_a_file(words: set[str], text: str, paths) -> bool:
+    """Whether a test file mentions one of ``paths``: a file name in its text (``scripts/tool.py``), or the name
+    of a module as a word (``import tool``, ``"scripts.tool.go"``, ``require("./tool")``)."""
+    for path in map(PurePosixPath, paths):
+        module = path.parent.name if path.stem in {"__init__", "index"} else path.stem
+        if path.name in text or path.suffix in _IMPORTED_BY_NAME and module in words:
+            return True
+    return False
+
+
+def _kept_code_kind(test: _Test, before: _Sources, touched) -> str:
+    """How to word the removal of a test whose code was not seen to change. "Unchanged" is a claim: it needs
+    code the test was seen to use, no changed file mentioned anywhere in the test file, and no fixture from
+    another file that could bring one in."""
+    module = before.modules[test.path]
+    imports = _imports(test.path, module.body) | _imports(test.path, test.node.body)
+    seen = False
+    for node in _walk(test.node.body):
+        name = (_dotted(node.func if isinstance(node, ast.Call) else node)
+                if isinstance(node, (ast.Attribute, ast.Call)) else node.id if isinstance(node, ast.Name) else "")
+        reference = _reference(name, imports)
+        source = before.resolve(reference[0]) if reference else None
+        seen = seen or bool(source) and source[0] not in before.modules
+    if seen and touched:
+        spelled = [value for node in ast.walk(module) for _, value in ast.iter_fields(node) if isinstance(value, str)]
+        known = (_PYTEST_FIXTURES | {name for row in test.inputs or () for name, _ in row}
+                 | {node.name for node in ast.walk(module) if isinstance(node, _FUNCTIONS)})
+        arguments = test.node.args
+        foreign = {arg.arg for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)} - known
+        seen = not foreign and not names_a_file(
+            {word for value in spelled for word in re.findall(r"\w+", value)}, "\n".join(spelled), touched)
+    return "test_removed_code_unchanged" if seen else "test_removed_code_unknown"
 
 
 def _feature_removed(test: _Test, before: _Sources, after: _Sources, changed: set[str]) -> bool:
@@ -978,10 +1022,15 @@ def compare_module_controls(before: dict[str, ast.Module], after: dict[str, ast.
         test_modules = {path: tree for path, tree in modules.items() if PurePosixPath(path).name != "conftest.py"}
         for test in _tests(test_modules).values():
             owned[test.path].update(_skip_nodes(test, _imports(test.path, modules[test.path].body)))
+        # In the order of the source: of several equal skips the report names the same one on every run.
+        def place(entry):
+            path, kind, node = entry
+            return path, node.lineno, node.col_offset, kind
+
         controls = {(path, kind, node) for path, tree in modules.items()
                     for kind, node in _module_controls(path, tree, owned[path])}
         skips = controls | {(path, "skip_added", node) for path, nodes in owned.items() for node in nodes}
-        return controls, [entry for entry in skips if entry[1] == "skip_added"]
+        return sorted(controls, key=place), [entry for entry in skips if entry[1] == "skip_added"]
 
     def key(entry):
         path, kind, node = entry
@@ -1333,7 +1382,8 @@ def _retired_branch_lines(old: _Test, new: _Test, floors) -> set[int]:
 def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Sources, *,
                         matched_scenario=False, python_floors=None, lost=None):
     """Yield (kind, line, count). With a ``lost`` list, checks the old test lost are appended to it as
-    (checks, line) instead of being reported: the caller decides whether they moved to another test."""
+    (checks, line, line of the first new check beside them) instead of being reported: the caller decides
+    whether they moved to another test."""
     old_checks, old_swallowed = _checks(old, before)
     new_checks, new_swallowed = _checks(new, after)
     handlers = Counter(new_swallowed) - Counter(old_swallowed)
@@ -1451,14 +1501,20 @@ def _compare_assertions(old: _Test, new: _Test, before: _Sources, after: _Source
         retired = _retired_branch_lines(old, new, python_floors())
         rewritten.extend(check for check in missing if check.line in retired)
         missing = [check for check in missing if check.line not in retired]
+    def place(check):
+        if not any(check is earlier for earlier in old_checks):
+            return check.line
+        return OldLine(check.line) if old.path == new.path else new.node.lineno
+
     if rewritten:
-        yield "assertion_rewritten", rewritten[0].line, len(rewritten)
+        yield "assertion_rewritten", place(rewritten[0]), len(rewritten)
     if weakened:
         yield "assertion_weakened", weakened[0].line, len(weakened)
     if missing:
-        line = missing[0].line if old.path == new.path else new.node.lineno
+        line = place(missing[0])
         if lost is not None:
-            lost.append((missing, line))
+            beside = min((check.line for check in added), default=None) if old.path == new.path else None
+            lost.append((missing, line, beside))
         else:
             yield "assertions_removed", line, len(missing)
 
@@ -2232,8 +2288,11 @@ def compare_tests(
     matched_paths: set[str] | None = None,
     python_floors=None,
     case_moves=None,
+    touched: set[str] = frozenset(),
 ):
-    """Yield (kind, path, line, test name, count) for Python inventory differences."""
+    """Yield (kind, path, line, test name, count) for Python inventory differences.
+
+    ``touched``: every changed file that is not a test, in any language."""
     before, after = _Sources(old_modules, load_before), _Sources(new_modules, load_after)
     old_tests, new_tests = _tests(old_modules), _tests(new_modules)
     added = defaultdict(list)
@@ -2242,7 +2301,7 @@ def compare_tests(
             added[test.body_key].append(test)
     scenarios = None
     remaining_rows = {}
-    deferred = []  # checks a matched test lost: (old, new, checks, line)
+    deferred = []  # checks a matched test lost: (old, new, checks, line, first new check)
     head = []
 
     def restatements() -> _Restatements:
@@ -2333,8 +2392,8 @@ def compare_tests(
                 if _restated(old, [c for c in _checks(old, before)[0] if not c.tautology], before, restatements()):
                     kind = "test_rewritten_with_code"
             else:
-                kind = "test_removed_code_unchanged"
-            yield kind, old.path, old.node.lineno, old.name, None
+                kind = _kept_code_kind(old, before, touched)
+            yield kind, old.path, OldLine(old.node.lineno), old.name, None
             continue
         if matched_paths is not None:
             matched_paths.add(new.path)
@@ -2363,7 +2422,7 @@ def compare_tests(
             # ``environment5`` are positional and shift when an earlier row goes away.
             def row_kind(old=old):
                 return ("tests_removed" if _tested_code_changed(old, before, after, changed)
-                        else "test_removed_code_unchanged")
+                        else _kept_code_kind(old, before, touched))
             lost = set(old.inputs) - set(new.inputs)
             new_labels = {label for _, label in new.rows}
             if old.explicit_ids and new.explicit_ids:
@@ -2374,7 +2433,7 @@ def compare_tests(
                         if label is not None and changed_ids[label]:
                             changed_ids[label] -= 1
                             continue
-                        yield row_kind(), old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
+                        yield row_kind(), old.path, OldLine(old.node.lineno), f"{old.name}[{label or '?'}]", None
             else:
                 # Generated ids are positional or derived from the values, so they shift or change
                 # on any edit. An edited row is one scenario lost and one gained: count the net loss.
@@ -2383,21 +2442,21 @@ def compare_tests(
                     ordered = sorted((row for row in old.rows if row[0] in lost),
                                      key=lambda item: item[1] in new_labels)  # vanished labels first
                     for _, label in ordered[:removed]:
-                        yield row_kind(), old.path, old.node.lineno, f"{old.name}[{label or '?'}]", None
+                        yield row_kind(), old.path, OldLine(old.node.lineno), f"{old.name}[{label or '?'}]", None
         elif old.ids is not None and new.ids is not None:
             for case, count in (old.ids - new.ids).items():
                 if case:
                     for _ in range(count - changed_ids["-".join(case)]):
-                        yield "tests_removed", old.path, old.node.lineno, f"{old.name}[{'-'.join(case)}]", None
+                        yield "tests_removed", old.path, OldLine(old.node.lineno), f"{old.name}[{'-'.join(case)}]", None
         lost = []
         for kind, line, count in _compare_assertions(old, new, before, after, python_floors=python_floors,
                                                      lost=lost):
             yield kind, new.path, line, new.name, count
-        deferred.extend((old, new, checks, line) for checks, line in lost)
+        deferred.extend((old, new, *entry) for entry in lost)
         yield from _marker_changes(old, new, before, after)
     receivers = ([test for candidates in added.values() for test in candidates if _runs_unconditionally(test)]
                  if deferred else [])
-    for old, new, checks, line in deferred:
+    for old, new, checks, line, beside in deferred:
         # The statements the old test lost, checks and the setup they read, arrived unchanged in a new test
         # of the same change that always runs: a test split in two, a block moved under a new name.
         receiver = _moved_block_receiver(old, new, checks, receivers, after)
@@ -2408,7 +2467,8 @@ def compare_tests(
               and _restated(old, checks, before, restatements())):
             yield "assertions_rewritten_with_code", new.path, line, new.name, len(checks)
         else:
-            yield "assertions_removed", new.path, line, new.name, len(checks)
+            name = {"test": new.name, "new_line": beside} if beside else new.name
+            yield "assertions_removed", new.path, line, name, len(checks)
     for candidates in added.values():
         for test in candidates:
             markers = list(_skip_nodes(test, _imports(test.path, test.module.body)))

@@ -57,7 +57,7 @@ from .test_outcomes import check_test_outcomes, render_outcomes
 from .verify_hook import load_verify_config
 from .weakened_tests import LABELS as INTEGRITY_LABELS
 from .weakened_tests import check_test_integrity
-from .weakened_tests import is_weakening
+from .weakened_tests import is_weakening, labelled, lines_to_compare
 
 RECEIPT_VERSION = 1
 
@@ -799,8 +799,8 @@ def _integrity_lines(result: dict[str, Any], mark: str, text: dict[str, str], la
             detail = f" ({reason_text})"
         elif item.get("status") == "needs_human_review":
             detail = f" ({text['needs_human_review']}{', ' + item['detail'] if item.get('detail') else ''})"
-        by = text["_by"].format(n=item["count"]) if item.get("count") else ""
-        lines.append(f"      {text.get(item['kind'], item['kind'])}{by} — {where}{detail}")
+        detail += lines_to_compare(item, text)
+        lines.append(f"      {labelled(item, text)} — {where}{detail}")
     return "\n".join(lines)
 
 
@@ -885,12 +885,19 @@ _INTEGRITY_RU = {
     "tests_removed": "тест удалён",
     "parameter_expectation_changed": "изменено ожидаемое значение параметризованного теста",
     "test_removed_with_feature": "тест удалён вместе с функциональностью",
-    "test_removed_code_unchanged": "тест удалён (проверяемый им код не менялся)",
+    "test_removed_code_unchanged": "тест удалён (в коде, который тест использует напрямую, изменений не видно)",
+    "test_removed_code_unknown": "тест удалён (менялся ли код, который он проверял, неизвестно)",
     "test_rewritten_with_code": "тест удалён, его код изменён, и новый тест проверяет его заново",
     "assertions_rewritten_with_code": "проверки удалены, их код изменён, и тот же вызов проверяется заново",
     "assertion_weakened": "проверка ослаблена",
     "exception_swallowed_in_test": "исключение перехвачено без обработки в тесте",
-    "assertions_removed": "ассертов стало меньше",
+    "assertions_removed": "старые проверки удалены или заменены",
+    "assertion_rewritten": "проверка переписана",
+    "parameter_ids_rewritten": "переписаны имена параметров",
+    "test_scope_rewritten": "тест перенесён в другое место",
+    "skip_reason_rewritten": "причина skip переписана",
+    "new_test_with_skip": "в новом тесте есть skip или xfail",
+    "application_exception_handler_changed": "изменён перехват исключений в коде, который проверяет тест",
     "assertions_moved": "проверки перенесены в другой тест",
     "helper_assertions_removed": "в функции-помощнике стало меньше проверок",
     "vacuous_loop": "цикл for…in по массиву: проверки в цикле ничего не сравнивают",
@@ -898,6 +905,8 @@ _INTEGRITY_RU = {
     "test_file_deleted": "удалён файл тестов",
     "snapshot_rewritten_with_code": "снимок изменён вместе с кодом",
     "needs_human_review": "нужна проверка человеком",
+    "before": "; строка {old} — до изменения",
+    "compare": "; строка {old} — до изменения, новые проверки — со строки {new}",
     "tokens_removed": "из ожидаемого вывода удалены токены",
     "tokens_reordered": "изменён порядок токенов в ожидаемом выводе",
     "output_changed": "ожидаемый вывод изменился",

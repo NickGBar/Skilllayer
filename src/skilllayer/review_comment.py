@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import _change_parts, _forge_comment, diff_coverage, gate, review_map, review_packet
+from .weakened_tests import is_weakening, labelled, lines_to_compare
 
 _BODY_LIMIT = 60_000
 _RU = {
@@ -17,6 +18,8 @@ _RU = {
     "signed": "Подпись подтверждена.", "quiet": "Больше нечего отметить.",
     "places": "Забытые места", "uses": "по-прежнему использует", "imports": "по-прежнему импортирует",
     "start": "С чего начать", "columns": "Файл | Строк (+/−)", "details": "Части и связи изменения",
+    "secret": "похоже на секрет", "protected": "защищённый файл изменён", "outside": "вне рамок агента",
+    "test": "не прошёл", "exit": "код завершения {code}",
     "cycle": "Новый цикл импортов", "link": "Новая связь", "human": "Решение о слиянии принимает человек.",
 }
 _EN = {
@@ -27,6 +30,8 @@ _EN = {
     "signed": "Signature confirmed.", "quiet": "Nothing left to point at.",
     "places": "Places left behind", "uses": "still uses", "imports": "still imports",
     "start": "Where to start", "columns": "File | Lines (+/−)", "details": "Parts and links of the change",
+    "secret": "looks like a secret", "protected": "protected file changed", "outside": "outside the agent's scope",
+    "test": "failed", "exit": "exit code {code}",
     "cycle": "New import cycle", "link": "New link", "human": "A person decides about merging.",
 }
 
@@ -79,6 +84,73 @@ def _checks(inputs, lang, t, *, limit=None):
     return f"{t['checks']}: " + " · ".join(summary) + ". " + signature, any(groups.values())
 
 
+def _failed_places(check, lang, t):
+    """Where a failed check points and why, from the receipt: known labels, the rest inside code spans."""
+    def number(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def where(item):
+        line = item.get("line")
+        return _span(str(item.get("file") or item.get("path")) + (f":{line}" if number(line) else ""))
+
+    def old_line(item, labels):
+        """The same note as in the gate's report: this line number is of the file before the change."""
+        if not number(item.get("line")):
+            return ""
+        note = lines_to_compare({"line": item["line"], "new_line": item.get("new_line") if number(item.get("new_line"))
+                                 else None, "line_before_change": item.get("line_before_change") is True}, labels)
+        return f" ({note.removeprefix('; ')})" if note else ""
+
+    def rows(key):
+        value = check.get(key)
+        return value if isinstance(value, list) else []
+
+    name = check.get("name")
+    found = [item for item in rows("findings") if isinstance(item, dict)]
+    if name == "test_integrity":
+        labels = gate._INTEGRITY_RU if lang == "ru" else gate._INTEGRITY_EN
+        return [f"{labelled(item, labels)}: {where(item)}{old_line(item, labels)}" for item in found
+                if item.get("kind") in labels and is_weakening(item)]
+    if name == "secrets":
+        return [f"{t['secret']}: {where(item)}" for item in found]
+    if name == "protected_paths":
+        return [f"{t['protected']}: {where(item)}" for item in found if is_weakening(item)]
+    if name == "agent_scope":
+        return [f"{t['outside']}: {_span(path)}" for path in rows("outside") if isinstance(path, str)]
+    if name == "tests" and rows("failed_tests"):
+        return [f"{t['test']}: {_span(test)}" for test in rows("failed_tests") if isinstance(test, str)]
+    code = check.get("exit_code")
+    return [t["exit"].format(code=code)] if isinstance(code, int) and not isinstance(code, bool) else []
+
+
+def _failures(inputs, lang, t):
+    """Up to three places for every failed check, five checks at most."""
+    checks = inputs.receipt.get("checks") if inputs.receipt else None
+    rows = []
+    for check in checks if isinstance(checks, list) else []:
+        if not isinstance(check, dict) or check.get("status") != "failed":
+            continue
+        name = check.get("name")
+        if not isinstance(name, str) or not review_packet._CHECK_NAME.fullmatch(name):
+            continue
+        places = _failed_places(check, lang, t)
+        if places:
+            more = f" … (+{len(places) - 3})" if len(places) > 3 else ""
+            rows.append(f"- {_span(name)}: " + "; ".join(places[:3]) + more + ".")
+    return _capped(rows, lang)
+
+
+def _unread(change, lang):
+    """What the map of the change could not look at. Silence about it would read as "nothing found"."""
+    text = review_map._RU if lang == "ru" else review_map._EN
+    rows = [text["limits"][change.links_note]] if change.links_note else []
+    if change.other_code and not change.links_note:
+        rows.append(text["other"].format(n=change.other_code))
+    if change.unreadable:
+        rows.append(text["unreadable"].format(files=review_map._files(change.unreadable, text["more"])))
+    return rows
+
+
 def _places(change, lang, t):
     imports = (f"- {_span(user)} {t['imports']} {_span(path)}."
                for path, users in change.lost for user in users)
@@ -116,11 +188,17 @@ def render(inputs: review_packet.PacketInputs, lang: str, *, pr_head: str | None
     title = f"## {t['title']} · {_span((pr_head or inputs.head_sha)[:8])}"
     opening = [_forge_comment.MARKER, title, "",
                t["size"] + ": " + " · ".join(sizes), "", checks]
+    failures = _failures(inputs, lang, t)
+    if failures:
+        opening += ["", *failures]
     places = _places(change, lang, t)
     coverage = inputs.coverage
     missed = coverage and any(f.missed_count for f in coverage.files)
     interesting = bool(has_problems or places or missed or change.parts or code_lines >= 200)
-    if not interesting:
+    unread = _unread(change, lang)
+    if unread:
+        opening += ["", " ".join(unread)]
+    elif not interesting:
         opening += ["", t["quiet"]]
     if places:
         opening += ["", "### " + t["places"], "", *places]

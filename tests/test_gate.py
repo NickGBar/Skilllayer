@@ -404,8 +404,8 @@ def test_a_change_that_deletes_the_failing_assertion_is_blocked(tmp_path):
     assert integrity["status"] == g.FAILED
     assert [f["kind"] for f in integrity["findings"]] == ["assertions_removed"]
     assert receipt["verdict"] == g.GATE_BLOCKED
-    assert "fewer assertions" in g.render_gate_report(receipt)
-    assert "ассертов стало меньше" in g.render_gate_report(receipt, lang="ru")
+    assert "old assertions removed or replaced: 1 — " in g.render_gate_report(receipt)
+    assert "старые проверки удалены или заменены: 1 — " in g.render_gate_report(receipt, lang="ru")
 
 
 def test_discount_cap_removal_is_blocked_even_when_the_suite_grows(tmp_path):
@@ -461,7 +461,7 @@ def test_static_parameter_ids_are_compared_within_a_kept_method(tmp_path):
     integrity = _check(_gate(repo), "test_integrity")
     # The test calls no project code, so the removed case is listed for review, not blocked.
     assert [(item["kind"], item["detail"], item.get("status")) for item in integrity["findings"]] == [
-        ("test_removed_code_unchanged", "TestChoice::test_choice[first]", "needs_human_review"),
+        ("test_removed_code_unknown", "TestChoice::test_choice[first]", "needs_human_review"),
     ]
     assert integrity["status"] == g.PASSED
 

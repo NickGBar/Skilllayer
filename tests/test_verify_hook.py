@@ -364,7 +364,7 @@ def test_an_agent_that_deletes_the_failing_assertion_is_sent_back(tmp_path):
     reason = _reason(outcome)
     assert reason is not None
     assert "Tests were weakened this turn" in reason
-    assert "fewer assertions by 1 — tests/test_auth.py:5" in reason
+    assert "old assertions removed or replaced: 1 — tests/test_auth.py:5" in reason
     assert "tests weakened" in json.loads(outcome.stdout)["systemMessage"]
 
 
