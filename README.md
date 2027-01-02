@@ -93,10 +93,12 @@ the change's own code as another user, away from that key: see [Receipts](docs/G
   `--check`, and their result lands in the receipt.
 - **Test integrity** reads pytest/unittest and Jest/Vitest tests structurally, plus CI and test
   runner configuration; other test files get line-level checks. Some honest
-  rewrites of tests are stopped for nothing, for example one test split into two in Python. In a
-  December 2026 sample of already merged changes from open-source projects the tool stopped about one
-  in twenty, and nearly all of those stops were unnecessary. So start with `--mode warn`: it shows what
-  it found and blocks nothing. Not yet measured on agent-written code.
+  rewrites of tests are stopped for nothing, for example one test split into two in Python.
+- **False stops.** In a December 2026 sample of already merged changes from open-source projects the
+  tool stopped about one in twenty, and nearly all of those stops were unnecessary. In January 2027 we
+  ran the gate (0.6.0) on 300 open-source pull requests written by AI agents, without running the
+  projects' own tests. It stopped 38 of them, and by our own reading 33, about one in nine, were stopped
+  for nothing. So start with `--mode warn`: it shows what it found and blocks nothing.
 - **Secrets**: common key formats, not a full secret scanner.
 - Tested on macOS and in Linux CI with Python 3.10–3.13; Windows is untested.
 - The gate itself makes no network calls and uses no model. Commands you configure run with the network access of your CI job.
