@@ -49,21 +49,13 @@ def test_results_template_has_required_privacy_and_commercial_fields():
     assert "credentials" in text
 
 
-def test_landing_page_states_the_gate_honestly_and_has_no_fake_social_proof():
+def test_the_old_landing_page_only_points_to_the_site():
     text = _read("docs/index.html")
-    for phrase in (
-        "изменение попадает в ветку, только если обязательные проверки действительно прошли",
-        "«Не удалось» зелёным не бывает",
-        "Обсудить пилот",
-        "https://github.com/NickGBar/Skilllayer",
-        "прототип",
-        "Пока нет сертификата ФСТЭК",
-        "и записи в реестре российского ПО. Клиентов пока тоже нет",
-        "Не ищем уязвимости",
-    ):
-        assert phrase in text
-    assert "PLACEHOLDER" not in text
-    for forbidden in ("testimonial", "customers", "users served", "limited slots", "отзывы", "сертифицирован", "гарантир"):
+    for link in ("https://coderelic.ru/", "https://coderelic.ru/en/", "https://github.com/NickGBar/Skilllayer"):
+        assert f'href="{link}"' in text
+    assert "переехал" in text and "has moved" in text
+    assert "mailto:" not in text and "@" not in text
+    for forbidden in ("пилот", "pilot", "testimonial", "customers", "отзывы", "сертифицирован", "гарантир"):
         assert forbidden not in text.lower()
 
 

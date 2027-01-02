@@ -5,11 +5,10 @@ any other agent — or a person — lands only when its tests and required check
 passing on the exact commits that would land. Every run leaves a signed receipt that security and
 audit can re-check later.
 
-> **По-русски:** [описание на сайте](https://nickgbar.github.io/Skilllayer/). Отчёт проверки
+> **По-русски:** [описание на сайте](https://coderelic.ru/). Отчёт проверки
 > выводится на русском с `--lang ru`.
 
-**Status: prototype.** Nobody runs it in production yet; we are looking for the first pilot
-teams: nicolya.baranov@gmail.com.
+**Status: prototype.** Nobody runs it in production yet.
 
 ## The problem
 
@@ -123,7 +122,6 @@ Details, trust boundaries and the measurement: [docs/GATE.md](docs/GATE.md).
 [PolyForm Noncommercial License 1.0.0](LICENSE). Free for non-commercial use: personal projects,
 study, research, and non-commercial organizations such as charities, schools and public bodies.
 
-Any use by or for a company needs a commercial license. A free pilot of up to 90 days is granted in
-writing; ask for one. Exact terms: [LICENSE](LICENSE).
+Any use by or for a company needs a commercial license. Exact terms: [LICENSE](LICENSE).
 
 Versions 0.3.1 and earlier were published under the Business Source License 1.1 and stay under it.
