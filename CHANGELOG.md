@@ -3,7 +3,7 @@
 ## 0.6.1 — 2027-01-02
 
 Fixes to what the reports say. The gate's decisions are the same as in 0.6.0, except when pytest itself cannot start.
-Pilots pin this version: `pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.6.1`.
+Install this version: `pipx install git+https://github.com/NickGBar/Skilllayer.git@v0.6.1`.
 
 **What the reports say**
 
